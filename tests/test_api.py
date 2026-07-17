@@ -17,7 +17,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 3}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 4}
     assert response.status_code == 201
     assert response.json()["status"] == "queued"
     assert response.json()["current_step"] == "I1_parse"

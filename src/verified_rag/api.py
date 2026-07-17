@@ -7,17 +7,26 @@ from dataclasses import asdict
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 
+from verified_rag.ask import (
+    AnswerGenerationError,
+    AnswerProvider,
+    AskRequest,
+    AskService,
+)
 from verified_rag.config import Settings
-from verified_rag.db import Database
-from verified_rag.ids import new_id
+from verified_rag.db import Database, utc_now
 from verified_rag.goldens import Phase1GoldenHarness
+from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
-from verified_rag.db import utc_now
-from verified_rag.ui import evidence_view, library_view, paper_view, upload_view
+from verified_rag.ui import ask_view, evidence_view, library_view, paper_view, upload_view
 from verified_rag.uploads import DuplicateDocument, ProbableDuplicate, UploadError, UploadService
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    answer_provider: AnswerProvider | None = None,
+) -> FastAPI:
     resolved_settings = settings or Settings()
     database = Database(resolved_settings)
 
@@ -28,6 +37,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.database = database
         app.state.uploads = UploadService(database, resolved_settings)
         app.state.lookup = LookupService(database)
+        app.state.ask = AskService(database, resolved_settings, answer_provider)
         app.state.goldens = Phase1GoldenHarness(database)
         yield
 
@@ -47,6 +57,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             detail["can_override"] = exc.can_override
         return JSONResponse(status_code=exc.http_status, content={"detail": detail})
 
+    @app.exception_handler(AnswerGenerationError)
+    async def handle_answer_error(
+        _request: Request, exc: AnswerGenerationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
     @app.get("/api/health")
     def health(request: Request) -> dict[str, object]:
         with request.app.state.database.connection() as connection:
@@ -58,7 +77,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
-        return RedirectResponse("/upload")
+        return RedirectResponse("/ask")
+
+    @app.get("/ask", response_class=HTMLResponse, include_in_schema=False)
+    def ask_page(request: Request) -> str:
+        with request.app.state.database.connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT paper_id, title, doi FROM papers
+                WHERE status = 'active'
+                ORDER BY title, paper_id
+                """
+            ).fetchall()
+        return ask_view([dict(row) for row in rows])
 
     @app.get("/upload", response_class=HTMLResponse, include_in_schema=False)
     def upload_page(request: Request) -> str:
@@ -326,6 +357,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return request.app.state.lookup.evidence_detail(span_id)
         except PaperNotFound:
             raise HTTPException(status_code=404, detail="Active evidence not found")
+
+    @app.post("/api/ask")
+    def ask(request: Request, payload: AskRequest) -> dict[str, object]:
+        try:
+            return request.app.state.ask.ask(
+                paper=payload.paper,
+                question=payload.question,
+            )
+        except PaperNotFound:
+            raise HTTPException(status_code=404, detail="Active paper not found")
+
+    @app.get("/api/query-runs/{query_run_id}")
+    def query_detail(request: Request, query_run_id: str) -> dict[str, object]:
+        try:
+            return request.app.state.ask.query_detail(query_run_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Query run not found")
 
     @app.post("/api/evaluations/phase1")
     def run_phase1_goldens(request: Request) -> dict[str, object]:

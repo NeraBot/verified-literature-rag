@@ -95,3 +95,22 @@ top-left origin and one-based pages. Any Markdown/JSON projection is derived.
 **Why:** Lossy projections can drop the layout information needed to open an
 evidence citation on the original PDF. Keeping TEI and page dimensions allows
 future rendering layers to scale bounding boxes without changing evidence IDs.
+
+## ADR-009 — Query provenance is pinned before richer retrieval
+
+**Decision:** Every query run records the selected paper, document version,
+extraction, lexical retrieval manifest, and one row per answer statement and
+claim/span citation. SQLite rejects a new query unless those source identities
+are the paper's current active extraction at query start.
+
+**Why:** The trial retriever is deliberately simple, but its citations must not
+become ambiguous when embeddings, reranking, re-extraction, or multiple papers
+arrive. Persisting the exact source snapshot and statement-to-evidence mapping
+now makes the trial output reproducible and gives the later answer reviewer a
+stable unit to assess.
+
+**Later compatibility:** `reviewer_status = unreviewed_trial` is not an approval.
+The later reviewer may populate per-mapping verdicts without changing citation
+identity. Multi-paper synthesis may reuse the same mapping table while changing
+the route and retrieval manifest; historical queries remain bound to their
+original extraction even after a paper is reactivated with a newer one.

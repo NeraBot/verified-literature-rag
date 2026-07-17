@@ -25,6 +25,13 @@ until a changed extraction is retried or the field is explicitly excluded with
 an audit record. Fast lookup returns only current verified or qualified claims
 with inspectable evidence.
 
+The first query loop is intentionally narrow: select one active paper, retrieve
+matching verified claims lexically, generate a schema-constrained answer over
+that ledger, and persist every answer statement's exact claim/span citations.
+Questions with no matching verified claim abstain before the answer model is
+called. Embeddings, multi-paper synthesis, and the answer reviewer remain later
+increments; trial answers are explicitly marked `unreviewed_trial`.
+
 ## Development
 
 ```powershell
@@ -40,13 +47,16 @@ pytest
 Configuration uses `VRAG_` environment variables; see `.env.example`. Runtime
 state defaults to `./data` and is ignored by Git.
 
-Open `http://127.0.0.1:8000/upload` for upload/activity and `/library` for active
-papers, verified claims, and the evidence inspector. `worker-once` remains
+Open `http://127.0.0.1:8000/ask` for the one-paper grounded question loop,
+`/upload` for upload/activity, and `/library` for active papers, verified claims,
+and the evidence inspector. `worker-once` remains
 available for development and processes one supported durable checkpoint.
 
-The extraction and verification adapters use an OpenAI-compatible local
+The extraction, verification, and answer adapters use an OpenAI-compatible local
 `/chat/completions` endpoint with strict JSON schemas. Configure the endpoint
-and model names before processing reaches I2. Compatibility-sensitive decisions
+and model names before processing reaches I2 or asking a matched question.
+`VRAG_ANSWER_MODEL` may be set independently; otherwise the extraction model is
+used. Compatibility-sensitive decisions
 are recorded in `docs/architecture-decisions.md`.
 
 The Compose service pins the official `grobid/grobid:0.9.0-full` image. The

@@ -3,12 +3,21 @@ from __future__ import annotations
 from io import BytesIO
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 
 from conftest import make_pdf
 from test_parsing import grobid_transport
 from verified_rag.activation import I6ActivationHandler
 from verified_rag.api import create_app
+from verified_rag.ask import (
+    AnswerClaimDraft,
+    AnswerDraft,
+    AnswerValidationError,
+    AskService,
+    CitationReference,
+    OpenAICompatibleAnswerProvider,
+)
 from verified_rag.db import Database
 from verified_rag.extraction import (
     AttributeProposal,
@@ -86,9 +95,57 @@ class FixtureExtractor:
 
 
 class CleanVerifier:
-    def verify(self, **_kwargs) -> VerificationDecision:
+    def verify(self, **kwargs) -> VerificationDecision:
+        if "accuracy" in kwargs["statement"].lower():
+            return VerificationDecision(
+                faithfulness="clean",
+                context="qualified",
+                hedge="qualified",
+                reason="The reported qualifier must be preserved.",
+            )
         return VerificationDecision(
             faithfulness="clean", context="clean", hedge="clean", reason="grounded"
+        )
+
+
+class TrialAnswerProvider:
+    def __init__(self) -> None:
+        self.questions: list[str] = []
+
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        self.questions.append(question)
+        kind = "key_result" if "accuracy" in question.lower() else "method"
+        source = next(item for item in ledger if item["claim_kind"] == kind)
+        evidence = source["evidence"][0]
+        statement = (
+            "The paper reported an accuracy of 0.95."
+            if kind == "key_result"
+            else "The authors tested the system."
+        )
+        return AnswerDraft(
+            answer_claims=[
+                AnswerClaimDraft(
+                    statement=statement,
+                    citations=[
+                        CitationReference(
+                            claim_id=source["claim_id"],
+                            span_id=evidence["span_id"],
+                        )
+                    ],
+                )
+            ]
+        )
+
+
+class InvalidCitationProvider:
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        return AnswerDraft(
+            answer_claims=[
+                AnswerClaimDraft(
+                    statement="This must not be accepted.",
+                    citations=[CitationReference(claim_id="cl-outside", span_id="sp-outside")],
+                )
+            ]
         )
 
 
@@ -195,6 +252,113 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, sett
     assert "Accuracy" in tables["cells_json"]
 
 
+def test_single_paper_upload_to_cited_answer_and_abstention_loop(
+    database: Database, settings
+) -> None:
+    registration, _worker = run_i1_i2_i3_i6(database, settings)
+    provider = TrialAnswerProvider()
+    service = AskService(database, settings, provider)
+
+    supported = service.ask(
+        paper=registration.paper_id,
+        question="What did the authors test?",
+    )
+    table = service.ask(
+        paper=registration.paper_id,
+        question="What accuracy was reported?",
+    )
+    qualified = service.ask(
+        paper=registration.paper_id,
+        question="How was the accuracy qualified?",
+    )
+    abstained = service.ask(
+        paper=registration.paper_id,
+        question="What was the sample size?",
+    )
+
+    assert supported["answer_text"] == "The authors tested the system."
+    assert supported["answer_claims"][0]["citations"][0]["span_id"].startswith("sp-")
+    assert table["answer_text"] == "The paper reported an accuracy of 0.95."
+    table_span_id = table["answer_claims"][0]["citations"][0]["span_id"]
+    assert LookupService(database).evidence_detail(table_span_id)["source_kind"] == "table"
+    assert qualified["answer_text"] == "The paper reported an accuracy of 0.95."
+    assert abstained["abstained"] is True
+    assert abstained["answer_claims"] == []
+    assert len(provider.questions) == 3
+
+    detail = service.query_detail(table["query_run_id"])
+    assert detail["paper_id"] == registration.paper_id
+    assert detail["retrieval"]["strategy"] == "single_paper_lexical_v1"
+    assert detail["answer_claims"][0]["citations"][0]["span_id"] == table_span_id
+
+    with database.connection() as connection:
+        query_rows = connection.execute(
+            """
+            SELECT status, paper_id, document_version_id, extraction_id,
+                   abstained, reviewer_status
+            FROM query_runs ORDER BY created_at, query_run_id
+            """
+        ).fetchall()
+        mappings = connection.execute("SELECT count(*) FROM answer_claims").fetchone()[0]
+        query_pipeline_rows = connection.execute(
+            "SELECT status FROM pipeline_runs WHERE run_kind = 'query'"
+        ).fetchall()
+    assert len(query_rows) == 4
+    assert all(row["status"] == "completed" for row in query_rows)
+    assert all(row["paper_id"] == registration.paper_id for row in query_rows)
+    assert all(row["document_version_id"] for row in query_rows)
+    assert all(row["extraction_id"] for row in query_rows)
+    assert [row["abstained"] for row in query_rows].count(1) == 1
+    assert all(row["reviewer_status"] == "unreviewed_trial" for row in query_rows)
+    assert mappings == 3
+    assert all(row["status"] == "completed" for row in query_pipeline_rows)
+
+    api_provider = TrialAnswerProvider()
+    with TestClient(create_app(settings, answer_provider=api_provider)) as client:
+        assert "Ask one verified paper" in client.get("/ask").text
+        response = client.post(
+            "/api/ask",
+            json={
+                "paper": registration.paper_id,
+                "question": "What accuracy was reported?",
+            },
+        )
+        assert response.status_code == 200
+        payload = response.json()
+        assert payload["abstained"] is False
+        assert payload["answer_claims"][0]["citations"][0]["span_id"]
+        persisted = client.get(f"/api/query-runs/{payload['query_run_id']}")
+        assert persisted.status_code == 200
+        assert persisted.json()["retrieval"]["corpus_boundary"] == "one_active_paper"
+
+
+def test_answer_cannot_cite_outside_retrieved_verified_ledger(
+    database: Database, settings
+) -> None:
+    registration, _worker = run_i1_i2_i3_i6(database, settings)
+
+    with pytest.raises(AnswerValidationError, match="outside the retrieved"):
+        AskService(database, settings, InvalidCitationProvider()).ask(
+            paper=registration.paper_id,
+            question="What did the authors test?",
+        )
+
+    with database.connection() as connection:
+        query = connection.execute(
+            "SELECT status FROM query_runs ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        run = connection.execute(
+            """
+            SELECT status, error_code FROM pipeline_runs
+            WHERE run_kind = 'query' ORDER BY updated_at DESC LIMIT 1
+            """
+        ).fetchone()
+        mappings = connection.execute("SELECT count(*) FROM answer_claims").fetchone()[0]
+    assert query["status"] == "failed"
+    assert tuple(run) == ("failed", "answer_validation_failed")
+    assert mappings == 0
+
+
 def test_failed_verification_can_be_explicitly_excluded_and_requeued(
     database: Database, settings
 ) -> None:
@@ -265,14 +429,31 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
     verification_json = VerificationDecision(
         faithfulness="clean", context="qualified", hedge="qualified", reason="scope"
     ).model_dump_json()
+    answer_json = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="Tested.",
+                citations=[CitationReference(claim_id="cl-1", span_id="sp-1")],
+            )
+        ]
+    ).model_dump_json()
 
     def transport(request: httpx.Request) -> httpx.Response:
         body = request.read()
-        content = verification_json if b"source_context_verification" in body else extraction_json
+        if b"single_paper_grounded_answer" in body:
+            content = answer_json
+        elif b"source_context_verification" in body:
+            content = verification_json
+        else:
+            content = extraction_json
         return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
     configured = settings.model_copy(
-        update={"extraction_model": "local-model", "verification_model": "local-verifier"}
+        update={
+            "extraction_model": "local-model",
+            "verification_model": "local-verifier",
+            "answer_model": "local-answer",
+        }
     )
     mock = httpx.MockTransport(transport)
     extracted = OpenAICompatibleExtractionProvider(configured, transport=mock).extract(
@@ -288,5 +469,17 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
     decision = OpenAICompatibleVerificationProvider(configured, transport=mock).verify(
         target_type="claim", statement="Tested.", hedges="", evidence=[]
     )
+    answer = OpenAICompatibleAnswerProvider(configured, transport=mock).answer(
+        question="What was tested?",
+        paper={"paper_id": "p-1", "title": "Paper"},
+        ledger=[
+            {
+                "claim_id": "cl-1",
+                "claim_text": "Tested.",
+                "evidence": [{"span_id": "sp-1", "quote_text": "Tested."}],
+            }
+        ],
+    )
     assert extracted.claims[0].claim_text == "Tested."
     assert decision.final_status == "qualified"
+    assert answer.answer_claims[0].citations[0].span_id == "sp-1"

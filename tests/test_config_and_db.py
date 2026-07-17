@@ -34,6 +34,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (1, "0001_initial_schema.sql"),
         (2, "0002_worker_and_parsing.sql"),
         (3, "0003_extraction_verification_activation.sql"),
+        (4, "0004_single_paper_ask.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {

@@ -41,8 +41,8 @@ class LookupService:
             ]
             extraction = connection.execute(
                 """
-                SELECT extraction_id, run_id, parse_id, prompt_version,
-                       model_config_version, navigation_summary, created_at
+                SELECT extraction_id, document_version_id, run_id, parse_id,
+                       prompt_version, model_config_version, navigation_summary, created_at
                 FROM extractions WHERE paper_id = ? AND is_current = 1
                 """,
                 (paper["paper_id"],),

@@ -112,6 +112,7 @@ def ensure_default_config(connection: sqlite3.Connection, settings: Settings) ->
     config["extraction_model"]["endpoint"] = settings.llm_base_url
     config["extraction_model"]["model"] = settings.extraction_model
     config["extraction_model"]["verification_model"] = settings.verification_model
+    config["extraction_model"]["answer_model"] = settings.answer_model
     config["reviewer_model"] = dict(config["reviewer_model"])
     config["reviewer_model"]["policy"] = settings.reviewer_policy
     version = default_config_version(config)

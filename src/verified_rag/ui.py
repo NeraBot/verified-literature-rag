@@ -5,12 +5,48 @@ from html import escape
 
 STYLE = """
 :root{color-scheme:light dark;font-family:Inter,system-ui,sans-serif;--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}input,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}button{background:#238636;color:white;cursor:pointer}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem}main{padding:1rem}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem}main{padding:1rem}}
 """
 
 
 def shell(title: str, body: str) -> str:
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/upload">Upload</a><a href="/library">Library</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+
+
+def ask_view(papers: list[dict[str, object]]) -> str:
+    options = "".join(
+        f"<option value='{escape(str(paper['paper_id']))}'>{escape(str(paper['title']))}</option>"
+        for paper in papers
+    )
+    disabled = "" if options else " disabled"
+    empty = (
+        ""
+        if options
+        else "<p class='warn'>No active paper is available yet. Upload and activate one first.</p>"
+    )
+    body = f"""
+    <h1>Ask one verified paper</h1>
+    <p class="muted">This trial searches only the selected paper's active, verified claims. Every factual answer statement must link to exact stored evidence; insufficient evidence produces an abstention.</p>
+    {empty}
+    <section class="card"><form id="ask-form"><label>Active paper<select required name="paper"{disabled}>{options}</select></label><label>Question<textarea required minlength="3" name="question" placeholder="What accuracy was reported?"></textarea></label><button{disabled}>Retrieve and answer</button></form></section>
+    <section id="answer" class="card" hidden></section>
+    <script>
+    const form=document.querySelector('#ask-form'),panel=document.querySelector('#answer');
+    form.addEventListener('submit',async(e)=>{{
+      e.preventDefault();const button=form.querySelector('button');button.disabled=true;button.textContent='Checking evidence…';panel.hidden=false;panel.innerHTML='<p class="muted">Searching the active verified claim ledger…</p>';
+      const payload={{paper:form.paper.value,question:form.question.value}};
+      try{{
+        const response=await fetch('/api/ask',{{method:'POST',headers:{{'content-type':'application/json'}},body:JSON.stringify(payload)}});const data=await response.json();
+        if(!response.ok)throw new Error(data.detail?.message||data.detail||'Answer failed');
+        const citations=(data.answer_claims||[]).map(item=>`<div class="claim"><p>${{escapeHtml(item.statement)}}</p>${{item.citations.map(c=>`<a href="/evidence/${{encodeURIComponent(c.span_id)}}">Evidence ${{escapeHtml(c.span_id)}}</a>`).join(' · ')}}</div>`).join('');
+        panel.innerHTML=`<span class="badge ${{data.abstained?'warn':'ok'}}">${{data.abstained?'abstained':'grounded trial answer'}}</span><h2>Answer</h2><p>${{escapeHtml(data.answer_text||'')}}</p>${{citations}}<p class="muted">One-paper boundary · ${{escapeHtml(data.query_run_id)}} · reviewer not yet run</p>`;
+      }}catch(error){{panel.innerHTML=`<span class="badge warn">error</span><p>${{escapeHtml(error.message)}}</p>`;}}
+      finally{{button.disabled=false;button.textContent='Retrieve and answer';}}
+    }});
+    function escapeHtml(value){{const element=document.createElement('div');element.textContent=String(value);return element.innerHTML;}}
+    </script>
+    """
+    return shell("Ask", body)
 
 
 def upload_view(runs: list[dict[str, object]]) -> str:
