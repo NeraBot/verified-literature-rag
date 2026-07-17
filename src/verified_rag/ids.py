@@ -1,0 +1,35 @@
+from __future__ import annotations
+
+from uuid import uuid4
+
+
+PREFIXES = {
+    "paper": "p",
+    "document_version": "dv",
+    "run": "r",
+    "extraction": "e",
+    "claim": "cl",
+    "span": "sp",
+    "attribute": "a",
+    "contradiction": "x",
+    "correction": "c",
+    "query": "qr",
+    "question": "q",
+    "event": "ev",
+    "link": "ln",
+    "artifact": "ar",
+    "evaluation": "er",
+    "parse": "dp",
+    "table": "tb",
+    "reference": "rf",
+    "chunk": "ch",
+}
+
+
+def new_id(kind: str) -> str:
+    """Return an opaque, stable identifier with the design's type prefix."""
+    try:
+        prefix = PREFIXES[kind]
+    except KeyError as exc:
+        raise ValueError(f"Unknown ID kind: {kind}") from exc
+    return f"{prefix}-{uuid4()}"

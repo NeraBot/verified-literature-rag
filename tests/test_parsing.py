@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+import httpx
+import pytest
+
+from conftest import make_pdf
+from verified_rag.config import Settings
+from verified_rag.db import Database
+from verified_rag.parsing import (
+    GrobidClient,
+    I1ParseHandler,
+    SourceAnchorFailure,
+    parse_grobid_tei,
+    validate_source_anchors,
+)
+from verified_rag.uploads import UploadService
+from verified_rag.worker import PipelineWorker, WorkerRepository
+
+
+VALID_TEI = b"""<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <teiHeader><fileDesc><titleStmt><title>Example</title></titleStmt></fileDesc></teiHeader>
+  <facsimile>
+    <surface n="1" ulx="0" uly="0" lrx="612" lry="792"/>
+  </facsimile>
+  <text>
+    <body>
+      <div>
+        <head coords="1,40,80,120,14">Methods</head>
+        <p coords="1,40,110,500,40"><s coords="1,40,110,500,20">We tested the system.</s></p>
+        <figure type="table" coords="1,50,200,400,120">
+          <head>Table 1</head><figDesc>Primary results</figDesc>
+          <table><row><cell>Accuracy</cell><cell>0.95</cell></row></table>
+        </figure>
+      </div>
+    </body>
+    <back>
+      <listBibl>
+        <biblStruct coords="1,40,500,500,30">
+          <analytic><author><persName><forename>Ada</forename><surname>Lovelace</surname></persName></author>
+          <title level="a">Prior Work</title></analytic>
+          <monogr><imprint><date when="2024"/></imprint></monogr>
+          <idno type="DOI">10.1000/XYZ</idno>
+        </biblStruct>
+      </listBibl>
+    </back>
+  </text>
+</TEI>
+"""
+
+
+def grobid_transport(tei: bytes = VALID_TEI, *, status_code: int = 200):
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/version":
+            return httpx.Response(200, text="0.9.0")
+        if request.url.path == "/api/processFulltextDocument":
+            body = request.read()
+            assert b"segmentSentences" in body
+            assert b"teiCoordinates" in body
+            assert b"application/pdf" in body
+            return httpx.Response(status_code, content=tei)
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handle)
+
+
+def test_parse_grobid_tei_preserves_structure_and_coordinates() -> None:
+    parsed = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
+    validate_source_anchors(parsed, expected_page_count=1)
+
+    assert parsed.parser_version == "0.9.0"
+    assert parsed.pages[0].width == 612
+    assert parsed.chunks[0].section == "Methods"
+    assert parsed.chunks[0].text == "We tested the system."
+    assert parsed.chunks[0].boxes[0].page == 1
+    assert parsed.tables[0].caption == "Primary results"
+    assert parsed.tables[0].linearized_text == "Accuracy | 0.95"
+    assert parsed.references[0].title == "Prior Work"
+    assert parsed.references[0].doi == "10.1000/xyz"
+    assert parsed.references[0].year == 2024
+
+
+def test_source_anchor_validation_rejects_missing_coordinates() -> None:
+    parsed = parse_grobid_tei(
+        VALID_TEI.replace(b'<p coords="1,40,110,500,40">', b"<p>").replace(
+            b'<s coords="1,40,110,500,20">', b"<s>"
+        ),
+        parser_version="0.9.0",
+    )
+    with pytest.raises(SourceAnchorFailure, match="has no PDF source coordinates"):
+        validate_source_anchors(parsed, expected_page_count=1)
+
+
+def test_source_anchor_validation_rejects_incomplete_page_map() -> None:
+    parsed = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
+    with pytest.raises(SourceAnchorFailure, match="Page map is incomplete"):
+        validate_source_anchors(parsed, expected_page_count=2)
+
+
+def test_grobid_client_uses_versioned_coordinate_request(
+    settings: Settings, tmp_path: Path
+) -> None:
+    pdf_path = tmp_path / "source.pdf"
+    pdf_path.write_bytes(make_pdf())
+    parsed = GrobidClient(settings, transport=grobid_transport()).parse_pdf(pdf_path)
+    assert parsed.parser_version == "0.9.0"
+    assert parsed.tei_xml == VALID_TEI
+
+
+def test_i1_worker_persists_staged_parse_and_requeues_i2(
+    database: Database, settings: Settings
+) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="parse success")),
+        filename="paper.pdf",
+        content_type="application/pdf",
+        title="Parsed paper",
+    )
+    handler = I1ParseHandler(
+        database,
+        settings,
+        client=GrobidClient(settings, transport=grobid_transport()),
+    )
+    worker = PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-worker",
+        handlers={"I1_parse": handler},
+    )
+
+    claim = worker.run_once()
+    assert claim is not None and claim.run_id == registration.run_id
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT * FROM pipeline_runs WHERE run_id = ?", (registration.run_id,)
+        ).fetchone()
+        parse = connection.execute(
+            "SELECT * FROM document_parses WHERE run_id = ?", (registration.run_id,)
+        ).fetchone()
+        chunk = connection.execute(
+            "SELECT * FROM document_chunks WHERE parse_id = ?", (parse["parse_id"],)
+        ).fetchone()
+        table_count = connection.execute(
+            "SELECT count(*) FROM parsed_tables WHERE parse_id = ?", (parse["parse_id"],)
+        ).fetchone()[0]
+        reference_count = connection.execute(
+            "SELECT count(*) FROM parsed_references WHERE parse_id = ?", (parse["parse_id"],)
+        ).fetchone()[0]
+        document = connection.execute(
+            "SELECT parser_version, page_map_json FROM document_versions WHERE document_version_id = ?",
+            (registration.document_version_id,),
+        ).fetchone()
+
+    assert run["status"] == "queued"
+    assert run["current_step"] == "I2_extract"
+    assert parse["status"] == "staged"
+    assert parse["parser_version"] == "0.9.0"
+    assert not Path(parse["tei_path"]).is_absolute()
+    assert (settings.data_dir.resolve() / parse["tei_path"]).read_bytes() == VALID_TEI
+    assert chunk["text_content"] == "We tested the system."
+    assert chunk["page_start"] == 1
+    assert table_count == 1
+    assert reference_count == 1
+    assert document["parser_version"] is None
+    assert document["page_map_json"] is None
+
+
+def test_i1_grobid_outage_is_retryable(database: Database, settings: Settings) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="parse retry")),
+        filename="retry.pdf",
+        content_type="application/pdf",
+        title="Retry paper",
+    )
+    handler = I1ParseHandler(
+        database,
+        settings,
+        client=GrobidClient(settings, transport=grobid_transport(status_code=503)),
+    )
+    PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-worker",
+        handlers={"I1_parse": handler},
+    ).run_once()
+
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status, retry_count, error_code FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        assert connection.execute("SELECT count(*) FROM document_parses").fetchone()[0] == 0
+    assert tuple(run) == ("retrying", 1, "grobid_unavailable")
