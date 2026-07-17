@@ -34,6 +34,6 @@ where = ["src"]
 verified_rag = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
-addopts = "-q --basetemp=work/pytest --cov-fail-under=85"
+addopts = "-q --basetemp=.pytest-tmp --cov-fail-under=85"
 testpaths = ["tests"]
 pythonpath = ["src"]
