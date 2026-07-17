@@ -373,10 +373,28 @@ def test_failed_verification_can_be_explicitly_excluded_and_requeued(
         failed = connection.execute(
             "SELECT claim_id FROM claims WHERE verification_status = 'failed'"
         ).fetchone()
+        failed_span = connection.execute(
+            """
+            SELECT ce.span_id FROM claim_evidence ce
+            JOIN claims c ON c.claim_id = ce.claim_id
+            WHERE c.verification_status = 'failed' LIMIT 1
+            """
+        ).fetchone()
     assert tuple(run) == ("failed", "verification_blocked")
     assert failed is not None
+    assert failed_span is not None
 
     with TestClient(create_app(settings)) as client:
+        help_response = client.get(f"/help?run={registration.run_id}")
+        diagnostic_evidence = client.get(
+            f"/help/runs/{registration.run_id}/evidence/{failed_span['span_id']}"
+        )
+        active_evidence = client.get(f"/evidence/{failed_span['span_id']}")
+        assert help_response.status_code == 200
+        assert "Failed verification items" in help_response.text
+        assert diagnostic_evidence.status_code == 200
+        assert "Not verified · not active evidence" in diagnostic_evidence.text
+        assert active_evidence.status_code == 404
         replacement = client.post(
             f"/api/runs/{registration.run_id}/retry-extraction"
         )

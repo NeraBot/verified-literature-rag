@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
+from threading import Event
 
 import pytest
 
@@ -192,3 +193,102 @@ def test_pipeline_worker_does_not_claim_unknown_stages(
         WorkerRepository(database, settings), owner="worker-a", handlers={"I1_parse": lambda _: StepOutcome(None)}
     )
     assert worker.run_once() is None
+
+
+def test_pipeline_worker_renews_lease_during_long_handler(
+    database: Database, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registration = registered_run(database, settings, "heartbeat")
+    repository = WorkerRepository(database, settings)
+    renewed = Event()
+    original_renew = repository.renew_lease
+
+    def track_renewal(claim):
+        result = original_renew(claim)
+        renewed.set()
+        return result
+
+    monkeypatch.setattr(repository, "renew_lease", track_renewal)
+
+    def wait_for_heartbeat(_claim):
+        assert renewed.wait(timeout=1)
+        return StepOutcome(next_step="I2_extract")
+
+    worker = PipelineWorker(
+        repository,
+        owner="worker-heartbeat",
+        handlers={"I1_parse": wait_for_heartbeat},
+        heartbeat_interval_seconds=0.01,
+    )
+
+    assert worker.run_once() is not None
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        renewals = connection.execute(
+            """
+            SELECT count(*) FROM pipeline_run_events
+            WHERE run_id = ? AND event_type = 'lease_renewed'
+            """,
+            (registration.run_id,),
+        ).fetchone()[0]
+
+    assert run["status"] == "queued"
+    assert run["current_step"] == "I2_extract"
+    assert renewals >= 1
+
+
+def test_cancellation_discards_in_flight_result_at_safe_checkpoint(
+    database: Database, settings: Settings
+) -> None:
+    registration = registered_run(database, settings, "cancel checkpoint")
+    repository = WorkerRepository(database, settings)
+    claim = repository.claim_next("worker-cancel", supported_steps=["I1_parse"])
+    assert claim is not None
+    attempt = repository.begin_step(claim)
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE pipeline_runs SET cancel_requested = 1 WHERE run_id = ?",
+            (registration.run_id,),
+        )
+
+    def must_not_persist(connection):
+        connection.execute(
+            """
+            INSERT INTO run_artifacts (
+              artifact_id, run_id, artifact_kind, store_kind, artifact_uri,
+              status, created_at
+            ) VALUES ('ar-cancelled', ?, 'test', 'sqlite', 'discarded',
+                      'staged', '2026-07-17T00:00:00Z')
+            """,
+            (registration.run_id,),
+        )
+
+    target = repository.complete_step(
+        claim,
+        attempt,
+        StepOutcome(next_step="I2_extract", persist=must_not_persist),
+    )
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        step = connection.execute(
+            """
+            SELECT status FROM pipeline_steps
+            WHERE run_id = ? AND step_name = 'I1_parse' AND attempt = ?
+            """,
+            (registration.run_id, attempt),
+        ).fetchone()
+        artifact = connection.execute(
+            "SELECT 1 FROM run_artifacts WHERE artifact_id = 'ar-cancelled'"
+        ).fetchone()
+
+    assert target == "cancelled"
+    assert run["status"] == "cancelled"
+    assert run["current_step"] == "I1_parse"
+    assert step["status"] == "cancelled"
+    assert artifact is None

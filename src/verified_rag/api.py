@@ -15,10 +15,20 @@ from verified_rag.ask import (
 )
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
+from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
-from verified_rag.ui import ask_view, evidence_view, library_view, paper_view, upload_view
+from verified_rag.timing import estimate_run_timing
+from verified_rag.ui import (
+    ask_view,
+    diagnostic_evidence_view,
+    evidence_view,
+    help_view,
+    library_view,
+    paper_view,
+    upload_view,
+)
 from verified_rag.uploads import DuplicateDocument, ProbableDuplicate, UploadError, UploadService
 
 
@@ -96,12 +106,18 @@ def create_app(
         with request.app.state.database.connection() as connection:
             rows = connection.execute(
                 """
-                SELECT run_id, status, current_step, error_message FROM pipeline_runs
-                WHERE run_kind IN ('ingestion','re_extraction')
-                ORDER BY updated_at DESC LIMIT 20
+                SELECT r.run_id, r.paper_id, r.status, r.current_step, r.error_code,
+                       r.error_message, r.cancel_requested, p.title
+                FROM pipeline_runs r JOIN papers p ON p.paper_id = r.paper_id
+                WHERE r.run_kind IN ('ingestion','re_extraction')
+                ORDER BY r.updated_at DESC LIMIT 20
                 """
             ).fetchall()
-        return upload_view([dict(row) for row in rows])
+        return upload_view(
+            [dict(row) for row in rows],
+            max_upload_bytes=request.app.state.settings.max_upload_bytes,
+            max_pdf_pages=request.app.state.settings.max_pdf_pages,
+        )
 
     @app.get("/library", response_class=HTMLResponse, include_in_schema=False)
     def library_page(request: Request) -> str:
@@ -110,6 +126,68 @@ def create_app(
                 "SELECT paper_id, title, doi, status FROM papers ORDER BY created_at DESC"
             ).fetchall()
         return library_view([dict(row) for row in rows])
+
+    @app.get("/help", response_class=HTMLResponse, include_in_schema=False)
+    def help_page(
+        request: Request,
+        code: str | None = Query(default=None),
+        run: str | None = Query(default=None),
+    ) -> str:
+        run_data = None
+        diagnostic = None
+        with request.app.state.database.connection() as connection:
+            if run is not None:
+                row = connection.execute(
+                    "SELECT * FROM pipeline_runs WHERE run_id = ?", (run,)
+                ).fetchone()
+                if row is None:
+                    raise HTTPException(status_code=404, detail="Run not found")
+                run_data = dict(row)
+                diagnostic = run_diagnostics(connection, run_data)
+            elif code is not None:
+                diagnostic = {
+                    **guide_for(code),
+                    "error_code": code,
+                    "failed_items": [],
+                }
+        return help_view(ERROR_GUIDES, diagnostic=diagnostic, run=run_data)
+
+    @app.get(
+        "/help/runs/{run_id}/evidence/{span_id}",
+        response_class=HTMLResponse,
+        include_in_schema=False,
+    )
+    def diagnostic_evidence_page(request: Request, run_id: str, span_id: str) -> str:
+        with request.app.state.database.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT r.run_id, s.span_id, s.quote_text, s.page_start, s.section,
+                       c.claim_text, vr.reason,
+                       COALESCE(dc.text_content,
+                         trim(COALESCE(pt.caption || ' ', '') ||
+                              COALESCE(pt.linearized_text, ''))) AS source_text
+                FROM pipeline_runs r
+                JOIN extractions e ON e.run_id = r.run_id
+                JOIN claims c ON c.extraction_id = e.extraction_id
+                JOIN claim_evidence ce ON ce.claim_id = c.claim_id
+                JOIN evidence_spans s ON s.span_id = ce.span_id
+                LEFT JOIN document_chunks dc
+                  ON s.source_locator_kind = 'chunk' AND dc.chunk_id = s.source_locator_id
+                LEFT JOIN parsed_tables pt
+                  ON s.source_locator_kind = 'table' AND pt.table_id = s.source_locator_id
+                LEFT JOIN verification_results vr
+                  ON vr.target_type = 'claim' AND vr.target_id = c.claim_id
+                  AND vr.attempt = (
+                    SELECT max(latest.attempt) FROM verification_results latest
+                    WHERE latest.target_type = 'claim' AND latest.target_id = c.claim_id
+                  )
+                WHERE r.run_id = ? AND s.span_id = ?
+                """,
+                (run_id, span_id),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=404, detail="Diagnostic evidence not found")
+        return diagnostic_evidence_view(dict(row))
 
     @app.get("/library/{paper_id}", response_class=HTMLResponse, include_in_schema=False)
     def paper_page(request: Request, paper_id: str) -> str:
@@ -152,10 +230,11 @@ def create_app(
         with request.app.state.database.connection() as connection:
             rows = connection.execute(
                 """
-                SELECT run_id, paper_id, document_version_id, run_kind, status,
-                       current_step, retry_count, updated_at, error_code, error_message
-                FROM pipeline_runs
-                ORDER BY updated_at DESC, run_id DESC
+                SELECT r.run_id, r.paper_id, r.document_version_id, r.run_kind, r.status,
+                       r.current_step, r.retry_count, r.updated_at, r.error_code,
+                       r.error_message, r.cancel_requested, p.title
+                FROM pipeline_runs r JOIN papers p ON p.paper_id = r.paper_id
+                ORDER BY r.updated_at DESC, r.run_id DESC
                 LIMIT ?
                 """,
                 (limit,),
@@ -184,10 +263,148 @@ def create_app(
                 """,
                 (run_id,),
             ).fetchall()
+            run_data = dict(run)
+            step_data = [dict(step) for step in steps]
+            timing = estimate_run_timing(connection, run_data, step_data)
+            diagnostics = (
+                run_diagnostics(connection, run_data)
+                if run_data["status"] == "failed"
+                else None
+            )
         return {
-            "run": dict(run),
-            "steps": [dict(step) for step in steps],
+            "run": run_data,
+            "steps": step_data,
             "events": [dict(event) for event in events],
+            "timing": timing,
+            "diagnostics": diagnostics,
+        }
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel_run(request: Request, run_id: str) -> dict[str, object]:
+        now = utc_now()
+        with request.app.state.database.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                run = connection.execute(
+                    "SELECT status, current_step, cancel_requested FROM pipeline_runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchone()
+                if run is None:
+                    raise HTTPException(status_code=404, detail="Run not found")
+                if run["status"] == "running" and run["cancel_requested"]:
+                    connection.rollback()
+                    return {
+                        "run_id": run_id,
+                        "status": "cancel_requested",
+                        "current_step": run["current_step"],
+                        "message": "Cancellation is already waiting for a safe checkpoint.",
+                    }
+                if run["status"] in {"active", "completed", "failed", "cancelled"}:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"A {run['status']} run cannot be cancelled.",
+                    )
+                if run["status"] == "running":
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs SET cancel_requested = 1, updated_at = ?
+                        WHERE run_id = ? AND status = 'running'
+                        """,
+                        (now, run_id),
+                    )
+                    event_type = "cancel_requested"
+                    target_status = "running"
+                    response_status = "cancel_requested"
+                    message = (
+                        "Cancellation requested. The current external model/parser call may "
+                        "finish, but its result will be discarded at the safe checkpoint."
+                    )
+                else:
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs SET status = 'cancelled', cancel_requested = 1,
+                          updated_at = ?, finished_at = ?, lease_owner = NULL,
+                          lease_expires_at = NULL
+                        WHERE run_id = ?
+                        """,
+                        (now, now, run_id),
+                    )
+                    event_type = "cancelled"
+                    target_status = "cancelled"
+                    response_status = "cancelled"
+                    message = "The queued ingestion was cancelled before the next step began."
+                connection.execute(
+                    """
+                    INSERT INTO pipeline_run_events (
+                      event_id, run_id, event_type, from_status, to_status,
+                      details_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("event"),
+                        run_id,
+                        event_type,
+                        run["status"],
+                        target_status,
+                        json.dumps({"step": run["current_step"]}),
+                        now,
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+        return {
+            "run_id": run_id,
+            "status": response_status,
+            "current_step": run["current_step"],
+            "message": message,
+            "can_resume": response_status == "cancelled",
+        }
+
+    @app.post("/api/runs/{run_id}/resume")
+    def resume_cancelled_run(request: Request, run_id: str) -> dict[str, object]:
+        now = utc_now()
+        with request.app.state.database.connection() as connection, connection:
+            run = connection.execute(
+                "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run is None:
+                raise HTTPException(status_code=404, detail="Run not found")
+            if run["status"] != "cancelled" or not run["current_step"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Only a cancelled run with a remaining stage can be resumed.",
+                )
+            connection.execute(
+                """
+                UPDATE pipeline_runs SET status = 'queued', cancel_requested = 0,
+                  updated_at = ?, finished_at = NULL, error_code = NULL,
+                  error_message = NULL
+                WHERE run_id = ?
+                """,
+                (now, run_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO pipeline_run_events (
+                  event_id, run_id, event_type, from_status, to_status,
+                  details_json, created_at
+                ) VALUES (?, ?, 'requeued', 'cancelled', 'queued', ?, ?)
+                """,
+                (
+                    new_id("event"),
+                    run_id,
+                    json.dumps({"step": run["current_step"]}),
+                    now,
+                ),
+            )
+        return {
+            "run_id": run_id,
+            "status": "queued",
+            "current_step": run["current_step"],
         }
 
     @app.post("/api/runs/{run_id}/exclude-failed")

@@ -17,7 +17,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 4}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 5}
     assert response.status_code == 201
     assert response.json()["status"] == "queued"
     assert response.json()["current_step"] == "I1_parse"
@@ -56,8 +56,94 @@ def test_run_activity_endpoints(settings: Settings) -> None:
 
     assert listing.status_code == 200
     assert listing.json()[0]["run_id"] == uploaded["run_id"]
+    assert listing.json()[0]["title"] == "Activity paper"
     assert detail.status_code == 200
     assert detail.json()["run"]["current_step"] == "I1_parse"
     assert detail.json()["steps"][0]["step_name"] == "I0_validate"
     assert detail.json()["events"] == []
+    assert detail.json()["timing"]["eta_lower_seconds"] > 0
+    assert detail.json()["timing"]["eta_upper_seconds"] >= detail.json()["timing"]["eta_lower_seconds"]
+    assert detail.json()["timing"]["confidence"] == "low"
+    assert detail.json()["timing"]["basis"] == "laptop_baseline"
     assert missing.status_code == 404
+
+
+def test_upload_page_has_durable_progress_feedback(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        response = client.get("/upload")
+
+    assert response.status_code == 200
+    assert "location.reload" not in response.text
+    assert "XMLHttpRequest" in response.text
+    assert 'id="upload-progress"' in response.text
+    assert 'aria-live="polite"' in response.text
+    assert "Upload complete. Checking PDF structure" in response.text
+    assert "Processing failed at" in response.text
+    assert "Estimated completion:" in response.text
+    assert "conservative laptop baseline" in response.text
+    assert "Cancel ingestion" in response.text
+    assert '<a href="/help">Help</a>' in response.text
+    assert str(settings.max_upload_bytes) in response.text
+    assert str(settings.max_pdf_pages) in response.text
+
+
+def test_upload_endpoint_returns_actionable_invalid_pdf_error(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        response = client.post(
+            "/api/uploads",
+            files={"file": ("not-a-paper.pdf", b"plain text", "application/pdf")},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["detail"]["code"] == "invalid_pdf"
+    assert response.json()["detail"]["message"]
+
+
+def test_queued_ingestion_can_be_cancelled_and_resumed(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        uploaded = client.post(
+            "/api/uploads",
+            files={"file": ("paper.pdf", make_pdf(marker="cancel api"), "application/pdf")},
+            data={"title": "Cancellable paper"},
+        ).json()
+        cancelled = client.post(f"/api/runs/{uploaded['run_id']}/cancel")
+        cancelled_detail = client.get(f"/api/runs/{uploaded['run_id']}")
+        resumed = client.post(f"/api/runs/{uploaded['run_id']}/resume")
+
+    assert cancelled.status_code == 200
+    assert cancelled.json()["status"] == "cancelled"
+    assert cancelled.json()["can_resume"] is True
+    assert cancelled_detail.json()["run"]["status"] == "cancelled"
+    assert cancelled_detail.json()["events"][-1]["event_type"] == "cancelled"
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "queued"
+    assert resumed.json()["current_step"] == "I1_parse"
+
+
+def test_failed_run_exposes_plain_language_help(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        uploaded = client.post(
+            "/api/uploads",
+            files={"file": ("paper.pdf", make_pdf(marker="help api"), "application/pdf")},
+            data={"title": "Help paper"},
+        ).json()
+        with client.app.state.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE pipeline_runs SET status = 'failed', current_step = 'I3_verify',
+                  error_code = 'verification_blocked',
+                  error_message = 'One field failed verification.'
+                WHERE run_id = ?
+                """,
+                (uploaded["run_id"],),
+            )
+        detail = client.get(f"/api/runs/{uploaded['run_id']}")
+        help_page = client.get(f"/help?run={uploaded['run_id']}")
+
+    assert detail.json()["diagnostics"]["title"] == (
+        "Extracted claims did not pass source verification"
+    )
+    assert detail.json()["diagnostics"]["help_url"].endswith(uploaded["run_id"])
+    assert help_page.status_code == 200
+    assert "The paper was deliberately not activated" in help_page.text
+    assert uploaded["run_id"] in help_page.text

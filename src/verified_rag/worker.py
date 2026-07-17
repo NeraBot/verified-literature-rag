@@ -4,6 +4,7 @@ import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from threading import Event, Thread
 from typing import Callable, Mapping, Protocol, Sequence
 
 from verified_rag.config import Settings, canonical_json
@@ -262,6 +263,41 @@ class WorkerRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 run = self._assert_lease(connection, claim, completed_at)
+                if run["cancel_requested"]:
+                    connection.execute(
+                        """
+                        UPDATE pipeline_steps
+                        SET status = 'cancelled', finished_at = ?,
+                            error_message = 'Cancelled by user at a safe checkpoint.'
+                        WHERE run_id = ? AND step_name = ? AND attempt = ?
+                          AND status = 'running'
+                        """,
+                        (completed_at, claim.run_id, claim.current_step, attempt),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs
+                        SET status = 'cancelled', updated_at = ?, finished_at = ?,
+                            lease_owner = NULL, lease_expires_at = NULL
+                        WHERE run_id = ? AND status = 'running' AND lease_owner = ?
+                        """,
+                        (completed_at, completed_at, claim.run_id, claim.owner),
+                    )
+                    self._event(
+                        connection,
+                        claim.run_id,
+                        "cancelled",
+                        "running",
+                        "cancelled",
+                        {
+                            "step": claim.current_step,
+                            "attempt": attempt,
+                            "result_discarded": True,
+                        },
+                        completed_at,
+                    )
+                    connection.commit()
+                    return "cancelled"
                 if outcome.persist is not None:
                     outcome.persist(connection)
                 connection.execute(
@@ -281,10 +317,7 @@ class WorkerRepository:
                 )
                 target = outcome.target_status
                 event_type = "step_completed"
-                if run["cancel_requested"]:
-                    target = "cancelled"
-                    event_type = "cancelled"
-                elif run["pause_requested"] and target == "queued":
+                if run["pause_requested"] and target == "queued":
                     target = "paused"
                     event_type = "paused"
                 terminal = target in {"active", "completed", "cancelled"}
@@ -511,10 +544,53 @@ class PipelineWorker:
         *,
         owner: str,
         handlers: Mapping[str, StepHandler],
+        heartbeat_interval_seconds: float | None = None,
     ):
         self.repository = repository
         self.owner = owner
         self.handlers = dict(handlers)
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds or max(
+            1.0, min(60.0, repository.settings.worker_lease_seconds / 3)
+        )
+
+    def _run_handler_with_heartbeat(
+        self, claim: RunClaim
+    ) -> StepOutcome:
+        stop = Event()
+        heartbeat_errors: list[Exception] = []
+
+        def heartbeat() -> None:
+            while not stop.wait(self.heartbeat_interval_seconds):
+                try:
+                    self.repository.renew_lease(claim)
+                except Exception as exc:
+                    heartbeat_errors.append(exc)
+                    return
+
+        thread = Thread(
+            target=heartbeat,
+            name=f"lease-heartbeat-{claim.run_id}",
+            daemon=True,
+        )
+        thread.start()
+        try:
+            outcome = self.handlers[claim.current_step](claim)
+        finally:
+            stop.set()
+            thread.join(timeout=self.heartbeat_interval_seconds + 1)
+        if heartbeat_errors:
+            raise heartbeat_errors[0]
+        return outcome
+
+    def _fail_if_owned(
+        self, claim: RunClaim, attempt: int, failure: StepFailure
+    ) -> None:
+        try:
+            self.repository.fail_step(claim, attempt, failure)
+        except LeaseLost:
+            # Another worker can safely recover the expired checkpoint. A lost
+            # lease must not terminate the continuous worker process.
+            return
 
     def run_once(self) -> RunClaim | None:
         claim = self.repository.claim_next(
@@ -524,12 +600,14 @@ class PipelineWorker:
             return None
         attempt = self.repository.begin_step(claim)
         try:
-            outcome = self.handlers[claim.current_step](claim)
+            outcome = self._run_handler_with_heartbeat(claim)
         except StepFailure as failure:
-            self.repository.fail_step(claim, attempt, failure)
+            self._fail_if_owned(claim, attempt, failure)
+            return claim
+        except LeaseLost:
             return claim
         except Exception as exc:
-            self.repository.fail_step(
+            self._fail_if_owned(
                 claim,
                 attempt,
                 PermanentStepFailure(f"Unhandled {type(exc).__name__}: {exc}"),
@@ -537,8 +615,10 @@ class PipelineWorker:
             return claim
         try:
             self.repository.complete_step(claim, attempt, outcome)
+        except LeaseLost:
+            return claim
         except Exception as exc:
-            self.repository.fail_step(
+            self._fail_if_owned(
                 claim,
                 attempt,
                 PermanentStepFailure(f"Checkpoint persistence failed: {exc}"),
