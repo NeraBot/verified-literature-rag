@@ -1,23 +1,29 @@
 # Verified Literature RAG
 
 This repository implements the personal, single-researcher system described in
-`verified-rag-design-revised.md`. The current work is the Phase 1 foundation:
-authoritative SQLite state, immutable configuration provenance, durable runs,
-and upload validation/hash/document registration.
+`verified-rag-design-revised.md`. Phase 1 provides an end-to-end trustworthy
+single-paper path: authoritative SQLite state, durable ingestion, immutable
+parse and claim provenance, source verification, atomic activation, verified
+lookup, and local trust-facing UI views.
 
 ## Current vertical slice
 
-An accepted upload is validated as a PDF, bounded by configured byte and page
-limits, hashed with SHA-256, checked for exact and probable duplicates, copied
-to an application-generated path, and registered as:
+An accepted upload is validated, hashed, duplicate-checked, and registered as
+a durable ingestion run. The single worker then executes:
 
-1. a pending paper;
-2. an exact document version;
-3. a queued ingestion run; and
-4. a completed durable `I0_validate` checkpoint.
+1. `I1_parse`: GROBID structure, exact page coordinates, chunks, tables,
+   structured table cells, and references;
+2. `I2_extract`: schema-constrained claims, study attributes, proposed verbatim
+   evidence, and a separately labelled unverified navigation summary;
+3. `I3_verify`: deterministic quote/source-anchor checks plus contextual model
+   verification of faithfulness, qualifications, and hedges; and
+4. `I6_activate`: checksum a rebuildable run index and atomically expose only
+   the verified extraction in SQLite.
 
-No pending paper is queryable. Later Phase 1 stages will parse, extract, verify,
-stage index artifacts, and activate the paper in a short SQLite transaction.
+Pending and staged papers are never queryable. Failed fields block activation
+until a changed extraction is retried or the field is explicitly excluded with
+an audit record. Fast lookup returns only current verified or qualified claims
+with inspectable evidence.
 
 ## Development
 
@@ -26,22 +32,22 @@ python -m pip install -e ".[dev]"
 docker compose up -d grobid
 verified-rag init-db
 verified-rag serve
-verified-rag worker-once
+verified-rag worker
+verified-rag phase1-goldens
 pytest
 ```
 
 Configuration uses `VRAG_` environment variables; see `.env.example`. Runtime
 state defaults to `./data` and is ignored by Git.
 
-The evolving design-to-implementation map is in
-`docs/implementation-checklist.md`. Compatibility-sensitive decisions are in
-`docs/architecture-decisions.md`.
+Open `http://127.0.0.1:8000/upload` for upload/activity and `/library` for active
+papers, verified claims, and the evidence inspector. `worker-once` remains
+available for development and processes one supported durable checkpoint.
 
-`worker-once` claims one supported durable step. At present that is I1: it sends
-the registered PDF to the configured GROBID endpoint, requests paragraph,
-sentence, heading, table, reference, note, and title coordinates, validates the
-returned page map, stores immutable staged parse artifacts, and requeues the run
-at `I2_extract`.
+The extraction and verification adapters use an OpenAI-compatible local
+`/chat/completions` endpoint with strict JSON schemas. Configure the endpoint
+and model names before processing reaches I2. Compatibility-sensitive decisions
+are recorded in `docs/architecture-decisions.md`.
 
 The Compose service pins the official `grobid/grobid:0.9.0-full` image. The
 full image is selected for extraction accuracy; Docker-host GPU support should

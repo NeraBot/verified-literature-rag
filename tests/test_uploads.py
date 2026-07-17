@@ -207,11 +207,24 @@ def test_schema_rejects_claim_evidence_from_another_document(
         )
         connection.execute(
             """
-            INSERT INTO evidence_spans (
-              span_id, document_version_id, chunk_id, quote_text, normalized_quote_hash,
-              page_start, page_end, source_kind, created_at, parse_id
-            ) VALUES ('sp-wrong', ?, 'chunk-two', 'Quote', 'hash', 1, 1, 'text',
-                      '2026-01-01T00:00:00Z', 'dp-two')
+            INSERT INTO document_chunks (
+              chunk_id, parse_id, run_id, paper_id, document_version_id, ordinal,
+              text_content, page_start, page_end, char_start, char_end, bbox_json,
+              source_kind, created_at
+            ) VALUES ('chunk-two', 'dp-two', ?, ?, ?, 0, 'Quote', 1, 1, 0, 5,
+                      '[{"page":1,"x":1,"y":1,"width":10,"height":10}]', 'text',
+                      '2026-01-01T00:00:00Z')
+            """,
+            (second.run_id, second.paper_id, second.document_version_id),
+        )
+        connection.execute(
+            """
+                INSERT INTO evidence_spans (
+                  span_id, document_version_id, chunk_id, quote_text, normalized_quote_hash,
+                  page_start, page_end, source_kind, created_at, parse_id,
+                  source_locator_kind, source_locator_id
+                ) VALUES ('sp-wrong', ?, 'chunk-two', 'Quote', 'hash', 1, 1, 'text',
+                          '2026-01-01T00:00:00Z', 'dp-two', 'chunk', 'chunk-two')
             """,
             (second.document_version_id,),
         )

@@ -23,6 +23,9 @@ PREFIXES = {
     "table": "tb",
     "reference": "rf",
     "chunk": "ch",
+    "verification": "vf",
+    "exclusion": "ex",
+    "index_generation": "ig",
 }
 
 

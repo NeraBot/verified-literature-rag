@@ -23,9 +23,15 @@ class StepFailure(RuntimeError):
     code = "step_failure"
     retryable = False
 
-    def __init__(self, message: str):
+    def __init__(
+        self,
+        message: str,
+        *,
+        persist: Callable[[sqlite3.Connection], None] | None = None,
+    ):
         super().__init__(message)
         self.message = message
+        self.persist = persist
 
 
 class RetryableStepFailure(StepFailure):
@@ -328,6 +334,8 @@ class WorkerRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 run = self._assert_lease(connection, claim, failed_at)
+                if failure.persist is not None:
+                    failure.persist(connection)
                 retry_count = run["retry_count"] + 1
                 target = (
                     "retrying"

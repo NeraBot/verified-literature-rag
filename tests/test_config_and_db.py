@@ -33,6 +33,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
     assert [(row["version"], row["name"]) for row in migration] == [
         (1, "0001_initial_schema.sql"),
         (2, "0002_worker_and_parsing.sql"),
+        (3, "0003_extraction_verification_activation.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -53,6 +54,9 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "document_chunks",
         "parsed_tables",
         "parsed_references",
+        "verification_results",
+        "field_exclusions",
+        "index_generations",
     }.issubset(tables)
 
 

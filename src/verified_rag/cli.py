@@ -3,13 +3,18 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import time
 
 import uvicorn
 
 from verified_rag.api import create_app
-from verified_rag.config import Settings
+from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.parsing import I1ParseHandler
+from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
+from verified_rag.verification import I3VerifyHandler, OpenAICompatibleVerificationProvider
+from verified_rag.activation import I6ActivationHandler
+from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.worker import PipelineWorker, WorkerRepository
 
 
@@ -26,7 +31,26 @@ def build_parser() -> argparse.ArgumentParser:
     worker_once.add_argument(
         "--owner", default=f"{socket.gethostname()}-{os.getpid()}"
     )
+    worker = subparsers.add_parser("worker", help="Run the durable single worker continuously")
+    worker.add_argument("--owner", default=f"{socket.gethostname()}-{os.getpid()}")
+    worker.add_argument("--poll-seconds", type=float, default=1.0)
+    subparsers.add_parser("phase1-goldens", help="Run fact/table/qualifier goldens")
     return parser
+
+
+def build_worker(database: Database, settings: Settings, owner: str) -> PipelineWorker:
+    extraction = OpenAICompatibleExtractionProvider(settings)
+    verification = OpenAICompatibleVerificationProvider(settings)
+    return PipelineWorker(
+        WorkerRepository(database, settings),
+        owner=owner,
+        handlers={
+            "I1_parse": I1ParseHandler(database, settings),
+            "I2_extract": I2ExtractHandler(database, settings, extraction),
+            "I3_verify": I3VerifyHandler(database, settings, verification),
+            "I6_activate": I6ActivationHandler(database, settings),
+        },
+    )
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -42,13 +66,26 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "worker-once":
         database = Database(settings)
         database.initialize()
-        worker = PipelineWorker(
-            WorkerRepository(database, settings),
-            owner=args.owner,
-            handlers={"I1_parse": I1ParseHandler(database, settings)},
-        )
+        worker = build_worker(database, settings, args.owner)
         claim = worker.run_once()
         print(f"Processed {claim.run_id}:{claim.current_step}" if claim else "No supported work queued")
+        return
+    if args.command == "worker":
+        database = Database(settings)
+        database.initialize()
+        worker = build_worker(database, settings, args.owner)
+        try:
+            while True:
+                if worker.run_once() is None:
+                    time.sleep(max(args.poll_seconds, 0.1))
+        except KeyboardInterrupt:
+            print("Worker stopped")
+        return
+    if args.command == "phase1-goldens":
+        database = Database(settings)
+        database.initialize()
+        result = Phase1GoldenHarness(database).run()
+        print(canonical_json(result))
 
 
 if __name__ == "__main__":

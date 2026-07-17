@@ -38,6 +38,10 @@ class Settings(BaseSettings):
     auto_recover_interrupted_runs: bool = True
     grobid_url: str = "http://127.0.0.1:8070"
     grobid_timeout_seconds: float = Field(default=180.0, gt=0)
+    llm_base_url: str = "http://127.0.0.1:11434/v1"
+    extraction_model: str = "unconfigured"
+    verification_model: str = "unconfigured"
+    llm_timeout_seconds: float = Field(default=300.0, gt=0)
 
     @model_validator(mode="after")
     def lease_outlasts_parser_request(self) -> "Settings":
@@ -85,7 +89,7 @@ DEFAULT_CONFIG = {
         "table_extraction": "unconfigured",
     },
     "extraction_model": {
-        "endpoint": "local",
+        "endpoint": "http://127.0.0.1:11434/v1",
         "model": "unconfigured",
         "revision": "unconfigured",
         "quantization": "unconfigured",

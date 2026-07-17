@@ -108,6 +108,10 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
 
 def ensure_default_config(connection: sqlite3.Connection, settings: Settings) -> str:
     config = dict(DEFAULT_CONFIG)
+    config["extraction_model"] = dict(config["extraction_model"])
+    config["extraction_model"]["endpoint"] = settings.llm_base_url
+    config["extraction_model"]["model"] = settings.extraction_model
+    config["extraction_model"]["verification_model"] = settings.verification_model
     config["reviewer_model"] = dict(config["reviewer_model"])
     config["reviewer_model"]["policy"] = settings.reviewer_policy
     version = default_config_version(config)

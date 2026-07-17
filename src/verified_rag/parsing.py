@@ -53,6 +53,7 @@ class ParsedTable(BaseModel):
     ordinal: int = Field(ge=0)
     caption: str | None = None
     linearized_text: str | None = None
+    cells: list[dict[str, object]] = Field(default_factory=list)
     boxes: list[SourceBox]
 
 
@@ -164,13 +165,30 @@ def parse_grobid_tei(tei_xml: bytes, *, parser_version: str) -> ParsedDocument:
             figure.find("./tei:head", NS)
         )
         table_node = figure.find("./tei:table", NS)
-        cells = [_text(cell) for cell in table_node.findall(".//tei:cell", NS)] if table_node is not None else []
-        content = " | ".join(cell for cell in cells if cell) or _text(table_node)
+        structured_cells: list[dict[str, object]] = []
+        if table_node is not None:
+            for row_index, row in enumerate(table_node.findall("./tei:row", NS)):
+                for column_index, cell in enumerate(row.findall("./tei:cell", NS)):
+                    value = _text(cell)
+                    if value:
+                        structured_cells.append(
+                            {
+                                "row": row_index,
+                                "column": column_index,
+                                "text": value,
+                                "role": cell.attrib.get("role"),
+                                "coords": [box.model_dump() for box in _element_boxes(cell)],
+                            }
+                        )
+        content = " | ".join(
+            str(cell["text"]) for cell in structured_cells
+        ) or _text(table_node)
         tables.append(
             ParsedTable(
                 ordinal=len(tables),
                 caption=caption or None,
                 linearized_text=content or None,
+                cells=structured_cells,
                 boxes=_element_boxes(figure),
             )
         )
@@ -450,8 +468,9 @@ class I1ParseHandler:
                     """
                     INSERT INTO parsed_tables (
                       table_id, parse_id, document_version_id, ordinal, page_start,
-                      page_end, bbox_json, caption, linearized_text, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      page_end, bbox_json, caption, linearized_text, cells_json,
+                      extraction_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?)
                     """,
                     (
                         new_id("table"),
@@ -463,6 +482,7 @@ class I1ParseHandler:
                         canonical_json([box.model_dump() for box in table.boxes]),
                         table.caption,
                         table.linearized_text,
+                        canonical_json(table.cells),
                         created_at,
                     ),
                 )
