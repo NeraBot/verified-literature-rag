@@ -25,6 +25,7 @@ def make_pdf(page_count: int = 1, *, marker: str | None = None) -> bytes:
 def settings(tmp_path: Path) -> Settings:
     return Settings(
         data_dir=tmp_path / "data",
+        health_corpus_dir=tmp_path / "health-corpus",
         max_upload_bytes=2 * 1024 * 1024,
         max_pdf_pages=5,
         upload_chunk_bytes=4096,
@@ -36,4 +37,3 @@ def database(settings: Settings) -> Database:
     database = Database(settings)
     database.initialize()
     return database
-

@@ -71,6 +71,18 @@ ERROR_GUIDES: dict[str, dict[str, object]] = {
             "Use a stronger structured-output model or revise the extraction prompt.",
         ],
     },
+    "extraction_output_invalid": {
+        "title": "One extraction section returned invalid structured output",
+        "summary": (
+            "The model response for one bounded section could not be validated. Completed "
+            "sections were checkpointed and will not be repeated on the automatic retry."
+        ),
+        "steps": [
+            "Allow the automatic section retry to finish.",
+            "If the same section repeats, use a stronger extraction model or a smaller section budget.",
+            "Do not relax the exact evidence-selection checks.",
+        ],
+    },
     "verification_model_unavailable": {
         "title": "The verification model is unavailable",
         "summary": "The configured local verification model did not answer successfully.",

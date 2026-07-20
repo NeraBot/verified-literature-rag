@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 
 import httpx
@@ -10,9 +10,19 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
-from verified_rag.extraction import DOCUMENT_BOUNDARY, load_evidence_sources, normalize_evidence_text
+from verified_rag.extraction import (
+    DOCUMENT_BOUNDARY,
+    load_evidence_sources,
+    normalize_evidence_text,
+)
 from verified_rag.ids import new_id
-from verified_rag.worker import PermanentStepFailure, RetryableStepFailure, RunClaim, StepOutcome
+from verified_rag.providers import ProviderPolicyError, model_endpoint
+from verified_rag.worker import (
+    PermanentStepFailure,
+    RetryableStepFailure,
+    RunClaim,
+    StepOutcome,
+)
 
 
 class VerificationDecision(BaseModel):
@@ -47,6 +57,16 @@ class VerificationProvider(Protocol):
     ) -> VerificationDecision: ...
 
 
+class BatchVerificationDecision(VerificationDecision):
+    target_key: str
+
+
+class BatchVerificationPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decisions: list[BatchVerificationDecision]
+
+
 class VerificationUnavailable(RetryableStepFailure):
     code = "verification_model_unavailable"
 
@@ -77,14 +97,13 @@ class OpenAICompatibleVerificationProvider:
         hedges: str,
         evidence: list[dict[str, object]],
     ) -> VerificationDecision:
-        model = (
-            self.settings.verification_model
-            if self.settings.verification_model != "unconfigured"
-            else self.settings.extraction_model
-        )
-        if model == "unconfigured":
+        try:
+            endpoint = model_endpoint(self.settings, "verification")
+        except ProviderPolicyError as exc:
+            raise VerificationRejected(str(exc)) from exc
+        if endpoint.model == "unconfigured":
             raise VerificationRejected(
-                "VRAG_VERIFICATION_MODEL or VRAG_EXTRACTION_MODEL must configure a local verifier."
+                "VRAG_VERIFICATION_MODEL or VRAG_EXTRACTION_MODEL must configure a verifier."
             )
         prompt = (
             f"Verify this {target_type} against the verbatim evidence and surrounding source. "
@@ -96,16 +115,17 @@ class OpenAICompatibleVerificationProvider:
                 {"statement": statement, "hedges": hedges, "evidence": evidence}
             )
         )
-        url = self.settings.llm_base_url.rstrip("/") + "/chat/completions"
+        url = endpoint.base_url + "/chat/completions"
         try:
             with httpx.Client(
                 timeout=self.settings.llm_timeout_seconds,
                 transport=self.transport,
+                headers=endpoint.headers,
             ) as client:
                 response = client.post(
                     url,
                     json={
-                        "model": model,
+                        "model": endpoint.model,
                         "temperature": 0,
                         "max_tokens": self.settings.verification_max_output_tokens,
                         "messages": [
@@ -128,7 +148,9 @@ class OpenAICompatibleVerificationProvider:
                 payload = json.loads(content) if isinstance(content, str) else content
                 return VerificationDecision.model_validate(payload)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise VerificationUnavailable(f"Verification model is unreachable: {exc}") from exc
+            raise VerificationUnavailable(
+                f"Verification model is unreachable: {exc}"
+            ) from exc
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code >= 500:
                 raise VerificationUnavailable(
@@ -138,7 +160,114 @@ class OpenAICompatibleVerificationProvider:
                 f"Verification request was rejected: HTTP {exc.response.status_code}"
             ) from exc
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise VerificationRejected(f"Verification response was invalid: {exc}") from exc
+            raise VerificationRejected(
+                f"Verification response was invalid: {exc}"
+            ) from exc
+
+    def verify_batch(
+        self, requests: list[dict[str, object]]
+    ) -> list[VerificationDecision]:
+        """Verify bounded groups while preserving one explicit decision per target."""
+
+        decisions: list[VerificationDecision] = []
+        for start in range(0, len(requests), self.settings.verification_batch_size):
+            decisions.extend(
+                self._verify_batch(
+                    requests[start : start + self.settings.verification_batch_size]
+                )
+            )
+        return decisions
+
+    def _verify_batch(
+        self, requests: list[dict[str, object]]
+    ) -> list[VerificationDecision]:
+        if not requests:
+            return []
+        try:
+            endpoint = model_endpoint(self.settings, "verification")
+        except ProviderPolicyError as exc:
+            raise VerificationRejected(str(exc)) from exc
+        if endpoint.model == "unconfigured":
+            raise VerificationRejected(
+                "VRAG_VERIFICATION_MODEL or VRAG_EXTRACTION_MODEL must configure a verifier."
+            )
+        aliases = [f"target-{index}" for index in range(1, len(requests) + 1)]
+        schema = BatchVerificationPayload.model_json_schema()
+        schema["$defs"]["BatchVerificationDecision"]["properties"]["target_key"][
+            "enum"
+        ] = aliases
+        prompt = (
+            "Verify every target independently against only its verbatim evidence and surrounding "
+            "source. Check subject, value, metric, unit, scope, qualifications, table headers, "
+            "and hedges. Do not infer support. Return exactly one concise decision per target_key; "
+            "each reason must be one direct sentence under 240 characters.\n"
+            + canonical_json(
+                {
+                    "targets": [
+                        {"target_key": alias, **request}
+                        for alias, request in zip(aliases, requests, strict=True)
+                    ]
+                }
+            )
+        )
+        try:
+            with httpx.Client(
+                timeout=self.settings.llm_timeout_seconds,
+                transport=self.transport,
+                headers=endpoint.headers,
+            ) as client:
+                response = client.post(
+                    endpoint.base_url + "/chat/completions",
+                    json={
+                        "model": endpoint.model,
+                        "temperature": 0,
+                        "max_tokens": self.settings.verification_max_output_tokens,
+                        "messages": [
+                            {"role": "system", "content": DOCUMENT_BOUNDARY},
+                            {"role": "user", "content": prompt},
+                        ],
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": "source_context_verification_batch",
+                                "strict": True,
+                                "schema": schema,
+                            },
+                        },
+                    },
+                )
+                response.raise_for_status()
+                envelope = response.json()
+            content = envelope["choices"][0]["message"]["content"]
+            payload = json.loads(content) if isinstance(content, str) else content
+            batch = BatchVerificationPayload.model_validate(payload)
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise VerificationUnavailable(
+                f"Verification model is unreachable: {exc}"
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500:
+                raise VerificationUnavailable(
+                    f"Verification model returned HTTP {exc.response.status_code}"
+                ) from exc
+            raise VerificationRejected(
+                f"Verification request was rejected: HTTP {exc.response.status_code}"
+            ) from exc
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise VerificationRejected(
+                f"Verification response was invalid: {exc}"
+            ) from exc
+        by_alias = {decision.target_key: decision for decision in batch.decisions}
+        if len(batch.decisions) != len(aliases) or set(by_alias) != set(aliases):
+            raise VerificationRejected(
+                "Verification batch must return exactly one decision for every target."
+            )
+        return [
+            VerificationDecision.model_validate(
+                by_alias[alias].model_dump(exclude={"target_key"})
+            )
+            for alias in aliases
+        ]
 
 
 @dataclass(frozen=True)
@@ -156,6 +285,31 @@ class VerificationWrite:
     verdict: Literal["verified", "qualified", "failed"]
     reason: str
     details: dict[str, object]
+
+
+class _DeferredVerificationProvider:
+    def __init__(self) -> None:
+        self.requests: list[dict[str, object]] = []
+
+    def verify(
+        self,
+        *,
+        target_type: Literal["claim", "study_attribute"],
+        statement: str,
+        hedges: str,
+        evidence: list[dict[str, object]],
+    ) -> VerificationDecision:
+        self.requests.append(
+            {
+                "target_type": target_type,
+                "statement": statement,
+                "hedges": hedges,
+                "evidence": evidence,
+            }
+        )
+        return VerificationDecision(
+            faithfulness="clean", context="clean", hedge="clean", reason="deferred"
+        )
 
 
 class I3VerifyHandler:
@@ -198,6 +352,12 @@ class I3VerifyHandler:
                 (extraction["extraction_id"],),
             ).fetchall()
             writes: list[VerificationWrite] = []
+            batch_method = getattr(self.provider, "verify_batch", None)
+            deferred = (
+                _DeferredVerificationProvider() if callable(batch_method) else None
+            )
+            verification_provider = deferred or self.provider
+            model_write_positions: list[int] = []
             for row in claim_rows:
                 spans = connection.execute(
                     """
@@ -208,8 +368,10 @@ class I3VerifyHandler:
                     (row["claim_id"],),
                 ).fetchall()
                 attempt = self._next_attempt(connection, "claim", row["claim_id"])
+                previous_requests = len(deferred.requests) if deferred else 0
                 writes.append(
                     self._verify_target(
+                        provider=verification_provider,
                         target_type="claim",
                         target_id=row["claim_id"],
                         extraction_id=extraction["extraction_id"],
@@ -220,6 +382,8 @@ class I3VerifyHandler:
                         attempt=attempt,
                     )
                 )
+                if deferred and len(deferred.requests) > previous_requests:
+                    model_write_positions.append(len(writes) - 1)
             for row in attribute_rows:
                 span = connection.execute(
                     "SELECT * FROM evidence_spans WHERE span_id = ?", (row["span_id"],)
@@ -227,8 +391,10 @@ class I3VerifyHandler:
                 attempt = self._next_attempt(
                     connection, "study_attribute", row["attribute_id"]
                 )
+                previous_requests = len(deferred.requests) if deferred else 0
                 writes.append(
                     self._verify_target(
+                        provider=verification_provider,
                         target_type="study_attribute",
                         target_id=row["attribute_id"],
                         extraction_id=extraction["extraction_id"],
@@ -239,6 +405,26 @@ class I3VerifyHandler:
                         attempt=attempt,
                     )
                 )
+                if deferred and len(deferred.requests) > previous_requests:
+                    model_write_positions.append(len(writes) - 1)
+
+            if deferred:
+                decisions = batch_method(deferred.requests)
+                if len(decisions) != len(model_write_positions):
+                    raise VerificationRejected(
+                        "Verification provider returned an incomplete decision batch."
+                    )
+                for position, decision in zip(
+                    model_write_positions, decisions, strict=True
+                ):
+                    writes[position] = replace(
+                        writes[position],
+                        faithfulness_status=decision.faithfulness,
+                        context_status=decision.context,
+                        hedge_status=decision.hedge,
+                        verdict=decision.final_status,
+                        reason=decision.reason,
+                    )
 
         created_at = utc_now()
 
@@ -279,7 +465,9 @@ class I3VerifyHandler:
                         f"UPDATE {table} SET verification_status = ?, verified_at = ? WHERE {key} = ?",
                         (
                             write.verdict,
-                            created_at if write.verdict in {"verified", "qualified"} else None,
+                            created_at
+                            if write.verdict in {"verified", "qualified"}
+                            else None,
                             write.target_id,
                         ),
                     )
@@ -302,7 +490,9 @@ class I3VerifyHandler:
             artifact_manifest={
                 "extraction_id": extraction["extraction_id"],
                 "verified_count": sum(write.verdict == "verified" for write in writes),
-                "qualified_count": sum(write.verdict == "qualified" for write in writes),
+                "qualified_count": sum(
+                    write.verdict == "qualified" for write in writes
+                ),
                 "failed_count": 0,
             },
             persist=persist,
@@ -323,6 +513,7 @@ class I3VerifyHandler:
     def _verify_target(
         self,
         *,
+        provider: VerificationProvider,
         target_type: Literal["claim", "study_attribute"],
         target_id: str,
         extraction_id: str,
@@ -341,9 +532,9 @@ class I3VerifyHandler:
                 existence_ok = False
                 anchoring_ok = False
                 continue
-            quote_exists = normalize_evidence_text(span["quote_text"]) in normalize_evidence_text(
-                source.text
-            )
+            quote_exists = normalize_evidence_text(
+                span["quote_text"]
+            ) in normalize_evidence_text(source.text)
             existence_ok = existence_ok and quote_exists
             try:
                 boxes = json.loads(span["bbox_json"])
@@ -370,7 +561,7 @@ class I3VerifyHandler:
                 }
             )
         if existence_ok and anchoring_ok:
-            decision = self.provider.verify(
+            decision = provider.verify(
                 target_type=target_type,
                 statement=statement,
                 hedges=hedges,

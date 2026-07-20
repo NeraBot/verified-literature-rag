@@ -15,7 +15,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
-from verified_rag.worker import PermanentStepFailure, RetryableStepFailure, RunClaim, StepOutcome
+from verified_rag.providers import ProviderPolicyError, model_endpoint
+from verified_rag.worker import (
+    PermanentStepFailure,
+    RetryableStepFailure,
+    RunClaim,
+    StepFailure,
+    StepOutcome,
+)
 
 
 DOCUMENT_BOUNDARY = (
@@ -34,6 +41,8 @@ class EvidenceProposal(StrictModel):
     quote_text: str = Field(min_length=1)
     evidence_role: Literal["supports", "qualifies", "context"] = "supports"
     table_cell: dict[str, object] | None = None
+    source_offset_start: int | None = Field(default=None, ge=0)
+    source_offset_end: int | None = Field(default=None, ge=0)
 
 
 class ClaimProposal(StrictModel):
@@ -58,7 +67,7 @@ class AttributeProposal(StrictModel):
 
 class ExtractionPayload(StrictModel):
     navigation_summary: str | None = None
-    claims: list[ClaimProposal] = Field(min_length=1)
+    claims: list[ClaimProposal] = Field(default_factory=list)
     study_attributes: list[AttributeProposal] = Field(default_factory=list)
 
 
@@ -75,6 +84,37 @@ class ExtractionProvider(Protocol):
     def extract(self, document: ExtractionDocument) -> ExtractionPayload: ...
 
 
+class EvidenceSelection(StrictModel):
+    evidence_id: str = Field(min_length=1)
+    evidence_role: Literal["supports", "qualifies", "context"] = "supports"
+
+
+class ModelClaimProposal(StrictModel):
+    claim_kind: Literal["problem", "method", "dataset", "limitation", "key_result"]
+    claim_text: str = Field(min_length=1)
+    population: str | None = None
+    intervention_or_system: str | None = None
+    outcome: str | None = None
+    metric: str | None = None
+    value: object | None = None
+    unit: str | None = None
+    conditions: dict[str, object] | list[object] | None = None
+    hedges: str = ""
+    evidence: list[EvidenceSelection] = Field(min_length=1)
+
+
+class ModelAttributeProposal(StrictModel):
+    name: str = Field(min_length=1)
+    value: object
+    evidence: EvidenceSelection
+
+
+class ModelExtractionPayload(StrictModel):
+    navigation_summary: str | None = None
+    claims: list[ModelClaimProposal] = Field(default_factory=list)
+    study_attributes: list[ModelAttributeProposal] = Field(default_factory=list)
+
+
 class ExtractionUnavailable(RetryableStepFailure):
     code = "extraction_model_unavailable"
 
@@ -83,8 +123,12 @@ class ExtractionRejected(PermanentStepFailure):
     code = "extraction_output_rejected"
 
 
+class ExtractionOutputInvalid(RetryableStepFailure):
+    code = "extraction_output_invalid"
+
+
 class OpenAICompatibleExtractionProvider:
-    """Schema-constrained client for Ollama/vLLM/OpenAI-compatible local endpoints."""
+    """Schema-constrained client for local or explicitly opted-in remote endpoints."""
 
     def __init__(
         self,
@@ -96,47 +140,101 @@ class OpenAICompatibleExtractionProvider:
         self.transport = transport
 
     def extract(self, document: ExtractionDocument) -> ExtractionPayload:
-        if self.settings.extraction_model == "unconfigured":
+        try:
+            endpoint = model_endpoint(self.settings, "extraction")
+        except ProviderPolicyError as exc:
+            raise ExtractionRejected(str(exc)) from exc
+        if endpoint.model == "unconfigured":
             raise ExtractionRejected(
-                "VRAG_EXTRACTION_MODEL must name a configured local structured-output model."
+                "VRAG_EXTRACTION_MODEL must name a configured structured-output model."
             )
+        evidence_units, evidence_aliases = build_model_evidence_units(document)
+        if not evidence_units:
+            raise ExtractionRejected(
+                "The extraction unit did not contain usable source text."
+            )
+        schema = ModelExtractionPayload.model_json_schema()
+        schema["$defs"]["EvidenceSelection"]["properties"]["evidence_id"]["enum"] = (
+            sorted(evidence_aliases)
+        )
         prompt = (
-            "Extract atomic factual claims grouped as problem, method, dataset, limitation, "
-            "and key_result. Every claim and synthesis-relevant study attribute must cite one "
-            "verbatim evidence quote using a supplied source_id. Preserve material qualifiers "
-            "in hedges or conditions. The navigation summary is unverified and must be separate.\n\n"
-            + canonical_json(document.model_dump())
+            "Inspect every supplied evidence unit and extract every directly stated atomic "
+            "research claim grouped as problem, method, dataset, limitation, or key_result. "
+            "Emit at least one claim for each evidence unit that explicitly states a research "
+            "method, evaluation, dataset, result, problem, or limitation; do not omit a stated "
+            "method or numerical result merely because the section is short. Every claim and "
+            "synthesis-relevant study attribute must cite one "
+            "or more supplied evidence_id values exactly. Never copy or rewrite evidence text; "
+            "select the smallest evidence units that directly establish the claim. Return no "
+            "claims only when none of the supplied units state a research claim. Preserve "
+            "material qualifiers in hedges or conditions. The navigation summary is unverified and "
+            "must be separate.\n\n"
+            + canonical_json(
+                {
+                    "title": document.title,
+                    "evidence_units": evidence_units,
+                }
+            )
         )
         payload = self._complete_json(
-            model=self.settings.extraction_model,
+            endpoint=endpoint,
             system=DOCUMENT_BOUNDARY,
             user=prompt,
-            schema=ExtractionPayload.model_json_schema(),
+            schema=schema,
         )
         try:
-            return ExtractionPayload.model_validate(payload)
-        except ValidationError as exc:
-            raise ExtractionRejected(f"Extraction JSON failed its contract: {exc}") from exc
+            extracted = ModelExtractionPayload.model_validate(payload)
+            claims = [
+                ClaimProposal(
+                    **claim.model_dump(exclude={"evidence"}),
+                    evidence=[
+                        _proposal_from_selection(selection, evidence_aliases)
+                        for selection in claim.evidence
+                    ],
+                )
+                for claim in extracted.claims
+            ]
+            attributes = [
+                AttributeProposal(
+                    name=attribute.name,
+                    value=attribute.value,
+                    evidence=_proposal_from_selection(
+                        attribute.evidence, evidence_aliases
+                    ),
+                )
+                for attribute in extracted.study_attributes
+            ]
+            return ExtractionPayload(
+                navigation_summary=extracted.navigation_summary,
+                claims=claims,
+                study_attributes=attributes,
+            )
+        except (ValidationError, KeyError) as exc:
+            raise ExtractionOutputInvalid(
+                f"Extraction JSON failed its contract: {exc}"
+            ) from exc
 
     def _complete_json(
         self,
         *,
-        model: str,
+        endpoint,
         system: str,
         user: str,
         schema: dict[str, object],
     ) -> object:
-        url = self.settings.llm_base_url.rstrip("/") + "/chat/completions"
+        url = endpoint.base_url + "/chat/completions"
         try:
             with httpx.Client(
                 timeout=self.settings.llm_timeout_seconds,
                 transport=self.transport,
+                headers=endpoint.headers,
             ) as client:
                 response = client.post(
                     url,
                     json={
-                        "model": model,
+                        "model": endpoint.model,
                         "temperature": 0,
+                        "max_tokens": self.settings.extraction_max_output_tokens,
                         "messages": [
                             {"role": "system", "content": system},
                             {"role": "user", "content": user},
@@ -154,7 +252,9 @@ class OpenAICompatibleExtractionProvider:
                 response.raise_for_status()
                 body = response.json()
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise ExtractionUnavailable(f"Extraction model is unreachable: {exc}") from exc
+            raise ExtractionUnavailable(
+                f"Extraction model is unreachable: {exc}"
+            ) from exc
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code >= 500:
                 raise ExtractionUnavailable(
@@ -164,7 +264,9 @@ class OpenAICompatibleExtractionProvider:
                 f"Extraction request was rejected: HTTP {exc.response.status_code}"
             ) from exc
         except (ValueError, KeyError, TypeError) as exc:
-            raise ExtractionRejected(f"Extraction response was not valid JSON: {exc}") from exc
+            raise ExtractionOutputInvalid(
+                f"Extraction response was not valid JSON: {exc}"
+            ) from exc
         try:
             content = body["choices"][0]["message"]["content"]
             if isinstance(content, str):
@@ -172,7 +274,9 @@ class OpenAICompatibleExtractionProvider:
                 return json.loads(content)
             return content
         except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
-            raise ExtractionRejected(f"Extraction response had an invalid envelope: {exc}") from exc
+            raise ExtractionOutputInvalid(
+                f"Extraction response had an invalid envelope: {exc}"
+            ) from exc
 
 
 @dataclass(frozen=True)
@@ -185,6 +289,21 @@ class EvidenceSource:
     section: str | None
     char_start: int | None
     bbox_json: str
+    source_ordinal: int = 0
+    cells_json: str = "[]"
+
+
+@dataclass(frozen=True)
+class EvidenceUnit:
+    source_id: str
+    text: str
+    source_offset_start: int
+    source_offset_end: int
+    page_start: int
+    page_end: int
+    section: str | None
+    source_kind: Literal["text", "table"]
+    table_cell: dict[str, object] | None = None
 
 
 @dataclass(frozen=True)
@@ -210,6 +329,124 @@ _MIN_FUZZY_SIMILARITY = 0.985
 
 def normalize_evidence_text(value: str) -> str:
     return " ".join(value.casefold().split())
+
+
+def _bounded_sentence_spans(
+    text: str, *, max_chars: int = 1200
+) -> list[tuple[int, int]]:
+    """Return deterministic exact source ranges suitable for small-model selection."""
+
+    candidates: list[tuple[int, int]] = []
+    pattern = re.compile(
+        r"\S(?:.*?\S)?(?:[.!?](?=\s|$)|(?=\n\s*\n)|$)",
+        re.DOTALL,
+    )
+    for match in pattern.finditer(text):
+        start, end = match.span()
+        while end - start > max_chars:
+            boundary = text.rfind(" ", start, start + max_chars + 1)
+            if boundary <= start:
+                boundary = start + max_chars
+            candidates.append((start, boundary))
+            start = boundary
+            while start < end and text[start].isspace():
+                start += 1
+        if start < end:
+            candidates.append((start, end))
+    if not candidates and text.strip():
+        start = len(text) - len(text.lstrip())
+        end = len(text.rstrip())
+        candidates.append((start, end))
+    return candidates
+
+
+def _source_evidence_units(source: dict[str, object]) -> list[EvidenceUnit]:
+    text = str(source.get("text") or "")
+    source_id = str(source["source_id"])
+    source_kind = str(source.get("source_kind") or "text")
+    common = {
+        "source_id": source_id,
+        "page_start": int(source.get("page_start") or 1),
+        "page_end": int(source.get("page_end") or source.get("page_start") or 1),
+        "section": source.get("section") or source.get("caption"),
+        "source_kind": source_kind,
+    }
+    units: list[EvidenceUnit] = []
+    if source_kind == "table":
+        cursor = 0
+        for cell in list(source.get("cells") or []):
+            if not isinstance(cell, dict) or not str(cell.get("text") or "").strip():
+                continue
+            cell_text = str(cell["text"])
+            start = text.find(cell_text, cursor)
+            if start < 0:
+                start = text.find(cell_text)
+            if start < 0:
+                continue
+            end = start + len(cell_text)
+            cursor = end
+            units.append(
+                EvidenceUnit(
+                    **common,
+                    text=text[start:end],
+                    source_offset_start=start,
+                    source_offset_end=end,
+                    table_cell={
+                        key: value for key, value in cell.items() if key != "text"
+                    },
+                )
+            )
+    if not units:
+        for start, end in _bounded_sentence_spans(text):
+            units.append(
+                EvidenceUnit(
+                    **common,
+                    text=text[start:end],
+                    source_offset_start=start,
+                    source_offset_end=end,
+                )
+            )
+    return units
+
+
+def build_model_evidence_units(
+    document: ExtractionDocument,
+) -> tuple[list[dict[str, object]], dict[str, EvidenceUnit]]:
+    aliases: dict[str, EvidenceUnit] = {}
+    model_units: list[dict[str, object]] = []
+    sources = [{**source, "source_kind": "text"} for source in document.chunks] + [
+        {**source, "source_kind": "table"} for source in document.tables
+    ]
+    for source in sources:
+        for unit in _source_evidence_units(source):
+            alias = f"evidence-{len(aliases) + 1}"
+            aliases[alias] = unit
+            model_item: dict[str, object] = {
+                "evidence_id": alias,
+                "page_start": unit.page_start,
+                "page_end": unit.page_end,
+                "section": unit.section,
+                "source_kind": unit.source_kind,
+                "text": unit.text,
+            }
+            if unit.table_cell is not None:
+                model_item["table_cell"] = unit.table_cell
+            model_units.append(model_item)
+    return model_units, aliases
+
+
+def _proposal_from_selection(
+    selection: EvidenceSelection, aliases: dict[str, EvidenceUnit]
+) -> EvidenceProposal:
+    unit = aliases[selection.evidence_id]
+    return EvidenceProposal(
+        source_id=unit.source_id,
+        quote_text=unit.text,
+        evidence_role=selection.evidence_role,
+        table_cell=unit.table_cell,
+        source_offset_start=unit.source_offset_start,
+        source_offset_end=unit.source_offset_end,
+    )
 
 
 def _canonicalize_evidence_text(value: str) -> _CanonicalText:
@@ -265,8 +502,7 @@ def _high_confidence_ocr_span(quote: str, source_text: str) -> tuple[int, int] |
         if block.size:
             approximate_start = block.b - block.a
             candidate_starts.update(
-                approximate_start + delta
-                for delta in range(-max_edits, max_edits + 1)
+                approximate_start + delta for delta in range(-max_edits, max_edits + 1)
             )
     candidates: list[tuple[float, int, int]] = []
     for start in candidate_starts:
@@ -300,6 +536,7 @@ def _high_confidence_ocr_span(quote: str, source_text: str) -> tuple[int, int] |
     )
     if clusters > 1:
         return None
+
     def candidate_rank(item: tuple[float, int, int]) -> tuple[int, float]:
         similarity, start, end = item
         candidate_length = end - start
@@ -345,8 +582,9 @@ def load_evidence_sources(
     for row in connection.execute(
         """
         SELECT chunk_id AS source_id, 'text' AS source_kind, text_content AS text,
-               page_start, page_end, section, char_start, bbox_json
-        FROM document_chunks WHERE parse_id = ?
+               page_start, page_end, section, char_start, bbox_json,
+               ordinal AS source_ordinal, '[]' AS cells_json
+        FROM document_chunks WHERE parse_id = ? ORDER BY ordinal
         """,
         (parse_id,),
     ):
@@ -356,8 +594,9 @@ def load_evidence_sources(
         """
         SELECT table_id AS source_id, 'table' AS source_kind,
                trim(COALESCE(caption || ' ', '') || COALESCE(linearized_text, '')) AS text,
-               page_start, page_end, caption AS section, NULL AS char_start, bbox_json
-        FROM parsed_tables WHERE parse_id = ?
+               page_start, page_end, caption AS section, NULL AS char_start, bbox_json,
+               ordinal AS source_ordinal, COALESCE(cells_json, '[]') AS cells_json
+        FROM parsed_tables WHERE parse_id = ? ORDER BY ordinal
         """,
         (parse_id,),
     ):
@@ -375,6 +614,17 @@ def resolve_evidence(
             f"Evidence source {proposal.source_id!r} does not belong to the immutable parse."
         )
     quote = proposal.quote_text.strip()
+    if (
+        proposal.source_offset_start is not None
+        and proposal.source_offset_end is not None
+    ):
+        start = proposal.source_offset_start
+        end = proposal.source_offset_end
+        if end < start or end > len(source.text) or source.text[start:end] != quote:
+            raise ExtractionRejected(
+                f"Evidence selection offsets are invalid for source {source.source_id!r}."
+            )
+        return _resolved_evidence(proposal, source, start, end)
     exact_offset = source.text.find(quote)
     if exact_offset >= 0:
         return _resolved_evidence(
@@ -420,6 +670,222 @@ def resolve_evidence(
     )
 
 
+@dataclass(frozen=True)
+class ExtractionWorkUnit:
+    unit_key: str
+    ordinal: int
+    section: str
+    source_ids: tuple[str, ...]
+    source_digest: str
+    document: ExtractionDocument
+
+
+def plan_extraction_units(
+    document: ExtractionDocument, *, max_chars: int
+) -> list[ExtractionWorkUnit]:
+    """Split a parse into deterministic section-sized model requests."""
+
+    sources = [{**source, "source_kind": "text"} for source in document.chunks] + [
+        {**source, "source_kind": "table"} for source in document.tables
+    ]
+    sources.sort(
+        key=lambda item: (
+            int(item.get("page_start") or 0),
+            0 if item["source_kind"] == "text" else 1,
+            int(item.get("source_ordinal") or 0),
+        )
+    )
+    groups: list[tuple[str, list[dict[str, object]]]] = []
+    current_section = ""
+    current: list[dict[str, object]] = []
+    current_chars = 0
+    for source in sources:
+        section = str(
+            source.get("section")
+            or source.get("caption")
+            or f"Page {source.get('page_start') or '?'}"
+        ).strip()
+        source_chars = len(str(source.get("text") or ""))
+        section_changed = bool(
+            current and section.casefold() != current_section.casefold()
+        )
+        over_budget = bool(current and current_chars + source_chars > max_chars)
+        if section_changed or over_budget:
+            groups.append((current_section, current))
+            current = []
+            current_chars = 0
+        current_section = section
+        current.append(source)
+        current_chars += source_chars
+    if current:
+        groups.append((current_section, current))
+
+    units: list[ExtractionWorkUnit] = []
+    for ordinal, (section, group) in enumerate(groups):
+        chunks = [
+            {key: value for key, value in source.items() if key != "source_kind"}
+            for source in group
+            if source["source_kind"] == "text"
+        ]
+        tables = [
+            {key: value for key, value in source.items() if key != "source_kind"}
+            for source in group
+            if source["source_kind"] == "table"
+        ]
+        digest = hashlib.sha256(canonical_json(group).encode("utf-8")).hexdigest()
+        units.append(
+            ExtractionWorkUnit(
+                unit_key=f"unit-{ordinal:04d}-{digest[:12]}",
+                ordinal=ordinal,
+                section=section,
+                source_ids=tuple(str(source["source_id"]) for source in group),
+                source_digest=digest,
+                document=document.model_copy(
+                    update={"chunks": chunks, "tables": tables}
+                ),
+            )
+        )
+    return units
+
+
+def _validate_unit_payload(
+    payload: ExtractionPayload,
+    unit: ExtractionWorkUnit,
+    sources: dict[str, EvidenceSource],
+) -> None:
+    allowed = set(unit.source_ids)
+    proposals = [evidence for item in payload.claims for evidence in item.evidence] + [
+        item.evidence for item in payload.study_attributes
+    ]
+    for evidence in proposals:
+        if evidence.source_id not in allowed:
+            raise ExtractionOutputInvalid(
+                f"Extraction unit {unit.unit_key} cited source material outside its request."
+            )
+        try:
+            resolve_evidence(evidence, sources)
+        except ExtractionRejected as exc:
+            raise ExtractionOutputInvalid(
+                f"Extraction unit {unit.unit_key} returned invalid evidence: {exc.message}"
+            ) from exc
+
+
+def _merge_unit_payloads(payloads: list[ExtractionPayload]) -> ExtractionPayload:
+    claims: list[ClaimProposal] = []
+    claim_positions: dict[tuple[str, str], int] = {}
+    attributes: list[AttributeProposal] = []
+    attribute_keys: set[tuple[str, str]] = set()
+    summaries: list[str] = []
+    for payload in payloads:
+        if payload.navigation_summary and payload.navigation_summary not in summaries:
+            summaries.append(payload.navigation_summary)
+        for proposal in payload.claims:
+            key = (proposal.claim_kind, normalize_evidence_text(proposal.claim_text))
+            position = claim_positions.get(key)
+            if position is None:
+                claim_positions[key] = len(claims)
+                claims.append(proposal)
+                continue
+            existing = claims[position]
+            evidence_keys = {
+                (
+                    item.source_id,
+                    item.source_offset_start,
+                    item.source_offset_end,
+                    item.evidence_role,
+                )
+                for item in existing.evidence
+            }
+            additions = [
+                item
+                for item in proposal.evidence
+                if (
+                    item.source_id,
+                    item.source_offset_start,
+                    item.source_offset_end,
+                    item.evidence_role,
+                )
+                not in evidence_keys
+            ]
+            claims[position] = existing.model_copy(
+                update={"evidence": [*existing.evidence, *additions]}
+            )
+        for attribute in payload.study_attributes:
+            key = (attribute.name.strip().casefold(), canonical_json(attribute.value))
+            if key not in attribute_keys:
+                attribute_keys.add(key)
+                attributes.append(attribute)
+    return ExtractionPayload(
+        navigation_summary=" ".join(summaries) or None,
+        claims=claims,
+        study_attributes=attributes,
+    )
+
+
+def _prepare_unit_checkpoints(
+    database: Database, claim: RunClaim, units: list[ExtractionWorkUnit]
+) -> None:
+    created_at = utc_now()
+    with database.connection() as connection, connection:
+        for unit in units:
+            existing = connection.execute(
+                """
+                SELECT source_digest FROM extraction_unit_checkpoints
+                WHERE run_id = ? AND unit_key = ?
+                """,
+                (claim.run_id, unit.unit_key),
+            ).fetchone()
+            if existing is not None and existing["source_digest"] != unit.source_digest:
+                raise ExtractionRejected(
+                    "The immutable extraction-unit plan changed within an existing run."
+                )
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO extraction_unit_checkpoints (
+                  run_id, unit_key, ordinal, section, source_ids_json, source_digest,
+                  status, attempt_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?)
+                """,
+                (
+                    claim.run_id,
+                    unit.unit_key,
+                    unit.ordinal,
+                    unit.section,
+                    canonical_json(unit.source_ids),
+                    unit.source_digest,
+                    created_at,
+                    created_at,
+                ),
+            )
+
+
+def _cancel_was_requested(database: Database, run_id: str) -> bool:
+    with database.connection() as connection:
+        row = connection.execute(
+            "SELECT cancel_requested FROM pipeline_runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+    return bool(row and row["cancel_requested"])
+
+
+def _update_i2_progress(database: Database, run_id: str, total: int) -> None:
+    with database.connection() as connection, connection:
+        completed = connection.execute(
+            """
+            SELECT count(*) FROM extraction_unit_checkpoints
+            WHERE run_id = ? AND status = 'completed'
+            """,
+            (run_id,),
+        ).fetchone()[0]
+        connection.execute(
+            """
+            UPDATE pipeline_steps
+            SET progress_current = ?, progress_total = ?
+            WHERE run_id = ? AND step_name = 'I2_extract' AND status = 'running'
+            """,
+            (completed, total, run_id),
+        )
+
+
 class I2ExtractHandler:
     def __init__(
         self,
@@ -434,13 +900,17 @@ class I2ExtractHandler:
     def __call__(self, claim: RunClaim) -> StepOutcome:
         with self.database.connection() as connection:
             existing = connection.execute(
-                "SELECT extraction_id FROM extractions WHERE run_id = ?", (claim.run_id,)
+                "SELECT extraction_id FROM extractions WHERE run_id = ?",
+                (claim.run_id,),
             ).fetchone()
             if existing:
                 return StepOutcome(
                     next_step="I3_verify",
                     target_status="queued",
-                    artifact_manifest={"extraction_id": existing["extraction_id"], "reused": True},
+                    artifact_manifest={
+                        "extraction_id": existing["extraction_id"],
+                        "reused": True,
+                    },
                 )
             parse = connection.execute(
                 """
@@ -463,6 +933,7 @@ class I2ExtractHandler:
                     "page_start": source.page_start,
                     "page_end": source.page_end,
                     "text": source.text,
+                    "source_ordinal": source.source_ordinal,
                 }
                 for source in sources.values()
                 if source.source_kind == "text"
@@ -471,9 +942,12 @@ class I2ExtractHandler:
                 {
                     "source_id": source.source_id,
                     "caption": source.section,
+                    "section": source.section,
                     "page_start": source.page_start,
                     "page_end": source.page_end,
                     "text": source.text,
+                    "source_ordinal": source.source_ordinal,
+                    "cells": json.loads(source.cells_json),
                 }
                 for source in sources.values()
                 if source.source_kind == "table"
@@ -490,7 +964,91 @@ class I2ExtractHandler:
             chunks=chunks,
             tables=tables,
         )
-        payload = self.provider.extract(document)
+        units = plan_extraction_units(
+            document, max_chars=self.settings.extraction_unit_max_chars
+        )
+        if not units:
+            raise ExtractionRejected(
+                "I2 requires at least one parsed text or table source"
+            )
+        _prepare_unit_checkpoints(self.database, claim, units)
+        _update_i2_progress(self.database, claim.run_id, len(units))
+        unit_payloads: list[ExtractionPayload] = []
+        reused_units = 0
+        for unit in units:
+            with self.database.connection() as connection:
+                checkpoint = connection.execute(
+                    """
+                    SELECT status, payload_json FROM extraction_unit_checkpoints
+                    WHERE run_id = ? AND unit_key = ?
+                    """,
+                    (claim.run_id, unit.unit_key),
+                ).fetchone()
+            if checkpoint["status"] == "completed":
+                unit_payloads.append(
+                    ExtractionPayload.model_validate_json(checkpoint["payload_json"])
+                )
+                reused_units += 1
+                continue
+            if _cancel_was_requested(self.database, claim.run_id):
+                raise ExtractionRejected(
+                    "Extraction cancelled at a section checkpoint."
+                )
+            started_at = utc_now()
+            with self.database.connection() as connection, connection:
+                connection.execute(
+                    """
+                    UPDATE extraction_unit_checkpoints
+                    SET status = 'running', attempt_count = attempt_count + 1,
+                        payload_json = NULL, error_code = NULL, error_message = NULL,
+                        updated_at = ?, completed_at = NULL
+                    WHERE run_id = ? AND unit_key = ? AND status <> 'completed'
+                    """,
+                    (started_at, claim.run_id, unit.unit_key),
+                )
+            try:
+                unit_payload = self.provider.extract(unit.document)
+                _validate_unit_payload(unit_payload, unit, sources)
+            except Exception as exc:
+                failed_at = utc_now()
+                error_code = (
+                    exc.code if isinstance(exc, StepFailure) else "unhandled_error"
+                )
+                message = exc.message if isinstance(exc, StepFailure) else str(exc)
+                with self.database.connection() as connection, connection:
+                    connection.execute(
+                        """
+                        UPDATE extraction_unit_checkpoints
+                        SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?
+                        WHERE run_id = ? AND unit_key = ?
+                        """,
+                        (error_code, message, failed_at, claim.run_id, unit.unit_key),
+                    )
+                raise
+            completed_at = utc_now()
+            with self.database.connection() as connection, connection:
+                connection.execute(
+                    """
+                    UPDATE extraction_unit_checkpoints
+                    SET status = 'completed', payload_json = ?, error_code = NULL,
+                        error_message = NULL, updated_at = ?, completed_at = ?
+                    WHERE run_id = ? AND unit_key = ?
+                    """,
+                    (
+                        canonical_json(unit_payload.model_dump(mode="json")),
+                        completed_at,
+                        completed_at,
+                        claim.run_id,
+                        unit.unit_key,
+                    ),
+                )
+            unit_payloads.append(unit_payload)
+            _update_i2_progress(self.database, claim.run_id, len(units))
+        payload = _merge_unit_payloads(unit_payloads)
+        if not payload.claims:
+            raise ExtractionOutputInvalid(
+                "Extraction completed all sections but did not identify any supported claims."
+            )
         extraction_id = new_id("extraction")
         created_at = utc_now()
         prompt_versions = json.loads(config["prompt_versions_json"])
@@ -549,7 +1107,9 @@ class I2ExtractHandler:
                         proposal.intervention_or_system,
                         proposal.outcome,
                         proposal.metric,
-                        canonical_json(proposal.value) if proposal.value is not None else None,
+                        canonical_json(proposal.value)
+                        if proposal.value is not None
+                        else None,
                         proposal.unit,
                         canonical_json(proposal.conditions)
                         if proposal.conditions is not None
@@ -615,6 +1175,8 @@ class I2ExtractHandler:
                 "parse_id": parse["parse_id"],
                 "claim_count": len(claim_rows),
                 "attribute_count": len(attribute_rows),
+                "unit_count": len(units),
+                "reused_unit_count": reused_units,
                 "navigation_summary_verified": False,
             },
             persist=persist,

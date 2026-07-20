@@ -220,3 +220,161 @@ preserve compatibility with future page-region highlighting.
 **Later compatibility:** Export formats may omit coordinates, but verification,
 correction, re-anchoring, and evidence-inspection services must retain them. Page-
 only presentation must not weaken the exact source-anchor integrity checks.
+
+## ADR-016 — Corpus retrieval indexes activate as SQLite-owned generations
+
+**Decision:** Phase 2 uses one embedded LanceDB implementation. A corpus index is
+built in a generation-specific directory, verified for record counts and embedding
+dimension, and only then marked active in SQLite. It contains chunks and unverified
+navigation summaries with `run_id`, paper, document and extraction provenance.
+Queries independently run dense and lexical searches over both collections plus
+structured verified-claim search, then fuse paper candidates with reciprocal-rank
+fusion. Every returned row is post-filtered against the active paper/run set in
+SQLite even when the LanceDB generation is stale.
+
+**Why:** The corpus index must be replaceable and may lag activation without
+exposing tombstoned or superseded content. Generation directories avoid in-place
+partial rebuilds, while SQLite preserves a short, authoritative visibility switch.
+
+**Later compatibility:** Coverage checks, reranking and synthesis may add channels,
+but must retain per-channel provenance and the final active-run filter. Changing
+the embedding model requires a new corpus generation; vectors from incompatible
+models are never queried together.
+
+## ADR-017 — Candidate retrieval and paper relevance are distinct states
+
+**Decision:** Broad hybrid retrieval nominates papers; a separate conservative,
+schema-constrained local model judges relevance from bounded title and nominated
+source-text bundles. Candidate IDs are replaced with short aliases for the model,
+every batch must return exactly one decision per alias, and application code maps
+the decisions back to stable paper IDs. Coverage output separately records
+retrieved, judged relevant, selected within budget and relevant-but-unselected.
+
+**Why:** Dense retrieval always has a nearest neighbour, even for an unrelated
+question. Treating that neighbour as relevant would turn corpus size—especially a
+one-paper corpus—into a false claim of coverage. Bounded batches also prevent a
+large candidate union from silently overflowing the laptop model's context.
+
+**Later compatibility:** Rerankers or larger coverage models may replace the
+initial judge, but they must preserve the candidate/relevance distinction,
+per-channel provenance and exact one-decision-per-candidate validation. A
+relevance decision may use navigation text for nomination but cannot make that
+text eligible as answer evidence.
+
+## ADR-018 — Health fixtures are isolated and split into fast and full tiers
+
+**Decision:** The bundled health corpus uses five checksum-pinned, locally
+downloaded papers, an isolated SQLite database and separate LanceDB directories.
+Its questions are absent from routine UI and APIs; health surfaces return aggregate
+metrics only. The fast tier deterministically indexes PDF page text, measures five
+positive retrieval questions and spends one local relevance call on a negative
+control. The full tier separately exercises parsing, generative extraction,
+verification and activation and may report component failures.
+
+**Why:** A stable corpus is needed to detect retrieval drift, but it must never
+contaminate the user's research library. Making fast retrieval health depend on
+generative extraction would make the benchmark slow and unable to localize whether
+a regression came from retrieval or extraction. The first real full-tier attempt
+confirmed this distinction by safely rejecting invalid generated evidence anchors.
+
+**Later compatibility:** Health sources and labels are immutable by version. New
+fixture versions may be added, but existing hashes and expected paper sets are not
+silently rewritten. These universal fixtures measure system regressions, not recall
+for the user's research domain; domain-specific goldens remain a separate future
+layer.
+
+## ADR-019 — Extraction models reference request-local source aliases
+
+**Status:** Superseded for new model-facing extraction calls by ADR-020's
+sentence/table-cell evidence aliases. The durable-ID mapping invariant remains in
+force.
+
+**Decision:** I2 replaces durable chunk and table UUIDs with short request-local
+aliases such as `source-1`. The response schema enumerates only aliases supplied in
+that request. Application code validates the response and maps aliases back to the
+immutable source IDs before quote anchoring or any database write. Evidence quotes
+must be continuous exact substrings; the model is explicitly told not to repair
+hyphenation, normalize spelling or paraphrase them.
+
+**Why:** A laptop-scale model copied long UUIDs unreliably during the first full
+health-corpus run, producing a source ID that did not exist. Aliasing removes an
+irrelevant generation burden while preserving the strict evidence boundary. A live
+four-page retry passed I2 after this change and retained the original parse IDs.
+
+**Later compatibility:** Aliases are never provenance and are never persisted.
+Extraction retries, larger models and prompt changes may use different aliases, but
+the resulting claim/evidence records must always resolve to durable parse-owned
+chunk or table IDs before verification.
+
+## ADR-020 — Extraction models select bounded evidence units
+
+**Decision:** I2 deterministically splits immutable chunk text into exact sentence-
+like ranges and structured tables into individual cells. The model receives short
+request-local `evidence-N` aliases and selects them; it never authors the stored
+quotation or source offsets. Application code maps each selection back to its real
+parse-owned source, copies the exact substring, validates the offsets and creates
+the existing durable evidence span. One claim may select multiple units.
+
+**Why:** Exact quotation copying is disproportionately unreliable for small local
+models and creates avoidable failures for repeated sentences, punctuation and OCR
+text. Selection reduces the generative task without weakening the source boundary.
+
+**Later compatibility:** Evidence aliases and sentence boundaries are request
+artifacts and are never persisted as citation identity. Claims, verification,
+review, retrieval and answers continue to use durable span, parse, page and source-
+locator provenance. A future segmenter may change unit boundaries only if the
+result still maps deterministically to exact immutable source ranges.
+
+## ADR-021 — Extraction retries are durable section checkpoints
+
+**Decision:** I2 plans deterministic section-sized units capped by a configurable
+source-text budget. Each unit stores its source digest, attempts and validated
+structured payload in SQLite before the next external model call. Retrying I2
+loads completed payloads and processes only failed or unfinished units. Claims and
+evidence are still written together only after every unit succeeds; partial unit
+payloads can never become active evidence. Exact duplicate claims across unit
+boundaries merge deterministically with their distinct evidence selections.
+
+**Why:** Whole-paper prompts overflow small contexts and turn one malformed section
+into a costly full restart. Section checkpoints bound memory, latency and retry
+cost while preserving the atomic activation contract.
+
+**Later compatibility:** Unit rows are staging and diagnostic state, not claims.
+Prompt/model upgrades that change a unit plan require a new run. Cancellation may
+leave completed staging checkpoints for audit, but activation always requires a
+complete extraction, verification and the existing SQLite visibility switch.
+
+## ADR-022 — Model providers are role-specific and external use is explicit
+
+**Decision:** Extraction, verification, answer, coverage and embedding roles each
+resolve a provider location, endpoint, model and optional environment-only API
+key. Local is the default. A role marked remote is blocked unless the global
+external-processing opt-in is explicitly enabled. Configuration snapshots record
+credential-free role provenance, and initialization activates the snapshot that
+matches the current runtime settings for new runs.
+
+**Why:** Weak laptops should be able to offload selected roles without forcing all
+paper processing into a cloud service or silently changing the privacy boundary.
+Per-role configuration also avoids coupling future provider choices.
+
+**Later compatibility:** Presets and hardware auto-detection may configure these
+roles but may never opt into remote processing. Local and remote providers must
+obey identical structured-output, evidence, verification, review and activation
+rules. Historical runs retain the provider/model configuration they used; secrets
+must never enter SQLite, logs, prompts or source control.
+
+## ADR-023 — Contextual verification is batched after deterministic checks
+
+**Decision:** I3 first verifies evidence existence and original-page anchoring for
+each target. Only eligible targets are sent to the model in bounded batches, using
+one enumerated request-local key and exactly one required decision per target.
+Providers without a batch interface retain the single-target compatibility path.
+
+**Why:** Repeated model startup and prompt overhead dominates verification on
+weaker machines. Small bounded batches improve throughput without asking the model
+to repair missing evidence or decide deterministic provenance facts.
+
+**Later compatibility:** Batch size may vary by hardware profile, but every target
+must retain an independent verdict and durable verification record. A missing,
+duplicate or unknown batch decision rejects the batch; it cannot silently default
+to verified.

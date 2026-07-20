@@ -25,9 +25,12 @@ from verified_rag.extraction import (
     ClaimProposal,
     EvidenceSource,
     EvidenceProposal,
+    EvidenceSelection,
     ExtractionRejected,
     ExtractionDocument,
     ExtractionPayload,
+    ModelClaimProposal,
+    ModelExtractionPayload,
     I2ExtractHandler,
     OpenAICompatibleExtractionProvider,
     resolve_evidence,
@@ -35,6 +38,11 @@ from verified_rag.extraction import (
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.lookup import LookupService, PaperNotFound
 from verified_rag.review import ManualReviewService, ReviewError
+from verified_rag.retrieval import (
+    CorpusCoverageService,
+    CorpusIndexBuilder,
+    CorpusRetrievalService,
+)
 from verified_rag.parsing import GrobidClient, I1ParseHandler
 from verified_rag.uploads import UploadService
 from verified_rag.verification import (
@@ -50,32 +58,52 @@ class FixtureExtractor:
         self.include_bad_claim = include_bad_claim
 
     def extract(self, document: ExtractionDocument) -> ExtractionPayload:
-        chunk_id = str(document.chunks[0]["source_id"])
-        table_id = str(document.tables[0]["source_id"])
-        claims = [
-            ClaimProposal(
-                claim_kind="method",
-                claim_text="The authors tested the system.",
-                hedges="",
-                evidence=[EvidenceProposal(source_id=chunk_id, quote_text="We tested the system.")],
-            ),
-            ClaimProposal(
-                claim_kind="key_result",
-                claim_text="The reported accuracy was 0.95.",
-                outcome="accuracy",
-                metric="accuracy",
-                value=0.95,
-                hedges="reported",
-                evidence=[
-                    EvidenceProposal(
-                        source_id=table_id,
-                        quote_text="Accuracy | 0.95",
-                        table_cell={"row": 0, "column": 1, "headers": ["Accuracy"]},
-                    )
-                ],
-            ),
-        ]
-        if self.include_bad_claim:
+        claims = []
+        attributes = []
+        if document.chunks:
+            chunk_id = str(document.chunks[0]["source_id"])
+            claims.append(
+                ClaimProposal(
+                    claim_kind="method",
+                    claim_text="The authors tested the system.",
+                    hedges="",
+                    evidence=[
+                        EvidenceProposal(
+                            source_id=chunk_id, quote_text="We tested the system."
+                        )
+                    ],
+                )
+            )
+            attributes.append(
+                AttributeProposal(
+                    name="validation",
+                    value="system test",
+                    evidence=EvidenceProposal(
+                        source_id=chunk_id, quote_text="We tested the system."
+                    ),
+                )
+            )
+        if document.tables:
+            table_id = str(document.tables[0]["source_id"])
+            claims.append(
+                ClaimProposal(
+                    claim_kind="key_result",
+                    claim_text="The reported accuracy was 0.95.",
+                    outcome="accuracy",
+                    metric="accuracy",
+                    value=0.95,
+                    hedges="reported",
+                    evidence=[
+                        EvidenceProposal(
+                            source_id=table_id,
+                            quote_text="Accuracy | 0.95",
+                            table_cell={"row": 0, "column": 1, "headers": ["Accuracy"]},
+                        )
+                    ],
+                )
+            )
+        if self.include_bad_claim and document.chunks:
+            chunk_id = str(document.chunks[0]["source_id"])
             claims.append(
                 ClaimProposal(
                     claim_kind="limitation",
@@ -91,15 +119,7 @@ class FixtureExtractor:
         return ExtractionPayload(
             navigation_summary="A compact test paper.",
             claims=claims,
-            study_attributes=[
-                AttributeProposal(
-                    name="validation",
-                    value="system test",
-                    evidence=EvidenceProposal(
-                        source_id=chunk_id, quote_text="We tested the system."
-                    ),
-                )
-            ],
+            study_attributes=attributes,
         )
 
 
@@ -159,10 +179,16 @@ def test_evidence_alignment_persists_exact_parse_text_for_formatting_and_ocr() -
 
     assert resolved.proposal.quote_text.startswith("1n the context")
     assert resolved.proposal.quote_text in source.text
-    assert resolved.char_start == source.char_start + source.text.index("1n the context")
-    assert source.text[
-        resolved.char_start - source.char_start : resolved.char_end - source.char_start
-    ] == resolved.proposal.quote_text
+    assert resolved.char_start == source.char_start + source.text.index(
+        "1n the context"
+    )
+    assert (
+        source.text[
+            resolved.char_start - source.char_start : resolved.char_end
+            - source.char_start
+        ]
+        == resolved.proposal.quote_text
+    )
 
 
 def test_evidence_alignment_reanchors_one_exact_quote_to_another_parse_chunk() -> None:
@@ -191,8 +217,12 @@ def test_evidence_alignment_reanchors_one_exact_quote_to_another_parse_chunk() -
 
 def test_evidence_alignment_rejects_paraphrases_and_ambiguous_reanchoring() -> None:
     wrong = evidence_source("ch-wrong", "Unrelated content.")
-    first = evidence_source("ch-one", "The same sufficiently long verbatim evidence sentence.")
-    second = evidence_source("ch-two", "The same sufficiently long verbatim evidence sentence.")
+    first = evidence_source(
+        "ch-one", "The same sufficiently long verbatim evidence sentence."
+    )
+    second = evidence_source(
+        "ch-two", "The same sufficiently long verbatim evidence sentence."
+    )
 
     with pytest.raises(ExtractionRejected, match="not a unique verbatim"):
         resolve_evidence(
@@ -251,7 +281,9 @@ class InvalidCitationProvider:
             answer_claims=[
                 AnswerClaimDraft(
                     statement="This must not be accepted.",
-                    citations=[CitationReference(claim_id="cl-outside", span_id="sp-outside")],
+                    citations=[
+                        CitationReference(claim_id="cl-outside", span_id="sp-outside")
+                    ],
                 )
             ]
         )
@@ -260,6 +292,44 @@ class InvalidCitationProvider:
 class InvalidOutputProvider:
     def answer(self, *, question, paper, ledger) -> AnswerDraft:
         raise AnswerValidationError("raw model contract details must stay internal")
+
+
+class FixtureEmbeddingProvider:
+    model_name = "test-bge-m3"
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        vectors = []
+        for text in texts:
+            lowered = text.casefold()
+            vectors.append(
+                [
+                    float("accuracy" in lowered or "result" in lowered),
+                    float("test" in lowered or "method" in lowered),
+                    float("dataset" in lowered or "sample" in lowered),
+                    0.1,
+                ]
+            )
+        return vectors
+
+
+class FixtureRelevanceProvider:
+    model_name = "test-relevance"
+
+    def judge(self, *, question: str, candidates: list[dict[str, object]]):
+        relevant = "photosynthesis" not in question.casefold()
+        return [
+            {
+                "paper_id": candidate["paper_id"],
+                "relevant": relevant,
+                "confidence": "high",
+                "reason": (
+                    "The nominated material addresses the question."
+                    if relevant
+                    else "The paper concerns spoken dialogue, not photosynthesis."
+                ),
+            }
+            for candidate in candidates
+        ]
 
 
 def run_i1_i2_i3_i6(
@@ -286,7 +356,9 @@ def run_i1_i2_i3_i6(
                 client=GrobidClient(settings, transport=grobid_transport()),
             ),
             "I2_extract": I2ExtractHandler(
-                database, settings, FixtureExtractor(include_bad_claim=include_bad_claim)
+                database,
+                settings,
+                FixtureExtractor(include_bad_claim=include_bad_claim),
             ),
             "I3_verify": I3VerifyHandler(database, settings, CleanVerifier()),
             "I6_activate": I6ActivationHandler(database, settings),
@@ -300,12 +372,17 @@ def run_i1_i2_i3_i6(
     return registration, worker
 
 
-def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, settings) -> None:
+def test_complete_phase1_pipeline_lookup_goldens_and_ui(
+    database: Database, settings
+) -> None:
     registration, _worker = run_i1_i2_i3_i6(database, settings)
     lookup = LookupService(database).lookup("10.1000/phase1")
 
     assert lookup["paper"]["status"] == "active"
-    assert {claim["claim_kind"] for claim in lookup["claims"]} == {"method", "key_result"}
+    assert {claim["claim_kind"] for claim in lookup["claims"]} == {
+        "method",
+        "key_result",
+    }
     table_claim = next(c for c in lookup["claims"] if c["claim_kind"] == "key_result")
     assert table_claim["evidence"][0]["source_kind"] == "table"
     assert table_claim["evidence"][0]["table_cell"]["column"] == 1
@@ -317,8 +394,16 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, sett
     with database.connection() as connection, connection:
         questions = [
             ("q-fact", "fact", '{"paper":"Phase One Paper","claim_contains":"tested"}'),
-            ("q-table", "table_fact", '{"paper":"Phase One Paper","claim_contains":"0.95","source_kind":"table"}'),
-            ("q-qualifier", "qualifier", '{"paper":"Phase One Paper","claim_contains":"accuracy","hedge_contains":"reported"}'),
+            (
+                "q-table",
+                "table_fact",
+                '{"paper":"Phase One Paper","claim_contains":"0.95","source_kind":"table"}',
+            ),
+            (
+                "q-qualifier",
+                "qualifier",
+                '{"paper":"Phase One Paper","claim_contains":"accuracy","hedge_contains":"reported"}',
+            ),
         ]
         for question_id, kind, expected in questions:
             connection.execute(
@@ -361,7 +446,9 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, sett
         assert "Evidence inspector" in evidence_page.text
         assert "← Back to paper" in evidence_page.text
         assert f'href="/library/{registration.paper_id}"' in evidence_page.text
-        assert client.get(f"/api/lookup?paper={registration.paper_id}").status_code == 200
+        assert (
+            client.get(f"/api/lookup?paper={registration.paper_id}").status_code == 200
+        )
         assert client.get(f"/api/evidence/{span_id}").json()["span_id"] == span_id
         pdf_response = client.get(f"/library/{registration.paper_id}/pdf")
         assert pdf_response.status_code == 200
@@ -369,11 +456,11 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, sett
         download_response = client.get(
             f"/library/{registration.paper_id}/pdf?download=true"
         )
-        assert download_response.headers["content-disposition"].startswith("attachment;")
-        viewer = client.get(f"/library/{registration.paper_id}/pdf/view?page=1")
-        page_image = client.get(
-            f"/library/{registration.paper_id}/pdf/pages/1.png"
+        assert download_response.headers["content-disposition"].startswith(
+            "attachment;"
         )
+        viewer = client.get(f"/library/{registration.paper_id}/pdf/view?page=1")
+        page_image = client.get(f"/library/{registration.paper_id}/pdf/pages/1.png")
         assert viewer.status_code == 200
         assert "Page 1 of 1" in viewer.text
         assert f"/library/{registration.paper_id}/pdf/pages/1.png" in viewer.text
@@ -397,6 +484,84 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, sett
     assert (settings.data_dir.resolve() / generation["index_path"]).is_file()
     assert tables["extraction_status"] == "structured"
     assert "Accuracy" in tables["cells_json"]
+
+
+def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
+    database: Database, settings
+) -> None:
+    registration, _worker = run_i1_i2_i3_i6(database, settings)
+    configured = settings.model_copy(update={"embedding_model": "test-bge-m3"})
+    embeddings = FixtureEmbeddingProvider()
+
+    built = CorpusIndexBuilder(database, configured, embeddings).build()
+    result = CorpusRetrievalService(database, configured, embeddings).search(
+        "What accuracy result did the paper report?"
+    )
+    coverage = CorpusCoverageService(
+        CorpusRetrievalService(database, configured, embeddings),
+        configured,
+        FixtureRelevanceProvider(),
+    )
+    relevant = coverage.check("What accuracy result did the paper report?")
+    unrelated = coverage.check("What does this say about photosynthesis?")
+
+    assert built["backend"] == "lancedb"
+    assert built["embedding_dimension"] == 4
+    assert built["chunk_count"] >= 1
+    assert built["summary_count"] == 1
+    assert result["strategy"] == "corpus_hybrid_rrf_v1"
+    assert result["generation_current"] is True
+    assert result["active_corpus_papers"] == 1
+    assert result["candidates"][0]["paper_id"] == registration.paper_id
+    assert relevant["judged_relevant_count"] == 1
+    assert relevant["selected_candidates"][0]["paper_id"] == registration.paper_id
+    assert unrelated["retrieved_candidate_count"] == 1
+    assert unrelated["judged_relevant_count"] == 0
+    assert unrelated["selected_candidates"] == []
+    nominated = {item["channel"] for item in result["candidates"][0]["channels"]}
+    assert {"chunk_dense", "summary_dense", "structured_claim"}.issubset(nominated)
+    with database.connection() as connection:
+        generation = connection.execute(
+            "SELECT status, embedding_model, embedding_dimension FROM corpus_index_generations"
+        ).fetchone()
+    assert tuple(generation) == ("active", "test-bge-m3", 4)
+
+    with TestClient(
+        create_app(
+            configured,
+            embedding_provider=embeddings,
+            relevance_provider=FixtureRelevanceProvider(),
+        )
+    ) as client:
+        preview = client.get(
+            "/api/retrieval/preview",
+            params={"q": "What accuracy result did the paper report?"},
+        )
+        coverage_preview = client.get(
+            "/api/retrieval/coverage",
+            params={"q": "What accuracy result did the paper report?"},
+        )
+    assert preview.status_code == 200
+    assert preview.json()["candidates"][0]["paper_id"] == registration.paper_id
+    assert coverage_preview.status_code == 200
+    assert coverage_preview.json()["judged_relevant_count"] == 1
+
+    with database.connection() as connection, connection:
+        connection.execute(
+            """
+            UPDATE papers
+            SET status = 'tombstoned', tombstoned_at = '2026-07-20T00:00:00Z',
+                tombstone_reason = 'retrieval boundary test'
+            WHERE paper_id = ?
+            """,
+            (registration.paper_id,),
+        )
+    after_tombstone = CorpusRetrievalService(database, configured, embeddings).search(
+        "What accuracy result did the paper report?"
+    )
+    assert after_tombstone["generation_current"] is False
+    assert after_tombstone["active_corpus_papers"] == 0
+    assert after_tombstone["candidates"] == []
 
 
 def test_single_paper_upload_to_cited_answer_and_abstention_loop(
@@ -435,7 +600,9 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
     assert supported["answer_claims"][0]["citations"][0]["span_id"].startswith("sp-")
     assert table["answer_text"] == "The paper reported an accuracy of 0.95."
     table_span_id = table["answer_claims"][0]["citations"][0]["span_id"]
-    assert LookupService(database).evidence_detail(table_span_id)["source_kind"] == "table"
+    assert (
+        LookupService(database).evidence_detail(table_span_id)["source_kind"] == "table"
+    )
     assert qualified["answer_text"] == "The paper reported an accuracy of 0.95."
     assert plain_language["answer_text"] == "The authors tested the system."
     assert typo_tolerant["answer_text"] == "The authors tested the system."
@@ -456,7 +623,9 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
             FROM query_runs ORDER BY created_at, query_run_id
             """
         ).fetchall()
-        mappings = connection.execute("SELECT count(*) FROM answer_claims").fetchone()[0]
+        mappings = connection.execute("SELECT count(*) FROM answer_claims").fetchone()[
+            0
+        ]
         query_pipeline_rows = connection.execute(
             "SELECT status FROM pipeline_runs WHERE run_kind = 'query'"
         ).fetchall()
@@ -513,7 +682,9 @@ def test_answer_cannot_cite_outside_retrieved_verified_ledger(
             WHERE run_kind = 'query' ORDER BY updated_at DESC LIMIT 1
             """
         ).fetchone()
-        mappings = connection.execute("SELECT count(*) FROM answer_claims").fetchone()[0]
+        mappings = connection.execute("SELECT count(*) FROM answer_claims").fetchone()[
+            0
+        ]
     assert query["status"] == "failed"
     assert tuple(run) == ("failed", "answer_validation_failed")
     assert mappings == 0
@@ -544,9 +715,7 @@ def test_invalid_local_model_output_becomes_a_safe_guided_abstention(
 def test_failed_verification_can_be_explicitly_excluded_and_requeued(
     database: Database, settings
 ) -> None:
-    registration, worker = run_i1_i2_i3_i6(
-        database, settings, include_bad_claim=True
-    )
+    registration, worker = run_i1_i2_i3_i6(database, settings, include_bad_claim=True)
     with database.connection() as connection:
         run = connection.execute(
             "SELECT status, error_code FROM pipeline_runs WHERE run_id = ?",
@@ -577,9 +746,7 @@ def test_failed_verification_can_be_explicitly_excluded_and_requeued(
         assert diagnostic_evidence.status_code == 200
         assert "Not verified · not active evidence" in diagnostic_evidence.text
         assert active_evidence.status_code == 404
-        replacement = client.post(
-            f"/api/runs/{registration.run_id}/retry-extraction"
-        )
+        replacement = client.post(f"/api/runs/{registration.run_id}/retry-extraction")
         assert replacement.status_code == 201
         assert replacement.json()["current_step"] == "I2_extract"
         replacement_run_id = replacement.json()["run_id"]
@@ -598,10 +765,14 @@ def test_failed_verification_can_be_explicitly_excluded_and_requeued(
 
     worker.run_once()
     worker.run_once()
-    assert LookupService(database).lookup(registration.paper_id)["paper"]["status"] == "active"
+    assert (
+        LookupService(database).lookup(registration.paper_id)["paper"]["status"]
+        == "active"
+    )
     with database.connection() as connection:
         excluded = connection.execute(
-            "SELECT count(*) FROM field_exclusions WHERE run_id = ?", (registration.run_id,)
+            "SELECT count(*) FROM field_exclusions WHERE run_id = ?",
+            (registration.run_id,),
         ).fetchone()[0]
     assert excluded == 1
 
@@ -609,9 +780,7 @@ def test_failed_verification_can_be_explicitly_excluded_and_requeued(
 def test_excluded_claim_can_be_manually_reviewed_as_a_new_audited_revision(
     database: Database, settings
 ) -> None:
-    registration, worker = run_i1_i2_i3_i6(
-        database, settings, include_bad_claim=True
-    )
+    registration, worker = run_i1_i2_i3_i6(database, settings, include_bad_claim=True)
     with database.connection() as connection:
         excluded_source = connection.execute(
             "SELECT claim_id FROM claims WHERE verification_status = 'failed'"
@@ -644,7 +813,7 @@ def test_excluded_claim_can_be_manually_reviewed_as_a_new_audited_revision(
     assert "Review claims" in queue.text
     assert "Archive and decision log" in queue.text
     assert 'href="/archive"' in queue.text
-    assert "<details class=\"card\"" not in queue.text
+    assert '<details class="card"' not in queue.text
     assert "A limitation was reported." in queue.text
     assert queue.text.count('class="review-form claim-decision-form"') == 1
     assert queue.text.count('<input type="hidden" name="reason">') == 1
@@ -745,7 +914,9 @@ def test_excluded_claim_can_be_manually_reviewed_as_a_new_audited_revision(
             encoding="utf-8"
         )
     )
-    assert all(item["claim_id"] != corrected_id for item in revoked_index_payload["claims"])
+    assert all(
+        item["claim_id"] != corrected_id for item in revoked_index_payload["claims"]
+    )
 
     review_service = ManualReviewService(database, settings)
     pending_after_revoke = review_service.list_pending()
@@ -807,9 +978,7 @@ def test_lookup_rejects_pending_or_unknown_papers(database: Database) -> None:
 def test_garbage_claim_can_be_rejected_archived_and_reopened(
     database: Database, settings
 ) -> None:
-    registration, worker = run_i1_i2_i3_i6(
-        database, settings, include_bad_claim=True
-    )
+    registration, worker = run_i1_i2_i3_i6(database, settings, include_bad_claim=True)
     with database.connection() as connection:
         source = connection.execute(
             "SELECT claim_id FROM claims WHERE verification_status = 'failed'"
@@ -827,7 +996,9 @@ def test_garbage_claim_can_be_rejected_archived_and_reopened(
     with TestClient(create_app(settings)) as client:
         rejected = client.post(
             f"/api/reviews/claims/{source['claim_id']}/reject",
-            data={"reason": "The extraction is completely false and should not be used."},
+            data={
+                "reason": "The extraction is completely false and should not be used."
+            },
         )
         archived_page = client.get("/archive")
         queue_page = client.get("/review")
@@ -887,13 +1058,13 @@ def test_review_reason_summary_uses_complete_concise_sentences() -> None:
 
 
 def test_openai_compatible_provider_envelopes(settings) -> None:
-    extraction_json = ExtractionPayload(
+    extraction_json = ModelExtractionPayload(
         navigation_summary="summary",
         claims=[
-            ClaimProposal(
+            ModelClaimProposal(
                 claim_kind="method",
                 claim_text="Tested.",
-                evidence=[EvidenceProposal(source_id="ch-1", quote_text="Tested.")],
+                evidence=[EvidenceSelection(evidence_id="evidence-1")],
             )
         ],
     ).model_dump_json()
@@ -924,7 +1095,9 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
             content = verification_json
         else:
             content = extraction_json
-        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+        return httpx.Response(
+            200, json={"choices": [{"message": {"content": content}}]}
+        )
 
     configured = settings.model_copy(
         update={
@@ -959,14 +1132,24 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
         ],
     )
     assert extracted.claims[0].claim_text == "Tested."
+    assert extracted.claims[0].evidence[0].source_id == "ch-1"
     assert decision.final_status == "qualified"
     assert answer.answer_claims[0].citations[0].span_id == "sp-1"
+    extraction_request = next(
+        body
+        for body in request_bodies
+        if body.get("response_format", {}).get("json_schema", {}).get("name")
+        == "verified_literature_extraction"
+    )
+    assert extraction_request["max_tokens"] == 2048
+    assert extraction_request["response_format"]["json_schema"]["schema"]["$defs"][
+        "EvidenceSelection"
+    ]["properties"]["evidence_id"]["enum"] == ["evidence-1"]
+    assert "ch-1" not in extraction_request["messages"][1]["content"]
     verification_request = next(
         body
         for body in request_bodies
-        if body.get("response_format", {})
-        .get("json_schema", {})
-        .get("name")
+        if body.get("response_format", {}).get("json_schema", {}).get("name")
         == "source_context_verification"
     )
     assert verification_request["max_tokens"] == 512
@@ -976,8 +1159,9 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
         ]["maxLength"]
         == 800
     )
-    assert "one direct, complete reason sentence under 240 characters" in (
-        verification_request["messages"][1]["content"]
+    assert (
+        "one direct, complete reason sentence under 240 characters"
+        in (verification_request["messages"][1]["content"])
     )
     answer_request = next(
         body

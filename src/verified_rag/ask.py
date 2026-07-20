@@ -12,6 +12,7 @@ from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.extraction import DOCUMENT_BOUNDARY
 from verified_rag.ids import new_id
+from verified_rag.providers import ProviderPolicyError, model_endpoint
 from verified_rag.lookup import LookupService
 
 
@@ -123,7 +124,9 @@ class AnswerDraft(StrictModel):
     def answer_or_abstention_is_explicit(self) -> "AnswerDraft":
         if self.abstained:
             if self.answer_claims:
-                raise ValueError("an abstaining answer cannot contain factual answer claims")
+                raise ValueError(
+                    "an abstaining answer cannot contain factual answer claims"
+                )
             if not (self.abstention_reason or "").strip():
                 raise ValueError("an abstaining answer requires a reason")
         elif not self.answer_claims:
@@ -149,7 +152,9 @@ class ModelAnswerDraft(StrictModel):
     def answer_or_abstention_is_explicit(self) -> "ModelAnswerDraft":
         if self.abstained:
             if self.answer_claims:
-                raise ValueError("an abstaining answer cannot contain factual answer claims")
+                raise ValueError(
+                    "an abstaining answer cannot contain factual answer claims"
+                )
             if not (self.abstention_reason or "").strip():
                 raise ValueError("an abstaining answer requires a reason")
         elif not self.answer_claims:
@@ -209,19 +214,20 @@ class OpenAICompatibleAnswerProvider:
         paper: dict[str, object],
         ledger: list[dict[str, object]],
     ) -> AnswerDraft:
-        model = (
-            self.settings.answer_model
-            if self.settings.answer_model != "unconfigured"
-            else self.settings.extraction_model
-        )
-        if model == "unconfigured":
+        try:
+            endpoint = model_endpoint(self.settings, "answer")
+        except ProviderPolicyError as exc:
+            raise AnswerValidationError(str(exc)) from exc
+        if endpoint.model == "unconfigured":
             raise AnswerValidationError(
-                "VRAG_ANSWER_MODEL or VRAG_EXTRACTION_MODEL must configure a local answer model."
+                "VRAG_ANSWER_MODEL or VRAG_EXTRACTION_MODEL must configure an answer model."
             )
         citation_pairs: dict[str, tuple[str, str]] = {}
         model_ledger: list[dict[str, object]] = []
         for item in ledger:
-            model_item = {key: value for key, value in item.items() if key != "claim_id"}
+            model_item = {
+                key: value for key, value in item.items() if key != "claim_id"
+            }
             model_evidence: list[dict[str, object]] = []
             for span in item["evidence"]:
                 citation_key = f"citation-{len(citation_pairs) + 1}"
@@ -231,7 +237,11 @@ class OpenAICompatibleAnswerProvider:
                 )
                 model_evidence.append(
                     {
-                        **{key: value for key, value in span.items() if key != "span_id"},
+                        **{
+                            key: value
+                            for key, value in span.items()
+                            if key != "span_id"
+                        },
                         "citation_key": citation_key,
                     }
                 )
@@ -250,16 +260,17 @@ class OpenAICompatibleAnswerProvider:
                 {"question": question, "paper": paper, "ledger": model_ledger}
             )
         )
-        url = self.settings.llm_base_url.rstrip("/") + "/chat/completions"
+        url = endpoint.base_url + "/chat/completions"
         try:
             with httpx.Client(
                 timeout=self.settings.llm_timeout_seconds,
                 transport=self.transport,
+                headers=endpoint.headers,
             ) as client:
                 response = client.post(
                     url,
                     json={
-                        "model": model,
+                        "model": endpoint.model,
                         "temperature": 0,
                         "max_tokens": self.settings.answer_max_output_tokens,
                         "messages": [
@@ -289,7 +300,9 @@ class OpenAICompatibleAnswerProvider:
                 f"Answer request was rejected: HTTP {exc.response.status_code}"
             ) from exc
         except (ValueError, KeyError, TypeError) as exc:
-            raise AnswerValidationError(f"Answer response was not valid JSON: {exc}") from exc
+            raise AnswerValidationError(
+                f"Answer response was not valid JSON: {exc}"
+            ) from exc
         try:
             content = envelope["choices"][0]["message"]["content"]
             if isinstance(content, str):
@@ -314,7 +327,9 @@ class OpenAICompatibleAnswerProvider:
                 ],
             )
         except (ValueError, KeyError, IndexError, TypeError) as exc:
-            raise AnswerValidationError(f"Answer output failed its contract: {exc}") from exc
+            raise AnswerValidationError(
+                f"Answer output failed its contract: {exc}"
+            ) from exc
 
 
 def _stem(token: str) -> str:
@@ -339,7 +354,9 @@ def lexical_tokens(value: str) -> set[str]:
     }
     lowered = value.casefold()
     tokens.update(
-        intent for pattern, intent in PLAIN_LANGUAGE_INTENTS if re.search(pattern, lowered)
+        intent
+        for pattern, intent in PLAIN_LANGUAGE_INTENTS
+        if re.search(pattern, lowered)
     )
     return tokens
 
@@ -351,7 +368,8 @@ def _fuzzy_matches(query_tokens: set[str], candidate_tokens: set[str]) -> set[st
             continue
         if any(
             len(candidate) >= 5
-            and SequenceMatcher(None, query_token, candidate, autojunk=False).ratio() >= 0.82
+            and SequenceMatcher(None, query_token, candidate, autojunk=False).ratio()
+            >= 0.82
             for candidate in candidate_tokens
         ):
             matches.add(query_token)
@@ -387,10 +405,7 @@ class SinglePaperRetriever:
             )
             structured_tokens = lexical_tokens(structured_text)
             evidence_tokens = set().union(
-                *(
-                    lexical_tokens(str(span["quote_text"]))
-                    for span in claim["evidence"]
-                )
+                *(lexical_tokens(str(span["quote_text"])) for span in claim["evidence"])
             )
             claim_overlap = query_tokens & claim_tokens
             structured_overlap = query_tokens & structured_tokens
@@ -398,7 +413,9 @@ class SinglePaperRetriever:
             fuzzy_overlap = _fuzzy_matches(
                 query_tokens, claim_tokens | structured_tokens | evidence_tokens
             )
-            if not (claim_overlap or structured_overlap or evidence_overlap or fuzzy_overlap):
+            if not (
+                claim_overlap or structured_overlap or evidence_overlap or fuzzy_overlap
+            ):
                 continue
             score = (
                 3 * len(claim_overlap)

@@ -12,29 +12,77 @@ from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.parsing import I1ParseHandler
 from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
-from verified_rag.verification import I3VerifyHandler, OpenAICompatibleVerificationProvider
+from verified_rag.verification import (
+    I3VerifyHandler,
+    OpenAICompatibleVerificationProvider,
+)
 from verified_rag.activation import I6ActivationHandler
 from verified_rag.goldens import Phase1GoldenHarness
+from verified_rag.health_corpus import (
+    HealthCorpusManager,
+    HealthFixtureIndexBuilder,
+    HealthFixtureRetrievalService,
+    Phase2HealthHarness,
+)
+from verified_rag.retrieval import (
+    CorpusCoverageService,
+    CorpusIndexBuilder,
+    OpenAICompatibleEmbeddingProvider,
+    OpenAICompatibleRelevanceProvider,
+)
 from verified_rag.worker import PipelineWorker, WorkerRepository
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="verified-rag")
     subparsers = parser.add_subparsers(dest="command", required=True)
-    subparsers.add_parser("init-db", help="Create storage directories and apply migrations")
+    subparsers.add_parser(
+        "init-db", help="Create storage directories and apply migrations"
+    )
     serve = subparsers.add_parser("serve", help="Run the local HTTP application")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
     worker_once = subparsers.add_parser(
         "worker-once", help="Claim and execute one currently supported durable step"
     )
-    worker_once.add_argument(
-        "--owner", default=f"{socket.gethostname()}-{os.getpid()}"
+    worker_once.add_argument("--owner", default=f"{socket.gethostname()}-{os.getpid()}")
+    worker = subparsers.add_parser(
+        "worker", help="Run the durable single worker continuously"
     )
-    worker = subparsers.add_parser("worker", help="Run the durable single worker continuously")
     worker.add_argument("--owner", default=f"{socket.gethostname()}-{os.getpid()}")
     worker.add_argument("--poll-seconds", type=float, default=1.0)
     subparsers.add_parser("phase1-goldens", help="Run fact/table/qualifier goldens")
+    subparsers.add_parser(
+        "phase2-rebuild-index",
+        help="Build and atomically activate the LanceDB corpus retrieval index",
+    )
+    subparsers.add_parser(
+        "health-corpus-bootstrap",
+        help="Download, verify, and register the isolated health fixture corpus",
+    )
+    health_process = subparsers.add_parser(
+        "health-corpus-process",
+        help="Process queued health fixtures and build their isolated retrieval index",
+    )
+    health_process.add_argument("--max-steps", type=int, default=100)
+    health_retry = subparsers.add_parser(
+        "health-corpus-retry-inactive",
+        help="Queue explicit I2 replacement runs for inactive parsed health fixtures",
+    )
+    health_retry.add_argument("--limit", type=int, default=1)
+    subparsers.add_parser(
+        "health-corpus-fast-index",
+        help="Build the deterministic isolated retrieval-health index",
+    )
+    health_check = subparsers.add_parser(
+        "health-corpus-check",
+        help="Run hidden health goldens and print aggregate metrics only",
+    )
+    health_check.add_argument("--tier", choices=("fast", "full"), default="fast")
+    subparsers.add_parser(
+        "health-corpus-status",
+        help="Show aggregate readiness and latest health metrics",
+    )
     return parser
 
 
@@ -68,7 +116,11 @@ def main(argv: list[str] | None = None) -> None:
         database.initialize()
         worker = build_worker(database, settings, args.owner)
         claim = worker.run_once()
-        print(f"Processed {claim.run_id}:{claim.current_step}" if claim else "No supported work queued")
+        print(
+            f"Processed {claim.run_id}:{claim.current_step}"
+            if claim
+            else "No supported work queued"
+        )
         return
     if args.command == "worker":
         database = Database(settings)
@@ -86,6 +138,74 @@ def main(argv: list[str] | None = None) -> None:
         database.initialize()
         result = Phase1GoldenHarness(database).run()
         print(canonical_json(result))
+        return
+    if args.command == "phase2-rebuild-index":
+        database = Database(settings)
+        database.initialize()
+        result = CorpusIndexBuilder(
+            database,
+            settings,
+            OpenAICompatibleEmbeddingProvider(settings),
+        ).build()
+        print(canonical_json(result))
+        return
+    if args.command == "health-corpus-bootstrap":
+        manager = HealthCorpusManager(settings)
+        print(canonical_json(manager.bootstrap()))
+        return
+    if args.command == "health-corpus-process":
+        manager = HealthCorpusManager(settings)
+        manager.bootstrap()
+        worker = build_worker(
+            manager.database,
+            manager.runtime_settings,
+            f"health-{socket.gethostname()}-{os.getpid()}",
+        )
+        processed = 0
+        while processed < max(args.max_steps, 1) and worker.run_once() is not None:
+            processed += 1
+        status = manager.status()
+        if status["active_paper_count"] == len(manager.papers):
+            CorpusIndexBuilder(
+                manager.database,
+                manager.runtime_settings,
+                OpenAICompatibleEmbeddingProvider(manager.runtime_settings),
+            ).build()
+        print(canonical_json({"processed_steps": processed, **manager.status()}))
+        return
+    if args.command == "health-corpus-retry-inactive":
+        manager = HealthCorpusManager(settings)
+        print(
+            canonical_json(
+                {
+                    "queued_reextractions": manager.queue_inactive_reextraction(
+                        limit=args.limit
+                    )
+                }
+            )
+        )
+        return
+    if args.command == "health-corpus-check":
+        manager = HealthCorpusManager(settings)
+        embeddings = OpenAICompatibleEmbeddingProvider(manager.runtime_settings)
+        retrieval = HealthFixtureRetrievalService(manager, embeddings)
+        coverage = CorpusCoverageService(
+            retrieval,
+            manager.runtime_settings,
+            OpenAICompatibleRelevanceProvider(manager.runtime_settings),
+        )
+        result = Phase2HealthHarness(manager.database, coverage, retrieval).run(
+            tier=args.tier
+        )
+        print(canonical_json(result))
+        return
+    if args.command == "health-corpus-fast-index":
+        manager = HealthCorpusManager(settings)
+        embeddings = OpenAICompatibleEmbeddingProvider(manager.runtime_settings)
+        print(canonical_json(HealthFixtureIndexBuilder(manager, embeddings).build()))
+        return
+    if args.command == "health-corpus-status":
+        print(canonical_json(HealthCorpusManager(settings).latest_summary()))
 
 
 if __name__ == "__main__":

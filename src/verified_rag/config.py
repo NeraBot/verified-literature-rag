@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, computed_field, model_validator
+from pydantic import Field, SecretStr, computed_field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -15,6 +15,7 @@ ReviewerPolicy = Literal[
     "remote_with_confirmation",
     "review_optional",
 ]
+ProviderLocation = Literal["local", "remote"]
 
 
 class Settings(BaseSettings):
@@ -28,6 +29,7 @@ class Settings(BaseSettings):
     )
 
     data_dir: Path = Field(default=Path("data"))
+    health_corpus_dir: Path = Field(default=Path("data/health-corpus"))
     max_upload_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     max_pdf_pages: int = Field(default=1000, gt=0)
     sqlite_busy_timeout_ms: int = Field(default=5000, ge=100)
@@ -39,12 +41,39 @@ class Settings(BaseSettings):
     grobid_url: str = "http://127.0.0.1:8070"
     grobid_timeout_seconds: float = Field(default=180.0, gt=0)
     llm_base_url: str = "http://127.0.0.1:11434/v1"
+    remote_processing_enabled: bool = False
+    extraction_provider_location: ProviderLocation = "local"
+    verification_provider_location: ProviderLocation = "local"
+    answer_provider_location: ProviderLocation = "local"
+    coverage_provider_location: ProviderLocation = "local"
+    embedding_provider_location: ProviderLocation = "local"
+    extraction_base_url: str | None = None
+    verification_base_url: str | None = None
+    answer_base_url: str | None = None
+    coverage_base_url: str | None = None
+    embedding_base_url: str | None = None
+    extraction_api_key: SecretStr | None = Field(default=None, exclude=True)
+    verification_api_key: SecretStr | None = Field(default=None, exclude=True)
+    answer_api_key: SecretStr | None = Field(default=None, exclude=True)
+    coverage_api_key: SecretStr | None = Field(default=None, exclude=True)
+    embedding_api_key: SecretStr | None = Field(default=None, exclude=True)
     extraction_model: str = "unconfigured"
     verification_model: str = "unconfigured"
     answer_model: str = "unconfigured"
+    coverage_model: str = "unconfigured"
+    embedding_model: str = "bge-m3"
+    embedding_batch_size: int = Field(default=16, ge=1, le=256)
     llm_timeout_seconds: float = Field(default=300.0, gt=0)
+    extraction_max_output_tokens: int = Field(default=2048, ge=512, le=8192)
     verification_max_output_tokens: int = Field(default=512, ge=128, le=4096)
+    verification_batch_size: int = Field(default=4, ge=1, le=20)
     answer_max_output_tokens: int = Field(default=768, ge=128, le=4096)
+    coverage_max_output_tokens: int = Field(default=768, ge=128, le=4096)
+    coverage_batch_size: int = Field(default=5, ge=1, le=20)
+    coverage_candidate_limit: int = Field(default=20, ge=1, le=100)
+    coverage_synthesis_limit: int = Field(default=10, ge=1, le=50)
+    coverage_evidence_chars: int = Field(default=2400, ge=400, le=12000)
+    extraction_unit_max_chars: int = Field(default=12000, ge=1000, le=100000)
 
     @model_validator(mode="after")
     def lease_outlasts_parser_request(self) -> "Settings":
@@ -70,6 +99,10 @@ class Settings(BaseSettings):
     @property
     def staged_run_dir(self) -> Path:
         return self.data_dir.resolve() / "staged"
+
+    @property
+    def corpus_index_dir(self) -> Path:
+        return self.data_dir.resolve() / "index" / "corpus"
 
     def ensure_storage_layout(self) -> None:
         root = self.data_dir.resolve()
@@ -108,8 +141,9 @@ DEFAULT_CONFIG = {
         "extraction": "v1",
         "verification": "v1",
         "single_paper_answer": "v1",
+        "paper_relevance": "v1",
     },
-    "embedding": {"model": "unconfigured", "revision": "unconfigured"},
+    "embedding": {"model": "bge-m3", "revision": "unconfigured"},
     "retrieval": {"index": "lancedb", "fusion": "rrf", "version": "v1"},
     "chunking": {"strategy": "section_then_tokens", "tokens": 800, "overlap": 100},
 }

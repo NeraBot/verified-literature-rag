@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 
 import pytest
-from pydantic import ValidationError
+from pydantic import SecretStr, ValidationError
 
 from verified_rag.config import Settings
 from verified_rag.db import Database
+from verified_rag.providers import (
+    ProviderPolicyError,
+    model_endpoint,
+    provider_provenance,
+)
 
 
 def test_initialize_is_idempotent_and_seeds_active_config(database: Database) -> None:
@@ -36,6 +42,8 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (3, "0003_extraction_verification_activation.sql"),
         (4, "0004_single_paper_ask.sql"),
         (5, "0005_cancellation_events.sql"),
+        (6, "0006_corpus_retrieval_index.sql"),
+        (7, "0007_extraction_unit_checkpoints.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -59,6 +67,8 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "verification_results",
         "field_exclusions",
         "index_generations",
+        "corpus_index_generations",
+        "extraction_unit_checkpoints",
     }.issubset(tables)
 
 
@@ -98,3 +108,53 @@ def test_worker_lease_must_outlast_parser_timeout(tmp_path) -> None:
             worker_lease_seconds=60,
             grobid_timeout_seconds=60,
         )
+
+
+def test_remote_provider_requires_opt_in_and_never_exposes_its_secret(settings) -> None:
+    blocked = settings.model_copy(
+        update={
+            "extraction_provider_location": "remote",
+            "extraction_base_url": "https://models.example/v1",
+            "extraction_model": "remote-extractor",
+            "extraction_api_key": SecretStr("super-secret"),
+        }
+    )
+    with pytest.raises(ProviderPolicyError, match="explicitly opted into"):
+        model_endpoint(blocked, "extraction")
+    assert "super-secret" not in str(provider_provenance(blocked))
+
+    enabled = blocked.model_copy(update={"remote_processing_enabled": True})
+    endpoint = model_endpoint(enabled, "extraction")
+    assert endpoint.location == "remote"
+    assert endpoint.base_url == "https://models.example/v1"
+    assert endpoint.headers == {"Authorization": "Bearer super-secret"}
+    assert "super-secret" not in str(endpoint.public_provenance())
+
+
+def test_initialization_activates_new_provider_provenance_without_storing_secrets(
+    tmp_path,
+) -> None:
+    configured = Settings(
+        data_dir=tmp_path / "provider-data",
+        remote_processing_enabled=True,
+        extraction_provider_location="remote",
+        extraction_base_url="https://models.example/v1",
+        extraction_model="remote-extractor",
+        extraction_api_key=SecretStr("never-persist-me"),
+    )
+    database = Database(configured)
+    database.initialize()
+    with database.connection() as connection:
+        row = connection.execute(
+            """
+            SELECT cv.extraction_model_json
+            FROM configuration_state cs
+            JOIN config_versions cv ON cv.config_version = cs.active_config_version
+            WHERE cs.singleton = 1
+            """
+        ).fetchone()
+    payload = json.loads(row["extraction_model_json"])
+    extraction = payload["providers"]["roles"]["extraction"]
+    assert extraction["location"] == "remote"
+    assert extraction["model"] == "remote-extractor"
+    assert "never-persist-me" not in row["extraction_model_json"]

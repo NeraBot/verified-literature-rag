@@ -6,7 +6,13 @@ from dataclasses import asdict
 
 import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 
 from verified_rag.ask import (
     AnswerGenerationError,
@@ -18,9 +24,20 @@ from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
 from verified_rag.goldens import Phase1GoldenHarness
+from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
 from verified_rag.review import ManualReviewService, ReviewError
+from verified_rag.retrieval import (
+    CorpusCoverageService,
+    CorpusIndexError,
+    CorpusRetrievalService,
+    CoverageCheckError,
+    EmbeddingProvider,
+    OpenAICompatibleEmbeddingProvider,
+    OpenAICompatibleRelevanceProvider,
+    RelevanceProvider,
+)
 from verified_rag.timing import estimate_run_timing
 from verified_rag.ui import (
     ask_view,
@@ -34,7 +51,12 @@ from verified_rag.ui import (
     review_view,
     upload_view,
 )
-from verified_rag.uploads import DuplicateDocument, ProbableDuplicate, UploadError, UploadService
+from verified_rag.uploads import (
+    DuplicateDocument,
+    ProbableDuplicate,
+    UploadError,
+    UploadService,
+)
 
 
 def _active_pdf(request: Request, paper_id: str):
@@ -61,6 +83,8 @@ def create_app(
     settings: Settings | None = None,
     *,
     answer_provider: AnswerProvider | None = None,
+    embedding_provider: EmbeddingProvider | None = None,
+    relevance_provider: RelevanceProvider | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     database = Database(resolved_settings)
@@ -74,6 +98,16 @@ def create_app(
         app.state.lookup = LookupService(database)
         app.state.ask = AskService(database, resolved_settings, answer_provider)
         app.state.review = ManualReviewService(database, resolved_settings)
+        app.state.retrieval = CorpusRetrievalService(
+            database,
+            resolved_settings,
+            embedding_provider or OpenAICompatibleEmbeddingProvider(resolved_settings),
+        )
+        app.state.coverage = CorpusCoverageService(
+            app.state.retrieval,
+            resolved_settings,
+            relevance_provider or OpenAICompatibleRelevanceProvider(resolved_settings),
+        )
         app.state.goldens = Phase1GoldenHarness(database)
         yield
 
@@ -103,12 +137,30 @@ def create_app(
         )
 
     @app.exception_handler(ReviewError)
-    async def handle_review_error(
-        _request: Request, exc: ReviewError
-    ) -> JSONResponse:
+    async def handle_review_error(_request: Request, exc: ReviewError) -> JSONResponse:
         return JSONResponse(
             status_code=exc.http_status,
             content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(CorpusIndexError)
+    async def handle_corpus_index_error(
+        _request: Request, exc: CorpusIndexError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "detail": {"code": "corpus_index_unavailable", "message": str(exc)}
+            },
+        )
+
+    @app.exception_handler(CoverageCheckError)
+    async def handle_coverage_error(
+        _request: Request, exc: CoverageCheckError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=502,
+            content={"detail": {"code": "coverage_check_failed", "message": str(exc)}},
         )
 
     @app.get("/api/health")
@@ -119,6 +171,10 @@ def create_app(
             ).fetchone()["version"]
             integrity = connection.execute("PRAGMA quick_check").fetchone()[0]
         return {"status": "ok", "database": integrity, "schema_version": version}
+
+    @app.get("/api/health/retrieval")
+    def retrieval_health(request: Request) -> dict[str, object]:
+        return HealthCorpusManager(request.app.state.settings).latest_summary()
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
@@ -238,14 +294,18 @@ def create_app(
             raise HTTPException(status_code=404, detail="Diagnostic evidence not found")
         return diagnostic_evidence_view(dict(row))
 
-    @app.get("/library/{paper_id}", response_class=HTMLResponse, include_in_schema=False)
+    @app.get(
+        "/library/{paper_id}", response_class=HTMLResponse, include_in_schema=False
+    )
     def paper_page(request: Request, paper_id: str) -> str:
         try:
             return paper_view(request.app.state.lookup.lookup(paper_id))
         except PaperNotFound:
             raise HTTPException(status_code=404, detail="Active paper not found")
 
-    @app.get("/evidence/{span_id}", response_class=HTMLResponse, include_in_schema=False)
+    @app.get(
+        "/evidence/{span_id}", response_class=HTMLResponse, include_in_schema=False
+    )
     def evidence_page(request: Request, span_id: str) -> str:
         try:
             return evidence_view(request.app.state.lookup.evidence_detail(span_id))
@@ -281,7 +341,9 @@ def create_app(
             with pymupdf.open(path) as document:
                 page_count = document.page_count
         except pymupdf.FileDataError as exc:
-            raise HTTPException(status_code=422, detail="The stored PDF cannot be rendered") from exc
+            raise HTTPException(
+                status_code=422, detail="The stored PDF cannot be rendered"
+            ) from exc
         if page > page_count:
             raise HTTPException(status_code=404, detail="PDF page not found")
         return pdf_page_view(
@@ -309,7 +371,9 @@ def create_app(
                 pixmap = page.get_pixmap(matrix=pymupdf.Matrix(1.6, 1.6), alpha=False)
                 image = pixmap.tobytes("png")
         except pymupdf.FileDataError as exc:
-            raise HTTPException(status_code=422, detail="The stored PDF cannot be rendered") from exc
+            raise HTTPException(
+                status_code=422, detail="The stored PDF cannot be rendered"
+            ) from exc
         return Response(
             image,
             media_type="image/png",
@@ -425,7 +489,9 @@ def create_app(
                     event_type = "cancelled"
                     target_status = "cancelled"
                     response_status = "cancelled"
-                    message = "The queued ingestion was cancelled before the next step began."
+                    message = (
+                        "The queued ingestion was cancelled before the next step began."
+                    )
                 connection.execute(
                     """
                     INSERT INTO pipeline_run_events (
@@ -501,16 +567,21 @@ def create_app(
         }
 
     @app.post("/api/runs/{run_id}/exclude-failed")
-    def exclude_failed(request: Request, run_id: str, reason: str = Form(...)) -> dict[str, object]:
+    def exclude_failed(
+        request: Request, run_id: str, reason: str = Form(...)
+    ) -> dict[str, object]:
         now = utc_now()
         with request.app.state.database.connection() as connection, connection:
             run = connection.execute(
-                "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?", (run_id,)
+                "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?",
+                (run_id,),
             ).fetchone()
             if run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
             if run["status"] != "failed" or run["current_step"] != "I3_verify":
-                raise HTTPException(status_code=409, detail="Only failed I3 fields can be excluded")
+                raise HTTPException(
+                    status_code=409, detail="Only failed I3 fields can be excluded"
+                )
             targets: list[tuple[str, str]] = []
             targets.extend(
                 ("claim", row[0])
@@ -534,7 +605,9 @@ def create_app(
                 )
             )
             if not targets:
-                raise HTTPException(status_code=409, detail="No failed fields are available")
+                raise HTTPException(
+                    status_code=409, detail="No failed fields are available"
+                )
             for target_type, target_id in targets:
                 table = "claims" if target_type == "claim" else "study_attributes"
                 key = "claim_id" if target_type == "claim" else "attribute_id"
@@ -564,7 +637,12 @@ def create_app(
                   event_id, run_id, event_type, from_status, to_status, details_json, created_at
                 ) VALUES (?, ?, 'requeued', 'failed', 'queued', ?, ?)
                 """,
-                (new_id("event"), run_id, json.dumps({"excluded_fields": len(targets)}), now),
+                (
+                    new_id("event"),
+                    run_id,
+                    json.dumps({"excluded_fields": len(targets)}),
+                    now,
+                ),
             )
         return {"run_id": run_id, "status": "queued", "excluded_fields": len(targets)}
 
@@ -600,7 +678,9 @@ def create_app(
                 (source["paper_id"], source["document_version_id"]),
             ).fetchone()
             if parse is None:
-                raise HTTPException(status_code=409, detail="No reusable verified parse exists")
+                raise HTTPException(
+                    status_code=409, detail="No reusable verified parse exists"
+                )
             config_version = connection.execute(
                 "SELECT active_config_version FROM configuration_state WHERE singleton = 1"
             ).fetchone()[0]
@@ -628,7 +708,9 @@ def create_app(
                 """,
                 (
                     replacement_run_id,
-                    json.dumps({"reused_parse_id": parse["parse_id"], "source_run_id": run_id}),
+                    json.dumps(
+                        {"reused_parse_id": parse["parse_id"], "source_run_id": run_id}
+                    ),
                     now,
                     now,
                 ),
@@ -642,7 +724,9 @@ def create_app(
                 (
                     new_id("event"),
                     replacement_run_id,
-                    json.dumps({"source_run_id": run_id, "reused_parse_id": parse["parse_id"]}),
+                    json.dumps(
+                        {"source_run_id": run_id, "reused_parse_id": parse["parse_id"]}
+                    ),
                     now,
                 ),
             )
@@ -667,6 +751,27 @@ def create_app(
             return request.app.state.lookup.evidence_detail(span_id)
         except PaperNotFound:
             raise HTTPException(status_code=404, detail="Active evidence not found")
+
+    @app.get("/api/retrieval/preview")
+    def retrieval_preview(
+        request: Request,
+        q: str = Query(min_length=2, max_length=2000),
+        limit: int = Query(default=10, ge=1, le=50),
+    ) -> dict[str, object]:
+        return request.app.state.retrieval.search(q, limit=limit)
+
+    @app.get("/api/retrieval/coverage")
+    def retrieval_coverage(
+        request: Request,
+        q: str = Query(min_length=2, max_length=2000),
+        candidate_limit: int | None = Query(default=None, ge=1, le=100),
+        selection_limit: int | None = Query(default=None, ge=1, le=50),
+    ) -> dict[str, object]:
+        return request.app.state.coverage.check(
+            q,
+            candidate_limit=candidate_limit,
+            selection_limit=selection_limit,
+        )
 
     @app.post("/api/ask")
     def ask(request: Request, payload: AskRequest) -> dict[str, object]:
@@ -742,7 +847,9 @@ def create_app(
                 status_code=422,
                 content={"detail": {"code": "invalid_authors", "message": str(exc)}},
             )
-        if not isinstance(authors, list) or not all(isinstance(author, str) for author in authors):
+        if not isinstance(authors, list) or not all(
+            isinstance(author, str) for author in authors
+        ):
             return JSONResponse(
                 status_code=422,
                 content={

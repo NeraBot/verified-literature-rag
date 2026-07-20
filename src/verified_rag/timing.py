@@ -71,7 +71,9 @@ def estimate_run_timing(
 
     current_time = (now or datetime.now(UTC)).astimezone(UTC)
     started_at = _parse_timestamp(run.get("started_at"))
-    elapsed_seconds = max(0, round((current_time - started_at).total_seconds())) if started_at else 0
+    elapsed_seconds = (
+        max(0, round((current_time - started_at).total_seconds())) if started_at else 0
+    )
     status = str(run.get("status") or "")
     current_step = run.get("current_step")
     if status in {"active", "completed"}:
@@ -85,7 +87,10 @@ def estimate_run_timing(
             "basis": "completed",
             "historical_sample_count": 0,
         }
-    if status in {"failed", "cancelled", "paused", "recovery_required"} or current_step not in INGESTION_STEPS:
+    if (
+        status in {"failed", "cancelled", "paused", "recovery_required"}
+        or current_step not in INGESTION_STEPS
+    ):
         return {
             "elapsed_seconds": elapsed_seconds,
             "eta_lower_seconds": None,
@@ -105,9 +110,19 @@ def estimate_run_timing(
     rates = _historical_rates(connection, exclude_run_id=str(run["run_id"]))
     current_index = INGESTION_STEPS.index(str(current_step))
     current_started = None
+    current_progress: tuple[int, int] | None = None
     for step in reversed(steps):
         if step.get("step_name") == current_step and step.get("status") == "running":
             current_started = _parse_timestamp(step.get("started_at"))
+            progress_current = step.get("progress_current")
+            progress_total = step.get("progress_total")
+            if (
+                progress_current is not None
+                and progress_total is not None
+                and int(progress_total) > 0
+                and 0 < int(progress_current) <= int(progress_total)
+            ):
+                current_progress = (int(progress_current), int(progress_total))
             break
     current_stage_elapsed = (
         max(0.0, (current_time - current_started).total_seconds())
@@ -133,8 +148,18 @@ def estimate_run_timing(
             lower = expected * 0.6
             upper = expected * 2.0
         if index == 0:
-            lower = max(0.0, lower - current_stage_elapsed)
-            upper = max(expected * 0.25, upper - current_stage_elapsed)
+            if current_progress is not None and current_stage_elapsed > 0:
+                progress_current, progress_total = current_progress
+                progress_remaining = (
+                    current_stage_elapsed
+                    * (progress_total - progress_current)
+                    / progress_current
+                )
+                lower = max(0.0, progress_remaining * 0.7)
+                upper = max(expected * 0.1, progress_remaining * 1.6)
+            else:
+                lower = max(0.0, lower - current_stage_elapsed)
+                upper = max(expected * 0.25, upper - current_stage_elapsed)
         lower_remaining += lower
         upper_remaining += upper
 
@@ -146,6 +171,12 @@ def estimate_run_timing(
     elif history_stages == len(remaining_stages):
         confidence = "medium"
         basis = "local_history"
+    elif current_progress is not None and history_stages:
+        confidence = "medium"
+        basis = "checkpoint_progress_and_history"
+    elif current_progress is not None:
+        confidence = "medium"
+        basis = "checkpoint_progress"
     elif history_stages:
         confidence = "low"
         basis = "mixed"

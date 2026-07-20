@@ -11,6 +11,7 @@ requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
+  "lancedb>=0.34,<0.35",
   "pydantic-settings>=2.7,<3",
   "python-multipart>=0.0.20,<1",
   "PyMuPDF>=1.25,<2",

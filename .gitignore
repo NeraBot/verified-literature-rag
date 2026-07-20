@@ -10,3 +10,4 @@ data/
 work/
 htmlcov/
 .coverage
+docs/implementation-checklist.md
