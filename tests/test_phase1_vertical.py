@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from io import BytesIO
 
 import httpx
@@ -22,14 +23,18 @@ from verified_rag.db import Database
 from verified_rag.extraction import (
     AttributeProposal,
     ClaimProposal,
+    EvidenceSource,
     EvidenceProposal,
+    ExtractionRejected,
     ExtractionDocument,
     ExtractionPayload,
     I2ExtractHandler,
     OpenAICompatibleExtractionProvider,
+    resolve_evidence,
 )
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.lookup import LookupService, PaperNotFound
+from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.parsing import GrobidClient, I1ParseHandler
 from verified_rag.uploads import UploadService
 from verified_rag.verification import (
@@ -76,7 +81,11 @@ class FixtureExtractor:
                     claim_kind="limitation",
                     claim_text="A limitation was reported.",
                     hedges="",
-                    evidence=[EvidenceProposal(source_id=chunk_id, quote_text="Not in source")],
+                    evidence=[
+                        EvidenceProposal(
+                            source_id=chunk_id, quote_text="We tested the system."
+                        )
+                    ],
                 )
             )
         return ExtractionPayload(
@@ -96,6 +105,13 @@ class FixtureExtractor:
 
 class CleanVerifier:
     def verify(self, **kwargs) -> VerificationDecision:
+        if "limitation" in kwargs["statement"].lower():
+            return VerificationDecision(
+                faithfulness="insufficient_evidence",
+                context="insufficient_evidence",
+                hedge="clean",
+                reason="The cited sentence does not establish a limitation.",
+            )
         if "accuracy" in kwargs["statement"].lower():
             return VerificationDecision(
                 faithfulness="clean",
@@ -105,6 +121,98 @@ class CleanVerifier:
             )
         return VerificationDecision(
             faithfulness="clean", context="clean", hedge="clean", reason="grounded"
+        )
+
+
+def evidence_source(
+    source_id: str, text: str, *, char_start: int | None = 100
+) -> EvidenceSource:
+    return EvidenceSource(
+        source_id=source_id,
+        source_kind="text",
+        text=text,
+        page_start=1,
+        page_end=1,
+        section="Methods",
+        char_start=char_start,
+        bbox_json="[]",
+    )
+
+
+def test_evidence_alignment_persists_exact_parse_text_for_formatting_and_ocr() -> None:
+    source = evidence_source(
+        "ch-source",
+        "Prefix. 1n the context of spoken dialogue processing, a syntactic parser "
+        "has to deal with fragmented input and many syntactically less well-formed "
+        "utterances in comparison to text parsing. Suffix.",
+    )
+    proposal = EvidenceProposal(
+        source_id="ch-source",
+        quote_text=(
+            "In the context of spoken dialogue processing, a syntactic parser has to "
+            "deal with fragmented input and many syntactically less well-formed "
+            "utterances in comparison to text parsing."
+        ),
+    )
+
+    resolved = resolve_evidence(proposal, {source.source_id: source})
+
+    assert resolved.proposal.quote_text.startswith("1n the context")
+    assert resolved.proposal.quote_text in source.text
+    assert resolved.char_start == source.char_start + source.text.index("1n the context")
+    assert source.text[
+        resolved.char_start - source.char_start : resolved.char_end - source.char_start
+    ] == resolved.proposal.quote_text
+
+
+def test_evidence_alignment_reanchors_one_exact_quote_to_another_parse_chunk() -> None:
+    wrong = evidence_source("ch-wrong", "A diagram caption with unrelated content.")
+    correct = evidence_source(
+        "ch-correct",
+        "The semantic representation is constructed by traversing dependencies."
+        "These concepts are stored in a database.",
+    )
+    proposal = EvidenceProposal(
+        source_id=wrong.source_id,
+        quote_text=(
+            "The semantic representation is constructed by traversing dependencies. "
+            "These concepts are stored in a database."
+        ),
+    )
+
+    resolved = resolve_evidence(
+        proposal, {wrong.source_id: wrong, correct.source_id: correct}
+    )
+
+    assert resolved.source.source_id == correct.source_id
+    assert resolved.proposal.source_id == correct.source_id
+    assert resolved.proposal.quote_text in correct.text
+
+
+def test_evidence_alignment_rejects_paraphrases_and_ambiguous_reanchoring() -> None:
+    wrong = evidence_source("ch-wrong", "Unrelated content.")
+    first = evidence_source("ch-one", "The same sufficiently long verbatim evidence sentence.")
+    second = evidence_source("ch-two", "The same sufficiently long verbatim evidence sentence.")
+
+    with pytest.raises(ExtractionRejected, match="not a unique verbatim"):
+        resolve_evidence(
+            EvidenceProposal(
+                source_id=wrong.source_id,
+                quote_text="This is a model paraphrase that was never present in the source.",
+            ),
+            {wrong.source_id: wrong},
+        )
+    with pytest.raises(ExtractionRejected, match="multiple immutable parse sources"):
+        resolve_evidence(
+            EvidenceProposal(
+                source_id=wrong.source_id,
+                quote_text="The same sufficiently long verbatim evidence sentence.",
+            ),
+            {
+                wrong.source_id: wrong,
+                first.source_id: first,
+                second.source_id: second,
+            },
         )
 
 
@@ -147,6 +255,11 @@ class InvalidCitationProvider:
                 )
             ]
         )
+
+
+class InvalidOutputProvider:
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        raise AnswerValidationError("raw model contract details must stay internal")
 
 
 def run_i1_i2_i3_i6(
@@ -227,12 +340,46 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(database: Database, sett
 
     with TestClient(create_app(settings)) as client:
         assert "Upload papers" in client.get("/upload").text
-        assert "Phase One Paper" in client.get("/library").text
-        assert "Navigation summary" in client.get(f"/library/{registration.paper_id}").text
-        assert "Evidence inspector" in client.get(f"/evidence/{span_id}").text
+        ask_page = client.get("/ask")
+        library_page = client.get("/library")
+        paper_page = client.get(f"/library/{registration.paper_id}")
+        evidence_page = client.get(f"/evidence/{span_id}")
+        assert 'class="inline-evidence"' in ask_page.text
+        assert "<summary>Show evidence</summary>" in ask_page.text
+        assert "Show evidence 1" not in ask_page.text
+        assert "/api/evidence/" in ask_page.text
+        assert "Open original PDF at page" in ask_page.text
+        assert 'target="_blank"' in ask_page.text
+        assert 'href="/evidence/' not in ask_page.text
+        assert "Phase One Paper" in library_page.text
+        assert "library-scroll-position" in library_page.text
+        assert "class='paper-link'" in library_page.text
+        assert "Navigation summary" in paper_page.text
+        assert f"paper-scroll-position:{registration.paper_id}" in paper_page.text
+        assert "class='evidence-link'" in paper_page.text
+        assert "← Back to library" in paper_page.text
+        assert "Evidence inspector" in evidence_page.text
+        assert "← Back to paper" in evidence_page.text
+        assert f'href="/library/{registration.paper_id}"' in evidence_page.text
         assert client.get(f"/api/lookup?paper={registration.paper_id}").status_code == 200
         assert client.get(f"/api/evidence/{span_id}").json()["span_id"] == span_id
-        assert client.get(f"/library/{registration.paper_id}/pdf").status_code == 200
+        pdf_response = client.get(f"/library/{registration.paper_id}/pdf")
+        assert pdf_response.status_code == 200
+        assert pdf_response.headers["content-disposition"].startswith("inline;")
+        download_response = client.get(
+            f"/library/{registration.paper_id}/pdf?download=true"
+        )
+        assert download_response.headers["content-disposition"].startswith("attachment;")
+        viewer = client.get(f"/library/{registration.paper_id}/pdf/view?page=1")
+        page_image = client.get(
+            f"/library/{registration.paper_id}/pdf/pages/1.png"
+        )
+        assert viewer.status_code == 200
+        assert "Page 1 of 1" in viewer.text
+        assert f"/library/{registration.paper_id}/pdf/pages/1.png" in viewer.text
+        assert page_image.status_code == 200
+        assert page_image.headers["content-type"] == "image/png"
+        assert page_image.content.startswith(b"\x89PNG")
         assert client.post("/api/evaluations/phase1").json()["metrics"]["passed"] == 3
 
     with database.connection() as connection:
@@ -271,6 +418,14 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
         paper=registration.paper_id,
         question="How was the accuracy qualified?",
     )
+    plain_language = service.ask(
+        paper=registration.paper_id,
+        question="What approach did the paper use?",
+    )
+    typo_tolerant = service.ask(
+        paper=registration.paper_id,
+        question="What systme was used?",
+    )
     abstained = service.ask(
         paper=registration.paper_id,
         question="What was the sample size?",
@@ -282,13 +437,15 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
     table_span_id = table["answer_claims"][0]["citations"][0]["span_id"]
     assert LookupService(database).evidence_detail(table_span_id)["source_kind"] == "table"
     assert qualified["answer_text"] == "The paper reported an accuracy of 0.95."
+    assert plain_language["answer_text"] == "The authors tested the system."
+    assert typo_tolerant["answer_text"] == "The authors tested the system."
     assert abstained["abstained"] is True
     assert abstained["answer_claims"] == []
-    assert len(provider.questions) == 3
+    assert len(provider.questions) == 5
 
     detail = service.query_detail(table["query_run_id"])
     assert detail["paper_id"] == registration.paper_id
-    assert detail["retrieval"]["strategy"] == "single_paper_lexical_v1"
+    assert detail["retrieval"]["strategy"] == "single_paper_plain_language_v2"
     assert detail["answer_claims"][0]["citations"][0]["span_id"] == table_span_id
 
     with database.connection() as connection:
@@ -303,19 +460,22 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
         query_pipeline_rows = connection.execute(
             "SELECT status FROM pipeline_runs WHERE run_kind = 'query'"
         ).fetchall()
-    assert len(query_rows) == 4
+    assert len(query_rows) == 6
     assert all(row["status"] == "completed" for row in query_rows)
     assert all(row["paper_id"] == registration.paper_id for row in query_rows)
     assert all(row["document_version_id"] for row in query_rows)
     assert all(row["extraction_id"] for row in query_rows)
     assert [row["abstained"] for row in query_rows].count(1) == 1
     assert all(row["reviewer_status"] == "unreviewed_trial" for row in query_rows)
-    assert mappings == 3
+    assert mappings == 5
     assert all(row["status"] == "completed" for row in query_pipeline_rows)
 
     api_provider = TrialAnswerProvider()
     with TestClient(create_app(settings, answer_provider=api_provider)) as client:
-        assert "Ask one verified paper" in client.get("/ask").text
+        ask_page = client.get("/ask").text
+        assert "Ask one verified paper" in ask_page
+        assert 'id="ask-submit"' in ask_page
+        assert "form.querySelector('#ask-submit')" in ask_page
         response = client.post(
             "/api/ask",
             json={
@@ -357,6 +517,28 @@ def test_answer_cannot_cite_outside_retrieved_verified_ledger(
     assert query["status"] == "failed"
     assert tuple(run) == ("failed", "answer_validation_failed")
     assert mappings == 0
+
+
+def test_invalid_local_model_output_becomes_a_safe_guided_abstention(
+    database: Database, settings
+) -> None:
+    registration, _worker = run_i1_i2_i3_i6(database, settings)
+
+    result = AskService(database, settings, InvalidOutputProvider()).ask(
+        paper=registration.paper_id,
+        question="What approach did the paper use?",
+    )
+
+    assert result["abstained"] is True
+    assert result["answer_claims"] == []
+    assert "did not produce a safely cited answer" in result["answer_text"]
+    assert "raw model contract details" not in result["answer_text"]
+    assert result["retrieval"]["answer_resolution"] == "invalid_model_output_abstained"
+    detail = AskService(database, settings, InvalidOutputProvider()).query_detail(
+        result["query_run_id"]
+    )
+    assert detail["status"] == "completed"
+    assert detail["abstained"] is True
 
 
 def test_failed_verification_can_be_explicitly_excluded_and_requeued(
@@ -424,6 +606,195 @@ def test_failed_verification_can_be_explicitly_excluded_and_requeued(
     assert excluded == 1
 
 
+def test_excluded_claim_can_be_manually_reviewed_as_a_new_audited_revision(
+    database: Database, settings
+) -> None:
+    registration, worker = run_i1_i2_i3_i6(
+        database, settings, include_bad_claim=True
+    )
+    with database.connection() as connection:
+        excluded_source = connection.execute(
+            "SELECT claim_id FROM claims WHERE verification_status = 'failed'"
+        ).fetchone()
+    assert excluded_source is not None
+
+    with TestClient(create_app(settings)) as client:
+        excluded = client.post(
+            f"/api/runs/{registration.run_id}/exclude-failed",
+            data={"reason": "Hold for personal evidence review"},
+        )
+    assert excluded.status_code == 200
+    worker.run_once()
+    worker.run_once()
+
+    with TestClient(create_app(settings)) as client:
+        queue = client.get("/review")
+        corrected = client.post(
+            f"/api/reviews/claims/{excluded_source['claim_id']}",
+            data={
+                "proposed_claim_kind": "method",
+                "proposed_claim_text": "The authors tested the system.",
+                "reason": "The exact sentence directly states that the system was tested.",
+                "confirm": "true",
+            },
+        )
+        lookup = client.get(f"/api/lookup?paper={registration.paper_id}")
+
+    assert queue.status_code == 200
+    assert "Review claims" in queue.text
+    assert "Archive and decision log" in queue.text
+    assert 'href="/archive"' in queue.text
+    assert "<details class=\"card\"" not in queue.text
+    assert "A limitation was reported." in queue.text
+    assert queue.text.count('class="review-form claim-decision-form"') == 1
+    assert queue.text.count('<input type="hidden" name="reason">') == 1
+    assert "The evidence supports the complete claim" in queue.text
+    assert "This is a duplicate or garbage extraction" in queue.text
+    assert 'class="other-reason-details" hidden' in queue.text
+    assert 'name="reason_other"' in queue.text
+    assert "Accept reviewed claim" in queue.text
+    assert "Reject and archive" in queue.text
+    assert "Completely false or garbage extraction?" not in queue.text
+    assert corrected.status_code == 200
+    corrected_id = corrected.json()["claim_id"]
+    correction_id = corrected.json()["correction_id"]
+    claims = lookup.json()["claims"]
+    reviewed = next(item for item in claims if item["claim_id"] == corrected_id)
+    assert reviewed["claim_kind"] == "method"
+    assert reviewed["claim_text"] == "The authors tested the system."
+    assert reviewed["verification_status"] == "qualified"
+
+    with database.connection() as connection:
+        original = connection.execute(
+            "SELECT verification_status FROM claims WHERE claim_id = ?",
+            (excluded_source["claim_id"],),
+        ).fetchone()
+        revision = connection.execute(
+            "SELECT predecessor_claim_id FROM claims WHERE claim_id = ?",
+            (corrected_id,),
+        ).fetchone()
+        correction = connection.execute(
+            """
+            SELECT status, evidence_span_id, decided_at FROM corrections
+            WHERE target_type = 'claim' AND target_id = ?
+            """,
+            (excluded_source["claim_id"],),
+        ).fetchone()
+        active_indexes = connection.execute(
+            """
+            SELECT index_path FROM index_generations
+            WHERE paper_id = ? AND status = 'active'
+            """,
+            (registration.paper_id,),
+        ).fetchall()
+    assert original["verification_status"] == "excluded"
+    assert revision["predecessor_claim_id"] == excluded_source["claim_id"]
+    assert correction["status"] == "edited"
+    assert correction["evidence_span_id"]
+    assert correction["decided_at"]
+    assert len(active_indexes) == 1
+    index_payload = json.loads(
+        (settings.data_dir.resolve() / active_indexes[0]["index_path"]).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert any(item["claim_id"] == corrected_id for item in index_payload["claims"])
+
+    with TestClient(create_app(settings)) as client:
+        archive = client.get("/archive")
+        revoked = client.post(
+            f"/api/reviews/{correction_id}/revoke",
+            data={"reason": "Return this item to the queue for another source check."},
+        )
+        reopened_queue = client.get("/review")
+        lookup_after_revoke = client.get(f"/api/lookup?paper={registration.paper_id}")
+    assert "accepted with edits" in archive.text
+    assert "Why are you reopening this item?" in archive.text
+    assert "I want to re-check the source" in archive.text
+    assert "The prior decision was mistaken" in archive.text
+    assert "New context changed my decision" in archive.text
+    assert 'class="other-reason-details" hidden' in archive.text
+    assert "/pdf/view?page=" in archive.text
+    assert revoked.status_code == 200
+    assert revoked.json()["status"] == "reversed"
+    assert "A limitation was reported." in reopened_queue.text
+    assert all(
+        item["claim_id"] != corrected_id
+        for item in lookup_after_revoke.json()["claims"]
+    )
+    with database.connection() as connection:
+        reversed_correction = connection.execute(
+            "SELECT status FROM corrections WHERE correction_id = ?",
+            (correction_id,),
+        ).fetchone()
+        reversed_revision = connection.execute(
+            "SELECT verification_status FROM claims WHERE claim_id = ?",
+            (corrected_id,),
+        ).fetchone()
+        current_index = connection.execute(
+            """
+            SELECT index_path FROM index_generations
+            WHERE paper_id = ? AND status = 'active'
+            """,
+            (registration.paper_id,),
+        ).fetchone()
+    assert reversed_correction["status"] == "reversed"
+    assert reversed_revision["verification_status"] == "excluded"
+    revoked_index_payload = json.loads(
+        (settings.data_dir.resolve() / current_index["index_path"]).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert all(item["claim_id"] != corrected_id for item in revoked_index_payload["claims"])
+
+    review_service = ManualReviewService(database, settings)
+    pending_after_revoke = review_service.list_pending()
+    assert [item["claim_id"] for item in pending_after_revoke] == [
+        excluded_source["claim_id"]
+    ]
+    with pytest.raises(ReviewError, match="not an excluded claim"):
+        review_service.approve_claim(
+            corrected_id,
+            proposed_claim_kind="method",
+            proposed_claim_text="The authors tested the system.",
+            reason="A reviewed successor must never become a second queue root.",
+        )
+
+    with TestClient(create_app(settings)) as client:
+        accepted_again = client.post(
+            f"/api/reviews/claims/{excluded_source['claim_id']}",
+            data={
+                "proposed_claim_kind": "method",
+                "proposed_claim_text": "The authors tested the system.",
+                "reason": "The source was checked again and supports this wording.",
+                "confirm": "true",
+            },
+        )
+        consolidated_archive = client.get("/archive")
+    assert accepted_again.status_code == 200
+    accepted_again_id = accepted_again.json()["claim_id"]
+    assert "Archive and decision log (1)" in consolidated_archive.text
+    assert consolidated_archive.text.count('class="card archive-item"') == 1
+    archive_items = review_service.list_archive()
+    assert len(archive_items) == 1
+    assert [event["action"] for event in archive_items[0]["events"]] == [
+        "edited",
+        "reversed",
+        "edited",
+    ]
+    with database.connection() as connection:
+        active_lineage_claims = connection.execute(
+            """
+            SELECT claim_id FROM claims
+            WHERE lineage_id = (
+              SELECT lineage_id FROM claims WHERE claim_id = ?
+            ) AND verification_status IN ('verified','qualified')
+            """,
+            (excluded_source["claim_id"],),
+        ).fetchall()
+    assert [row["claim_id"] for row in active_lineage_claims] == [accepted_again_id]
+
+
 def test_lookup_rejects_pending_or_unknown_papers(database: Database) -> None:
     try:
         LookupService(database).lookup("missing")
@@ -431,6 +802,88 @@ def test_lookup_rejects_pending_or_unknown_papers(database: Database) -> None:
         pass
     else:
         raise AssertionError("missing paper should not resolve")
+
+
+def test_garbage_claim_can_be_rejected_archived_and_reopened(
+    database: Database, settings
+) -> None:
+    registration, worker = run_i1_i2_i3_i6(
+        database, settings, include_bad_claim=True
+    )
+    with database.connection() as connection:
+        source = connection.execute(
+            "SELECT claim_id FROM claims WHERE verification_status = 'failed'"
+        ).fetchone()
+    assert source is not None
+    with TestClient(create_app(settings)) as client:
+        excluded = client.post(
+            f"/api/runs/{registration.run_id}/exclude-failed",
+            data={"reason": "Hold for personal evidence review"},
+        )
+    assert excluded.status_code == 200
+    worker.run_once()
+    worker.run_once()
+
+    with TestClient(create_app(settings)) as client:
+        rejected = client.post(
+            f"/api/reviews/claims/{source['claim_id']}/reject",
+            data={"reason": "The extraction is completely false and should not be used."},
+        )
+        archived_page = client.get("/archive")
+        queue_page = client.get("/review")
+    assert rejected.status_code == 200
+    correction_id = rejected.json()["correction_id"]
+    assert "rejected as bad extraction" in archived_page.text
+    assert "No excluded claims need review" in queue_page.text
+
+    with TestClient(create_app(settings)) as client:
+        reopened = client.post(
+            f"/api/reviews/{correction_id}/revoke",
+            data={"reason": "Reopen this item for a second review."},
+        )
+        queue_page = client.get("/review")
+    assert reopened.status_code == 200
+    assert reopened.json()["revoked_claim_id"] is None
+    assert "A limitation was reported." in queue_page.text
+    with database.connection() as connection:
+        decision = connection.execute(
+            "SELECT status FROM corrections WHERE correction_id = ?",
+            (correction_id,),
+        ).fetchone()
+        actions = [
+            row["action"]
+            for row in connection.execute(
+                """
+                SELECT action FROM correction_events
+                WHERE correction_id = ? ORDER BY created_at, event_id
+                """,
+                (correction_id,),
+            )
+        ]
+    assert decision["status"] == "reversed"
+    assert actions == ["rejected", "reversed"]
+
+
+def test_review_reason_summary_uses_complete_concise_sentences() -> None:
+    summary = ManualReviewService._concise_verifier_reason(
+        "The quote supports the sample size. It does not support the lambda-expression detail. "
+        "The value and scope are otherwise supported, but this legacy record was cut",
+        faithfulness="contradicted",
+        context="clean",
+        hedge="clean",
+    )
+
+    assert summary == "It does not support the lambda-expression detail."
+    table_summary = ManualReviewService._concise_verifier_reason(
+        "The source contains a result table. The values are listed, but the evidence does not "
+        "specify which of the",
+        faithfulness="insufficient_evidence",
+        context="clean",
+        hedge="clean",
+    )
+    assert table_summary == (
+        "Automatic verification could not unambiguously map the table values to their headers."
+    )
 
 
 def test_openai_compatible_provider_envelopes(settings) -> None:
@@ -447,17 +900,24 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
     verification_json = VerificationDecision(
         faithfulness="clean", context="qualified", hedge="qualified", reason="scope"
     ).model_dump_json()
-    answer_json = AnswerDraft(
-        answer_claims=[
-            AnswerClaimDraft(
-                statement="Tested.",
-                citations=[CitationReference(claim_id="cl-1", span_id="sp-1")],
-            )
-        ]
-    ).model_dump_json()
+    answer_json = json.dumps(
+        {
+            "abstained": False,
+            "abstention_reason": None,
+            "answer_claims": [
+                {
+                    "statement": "Tested.",
+                    "citations": [{"citation_key": "citation-1"}],
+                }
+            ],
+        }
+    )
+
+    request_bodies: list[dict[str, object]] = []
 
     def transport(request: httpx.Request) -> httpx.Response:
         body = request.read()
+        request_bodies.append(json.loads(body))
         if b"single_paper_grounded_answer" in body:
             content = answer_json
         elif b"source_context_verification" in body:
@@ -501,3 +961,31 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
     assert extracted.claims[0].claim_text == "Tested."
     assert decision.final_status == "qualified"
     assert answer.answer_claims[0].citations[0].span_id == "sp-1"
+    verification_request = next(
+        body
+        for body in request_bodies
+        if body.get("response_format", {})
+        .get("json_schema", {})
+        .get("name")
+        == "source_context_verification"
+    )
+    assert verification_request["max_tokens"] == 512
+    assert (
+        verification_request["response_format"]["json_schema"]["schema"]["properties"][
+            "reason"
+        ]["maxLength"]
+        == 800
+    )
+    assert "one direct, complete reason sentence under 240 characters" in (
+        verification_request["messages"][1]["content"]
+    )
+    answer_request = next(
+        body
+        for body in request_bodies
+        if body.get("response_format", {}).get("json_schema", {}).get("name")
+        == "single_paper_grounded_answer"
+    )
+    assert answer_request["max_tokens"] == 768
+    assert answer_request["response_format"]["json_schema"]["schema"]["$defs"][
+        "ModelCitationReference"
+    ]["properties"]["citation_key"]["enum"] == ["citation-1"]

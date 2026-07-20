@@ -4,8 +4,9 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 
+import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from verified_rag.ask import (
     AnswerGenerationError,
@@ -19,6 +20,7 @@ from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
+from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.timing import estimate_run_timing
 from verified_rag.ui import (
     ask_view,
@@ -26,10 +28,33 @@ from verified_rag.ui import (
     evidence_view,
     help_view,
     library_view,
+    pdf_page_view,
     paper_view,
+    review_archive_view,
+    review_view,
     upload_view,
 )
 from verified_rag.uploads import DuplicateDocument, ProbableDuplicate, UploadError, UploadService
+
+
+def _active_pdf(request: Request, paper_id: str):
+    with request.app.state.database.connection() as connection:
+        row = connection.execute(
+            """
+            SELECT p.title, dv.pdf_path FROM papers p
+            JOIN document_versions dv ON dv.paper_id = p.paper_id
+            JOIN pipeline_runs r ON r.document_version_id = dv.document_version_id
+            WHERE p.paper_id = ? AND p.status = 'active' AND r.run_id = p.active_run_id
+            """,
+            (paper_id,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Active PDF not found")
+    root = request.app.state.settings.data_dir.resolve()
+    path = (root / row["pdf_path"]).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        raise HTTPException(status_code=404, detail="PDF file is unavailable")
+    return row, path
 
 
 def create_app(
@@ -48,6 +73,7 @@ def create_app(
         app.state.uploads = UploadService(database, resolved_settings)
         app.state.lookup = LookupService(database)
         app.state.ask = AskService(database, resolved_settings, answer_provider)
+        app.state.review = ManualReviewService(database, resolved_settings)
         app.state.goldens = Phase1GoldenHarness(database)
         yield
 
@@ -70,6 +96,15 @@ def create_app(
     @app.exception_handler(AnswerGenerationError)
     async def handle_answer_error(
         _request: Request, exc: AnswerGenerationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(ReviewError)
+    async def handle_review_error(
+        _request: Request, exc: ReviewError
     ) -> JSONResponse:
         return JSONResponse(
             status_code=exc.http_status,
@@ -99,7 +134,13 @@ def create_app(
                 ORDER BY title, paper_id
                 """
             ).fetchall()
-        return ask_view([dict(row) for row in rows])
+        papers = []
+        for row in rows:
+            item = dict(row)
+            resolved = request.app.state.lookup.lookup(item["paper_id"])
+            item["question_guide"] = request.app.state.ask.question_guide(resolved)
+            papers.append(item)
+        return ask_view(papers)
 
     @app.get("/upload", response_class=HTMLResponse, include_in_schema=False)
     def upload_page(request: Request) -> str:
@@ -126,6 +167,14 @@ def create_app(
                 "SELECT paper_id, title, doi, status FROM papers ORDER BY created_at DESC"
             ).fetchall()
         return library_view([dict(row) for row in rows])
+
+    @app.get("/review", response_class=HTMLResponse, include_in_schema=False)
+    def review_page(request: Request) -> str:
+        return review_view(request.app.state.review.list_pending())
+
+    @app.get("/archive", response_class=HTMLResponse, include_in_schema=False)
+    def review_archive_page(request: Request) -> str:
+        return review_archive_view(request.app.state.review.list_archive())
 
     @app.get("/help", response_class=HTMLResponse, include_in_schema=False)
     def help_page(
@@ -204,24 +253,68 @@ def create_app(
             raise HTTPException(status_code=404, detail="Active evidence not found")
 
     @app.get("/library/{paper_id}/pdf", include_in_schema=False)
-    def paper_pdf(request: Request, paper_id: str) -> FileResponse:
-        with request.app.state.database.connection() as connection:
-            row = connection.execute(
-                """
-                SELECT dv.pdf_path FROM papers p
-                JOIN document_versions dv ON dv.paper_id = p.paper_id
-                JOIN pipeline_runs r ON r.document_version_id = dv.document_version_id
-                WHERE p.paper_id = ? AND p.status = 'active' AND r.run_id = p.active_run_id
-                """,
-                (paper_id,),
-            ).fetchone()
-        if row is None:
-            raise HTTPException(status_code=404, detail="Active PDF not found")
-        root = request.app.state.settings.data_dir.resolve()
-        path = (root / row["pdf_path"]).resolve()
-        if not path.is_relative_to(root) or not path.is_file():
-            raise HTTPException(status_code=404, detail="PDF file is unavailable")
-        return FileResponse(path, media_type="application/pdf", filename=path.name)
+    def paper_pdf(
+        request: Request,
+        paper_id: str,
+        download: bool = Query(False),
+    ) -> FileResponse:
+        _row, path = _active_pdf(request, paper_id)
+        return FileResponse(
+            path,
+            media_type="application/pdf",
+            filename=path.name,
+            content_disposition_type="attachment" if download else "inline",
+        )
+
+    @app.get(
+        "/library/{paper_id}/pdf/view",
+        response_class=HTMLResponse,
+        include_in_schema=False,
+    )
+    def paper_pdf_viewer(
+        request: Request,
+        paper_id: str,
+        page: int = Query(default=1, ge=1),
+    ) -> str:
+        row, path = _active_pdf(request, paper_id)
+        try:
+            with pymupdf.open(path) as document:
+                page_count = document.page_count
+        except pymupdf.FileDataError as exc:
+            raise HTTPException(status_code=422, detail="The stored PDF cannot be rendered") from exc
+        if page > page_count:
+            raise HTTPException(status_code=404, detail="PDF page not found")
+        return pdf_page_view(
+            paper_id=paper_id,
+            title=str(row["title"]),
+            page=page,
+            page_count=page_count,
+        )
+
+    @app.get(
+        "/library/{paper_id}/pdf/pages/{page_number}.png",
+        include_in_schema=False,
+    )
+    def paper_pdf_page_image(
+        request: Request,
+        paper_id: str,
+        page_number: int,
+    ) -> Response:
+        _row, path = _active_pdf(request, paper_id)
+        try:
+            with pymupdf.open(path) as document:
+                if page_number < 1 or page_number > document.page_count:
+                    raise HTTPException(status_code=404, detail="PDF page not found")
+                page = document.load_page(page_number - 1)
+                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(1.6, 1.6), alpha=False)
+                image = pixmap.tobytes("png")
+        except pymupdf.FileDataError as exc:
+            raise HTTPException(status_code=422, detail="The stored PDF cannot be rendered") from exc
+        return Response(
+            image,
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=3600"},
+        )
 
     @app.get("/api/runs")
     def list_runs(
@@ -584,6 +677,43 @@ def create_app(
             )
         except PaperNotFound:
             raise HTTPException(status_code=404, detail="Active paper not found")
+
+    @app.post("/api/reviews/claims/{claim_id}")
+    def approve_reviewed_claim(
+        request: Request,
+        claim_id: str,
+        proposed_claim_text: str = Form(...),
+        proposed_claim_kind: str = Form(...),
+        reason: str = Form(...),
+        confirm: bool = Form(False),
+    ) -> dict[str, object]:
+        if not confirm:
+            raise HTTPException(
+                status_code=422,
+                detail="Confirm that you checked the original PDF and exact evidence.",
+            )
+        return request.app.state.review.approve_claim(
+            claim_id,
+            proposed_claim_text=proposed_claim_text,
+            proposed_claim_kind=proposed_claim_kind,
+            reason=reason,
+        )
+
+    @app.post("/api/reviews/claims/{claim_id}/reject")
+    def reject_reviewed_claim(
+        request: Request,
+        claim_id: str,
+        reason: str = Form(...),
+    ) -> dict[str, object]:
+        return request.app.state.review.reject_claim(claim_id, reason=reason)
+
+    @app.post("/api/reviews/{correction_id}/revoke")
+    def revoke_review_decision(
+        request: Request,
+        correction_id: str,
+        reason: str = Form(...),
+    ) -> dict[str, object]:
+        return request.app.state.review.revoke_decision(correction_id, reason=reason)
 
     @app.get("/api/query-runs/{query_run_id}")
     def query_detail(request: Request, query_run_id: str) -> dict[str, object]:

@@ -47,8 +47,12 @@ pytest
 Configuration uses `VRAG_` environment variables; see `.env.example`. Runtime
 state defaults to `./data` and is ignored by Git.
 
-Open `http://127.0.0.1:8000/ask` for the one-paper grounded question loop,
-`/upload` for upload/activity, and `/library` for active papers, verified claims,
+Open `http://127.0.0.1:8000/ask` for plain-language, one-paper grounded answers,
+including suggested questions and useful coverage guidance when no verified claim
+matches. Open `/review` to resolve excluded claims, reject garbage extractions,
+inspect the decision archive, or revoke a decision back into the queue. Accepted
+claim revisions still require checking the exact evidence and original PDF. `/upload`
+provides upload/activity, while `/library` contains active papers, verified claims,
 and the evidence inspector. `worker-once` remains
 available for development and processes one supported durable checkpoint.
 

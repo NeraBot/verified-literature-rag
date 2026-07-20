@@ -180,6 +180,60 @@ def test_retryable_failure_respects_retry_budget(
     assert run["retry_count"] == 1
 
 
+def test_cancellation_wins_when_in_flight_external_call_fails(
+    database: Database, settings: Settings
+) -> None:
+    registration = registered_run(database, settings, "cancel failed call")
+    repository = WorkerRepository(database, settings)
+    claim = repository.claim_next("worker-cancel", supported_steps=["I1_parse"], now=NOW)
+    assert claim is not None
+    attempt = repository.begin_step(claim, now=NOW + timedelta(seconds=1))
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE pipeline_runs SET cancel_requested = 1 WHERE run_id = ?",
+            (registration.run_id,),
+        )
+
+    persisted = False
+
+    def must_not_persist(_connection):
+        nonlocal persisted
+        persisted = True
+
+    status = repository.fail_step(
+        claim,
+        attempt,
+        RetryableStepFailure("model timed out", persist=must_not_persist),
+        now=NOW + timedelta(seconds=2),
+    )
+
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status, retry_count, error_code FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        step = connection.execute(
+            """
+            SELECT status FROM pipeline_steps
+            WHERE run_id = ? AND step_name = 'I1_parse' AND attempt = ?
+            """,
+            (registration.run_id, attempt),
+        ).fetchone()
+        event = connection.execute(
+            """
+            SELECT event_type, to_status FROM pipeline_run_events
+            WHERE run_id = ? ORDER BY created_at DESC, event_id DESC LIMIT 1
+            """,
+            (registration.run_id,),
+        ).fetchone()
+
+    assert status == "cancelled"
+    assert tuple(run) == ("cancelled", 0, None)
+    assert step["status"] == "cancelled"
+    assert tuple(event) == ("cancelled", "cancelled")
+    assert persisted is False
+
+
 def test_pipeline_worker_does_not_claim_unknown_stages(
     database: Database, settings: Settings
 ) -> None:

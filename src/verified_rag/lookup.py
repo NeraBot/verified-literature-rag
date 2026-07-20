@@ -47,11 +47,41 @@ class LookupService:
                 """,
                 (paper["paper_id"],),
             ).fetchone()
+            coverage_rows = connection.execute(
+                """
+                SELECT c.claim_kind, c.verification_status, count(*) AS count
+                FROM claims c
+                JOIN extractions e ON e.extraction_id = c.extraction_id AND e.is_current = 1
+                WHERE c.paper_id = ?
+                GROUP BY c.claim_kind, c.verification_status
+                """,
+                (paper["paper_id"],),
+            ).fetchall()
+            active_kinds = sorted(
+                {
+                    row["claim_kind"]
+                    for row in coverage_rows
+                    if row["verification_status"] in {"verified", "qualified"}
+                }
+            )
+            excluded_kinds = sorted(
+                {
+                    row["claim_kind"]
+                    for row in coverage_rows
+                    if row["verification_status"] == "excluded"
+                }
+                - set(active_kinds)
+            )
         return {
             "paper": {**dict(paper), "authors": json.loads(paper["authors_json"])},
             "extraction": dict(extraction) if extraction else None,
             "claims": claims,
             "study_attributes": attributes,
+            "coverage": {
+                "active_claim_kinds": active_kinds,
+                "excluded_claim_kinds": excluded_kinds,
+                "status_counts": [dict(row) for row in coverage_rows],
+            },
         }
 
     @staticmethod

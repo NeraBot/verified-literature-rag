@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from difflib import SequenceMatcher
 from typing import Protocol
 
 import httpx
@@ -14,7 +15,7 @@ from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService
 
 
-SINGLE_PAPER_RETRIEVAL_VERSION = "single_paper_lexical_v1"
+SINGLE_PAPER_RETRIEVAL_VERSION = "single_paper_plain_language_v2"
 STOPWORDS = {
     "about",
     "after",
@@ -28,6 +29,7 @@ STOPWORDS = {
     "from",
     "how",
     "into",
+    "many",
     "paper",
     "reported",
     "study",
@@ -42,6 +44,59 @@ STOPWORDS = {
     "where",
     "which",
     "with",
+}
+
+PLAIN_LANGUAGE_ALIASES = {
+    "approach": "method",
+    "methodology": "method",
+    "procedure": "method",
+    "technique": "method",
+    "finding": "result",
+    "findings": "result",
+    "outcome": "result",
+    "performance": "result",
+    "accuracy": "result",
+    "score": "result",
+    "metric": "result",
+    "data": "dataset",
+    "sample": "dataset",
+    "participants": "dataset",
+    "participant": "dataset",
+    "population": "dataset",
+    "corpus": "dataset",
+    "weakness": "limitation",
+    "weaknesses": "limitation",
+    "drawback": "limitation",
+    "drawbacks": "limitation",
+    "caveat": "limitation",
+    "caveats": "limitation",
+    "challenge": "problem",
+    "motivation": "problem",
+}
+
+PLAIN_LANGUAGE_INTENTS = (
+    (r"\b(approach|method|methodology|procedure|technique)\b", "method"),
+    (r"\bhow\b.*\b(work|works|worked|do|does|did|built|constructed)\b", "method"),
+    (r"\b(result|results|finding|findings|outcome|accuracy|performance)\b", "result"),
+    (r"\b(data|dataset|sample|participants?|population|corpus)\b", "dataset"),
+    (r"\b(limitations?|weaknesses?|drawbacks?|caveats?)\b", "limitation"),
+    (r"\b(problem|challenge|motivation)\b", "problem"),
+)
+
+QUESTION_BY_KIND = {
+    "problem": "What problem does the paper address?",
+    "method": "What approach did the paper use?",
+    "dataset": "What data did the paper use?",
+    "key_result": "What were the main results?",
+    "limitation": "What limitations did the paper report?",
+}
+
+TOPIC_BY_KIND = {
+    "problem": "research problem",
+    "method": "approach and methods",
+    "dataset": "data and sample",
+    "key_result": "results and performance",
+    "limitation": "limitations",
 }
 
 
@@ -66,6 +121,32 @@ class AnswerDraft(StrictModel):
 
     @model_validator(mode="after")
     def answer_or_abstention_is_explicit(self) -> "AnswerDraft":
+        if self.abstained:
+            if self.answer_claims:
+                raise ValueError("an abstaining answer cannot contain factual answer claims")
+            if not (self.abstention_reason or "").strip():
+                raise ValueError("an abstaining answer requires a reason")
+        elif not self.answer_claims:
+            raise ValueError("a non-abstaining answer requires cited answer claims")
+        return self
+
+
+class ModelCitationReference(StrictModel):
+    citation_key: str = Field(min_length=1)
+
+
+class ModelAnswerClaimDraft(StrictModel):
+    statement: str = Field(min_length=1)
+    citations: list[ModelCitationReference] = Field(min_length=1)
+
+
+class ModelAnswerDraft(StrictModel):
+    abstained: bool = False
+    abstention_reason: str | None = None
+    answer_claims: list[ModelAnswerClaimDraft] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def answer_or_abstention_is_explicit(self) -> "ModelAnswerDraft":
         if self.abstained:
             if self.answer_claims:
                 raise ValueError("an abstaining answer cannot contain factual answer claims")
@@ -137,12 +218,37 @@ class OpenAICompatibleAnswerProvider:
             raise AnswerValidationError(
                 "VRAG_ANSWER_MODEL or VRAG_EXTRACTION_MODEL must configure a local answer model."
             )
+        citation_pairs: dict[str, tuple[str, str]] = {}
+        model_ledger: list[dict[str, object]] = []
+        for item in ledger:
+            model_item = {key: value for key, value in item.items() if key != "claim_id"}
+            model_evidence: list[dict[str, object]] = []
+            for span in item["evidence"]:
+                citation_key = f"citation-{len(citation_pairs) + 1}"
+                citation_pairs[citation_key] = (
+                    str(item["claim_id"]),
+                    str(span["span_id"]),
+                )
+                model_evidence.append(
+                    {
+                        **{key: value for key, value in span.items() if key != "span_id"},
+                        "citation_key": citation_key,
+                    }
+                )
+            model_item["evidence"] = model_evidence
+            model_ledger.append(model_item)
+        response_schema = ModelAnswerDraft.model_json_schema()
+        response_schema["$defs"]["ModelCitationReference"]["properties"][
+            "citation_key"
+        ]["enum"] = sorted(citation_pairs)
         prompt = (
             "Answer the question using only the supplied verified claim/evidence ledger. "
-            "Every factual statement must cite one or more exact claim_id/span_id pairs from "
-            "the ledger. Preserve scope, conditions, and hedges. If the ledger is insufficient, "
-            "abstain. Do not use the navigation summary as evidence.\n\n"
-            + canonical_json({"question": question, "paper": paper, "ledger": ledger})
+            "Every factual statement must cite one or more citation_key values exactly as "
+            "supplied in the ledger. Preserve scope, conditions, and hedges. If the ledger is "
+            "insufficient, abstain. Do not use the navigation summary as evidence.\n\n"
+            + canonical_json(
+                {"question": question, "paper": paper, "ledger": model_ledger}
+            )
         )
         url = self.settings.llm_base_url.rstrip("/") + "/chat/completions"
         try:
@@ -155,6 +261,7 @@ class OpenAICompatibleAnswerProvider:
                     json={
                         "model": model,
                         "temperature": 0,
+                        "max_tokens": self.settings.answer_max_output_tokens,
                         "messages": [
                             {"role": "system", "content": DOCUMENT_BOUNDARY},
                             {"role": "user", "content": prompt},
@@ -164,7 +271,7 @@ class OpenAICompatibleAnswerProvider:
                             "json_schema": {
                                 "name": "single_paper_grounded_answer",
                                 "strict": True,
-                                "schema": AnswerDraft.model_json_schema(),
+                                "schema": response_schema,
                             },
                         },
                     },
@@ -188,7 +295,24 @@ class OpenAICompatibleAnswerProvider:
             if isinstance(content, str):
                 content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
                 content = json.loads(content)
-            return AnswerDraft.model_validate(content)
+            model_draft = ModelAnswerDraft.model_validate(content)
+            return AnswerDraft(
+                abstained=model_draft.abstained,
+                abstention_reason=model_draft.abstention_reason,
+                answer_claims=[
+                    AnswerClaimDraft(
+                        statement=item.statement,
+                        citations=[
+                            CitationReference(
+                                claim_id=citation_pairs[citation.citation_key][0],
+                                span_id=citation_pairs[citation.citation_key][1],
+                            )
+                            for citation in item.citations
+                        ],
+                    )
+                    for item in model_draft.answer_claims
+                ],
+            )
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise AnswerValidationError(f"Answer output failed its contract: {exc}") from exc
 
@@ -206,11 +330,32 @@ def _stem(token: str) -> str:
 
 
 def lexical_tokens(value: str) -> set[str]:
-    return {
-        _stem(token)
+    tokens = {
+        PLAIN_LANGUAGE_ALIASES.get(
+            token, PLAIN_LANGUAGE_ALIASES.get(_stem(token), _stem(token))
+        )
         for token in re.findall(r"[a-z0-9]+", value.casefold())
         if len(token) > 2 and token not in STOPWORDS
     }
+    lowered = value.casefold()
+    tokens.update(
+        intent for pattern, intent in PLAIN_LANGUAGE_INTENTS if re.search(pattern, lowered)
+    )
+    return tokens
+
+
+def _fuzzy_matches(query_tokens: set[str], candidate_tokens: set[str]) -> set[str]:
+    matches: set[str] = set()
+    for query_token in query_tokens:
+        if len(query_token) < 5 or query_token in candidate_tokens:
+            continue
+        if any(
+            len(candidate) >= 5
+            and SequenceMatcher(None, query_token, candidate, autojunk=False).ratio() >= 0.82
+            for candidate in candidate_tokens
+        ):
+            matches.add(query_token)
+    return matches
 
 
 class SinglePaperRetriever:
@@ -250,12 +395,16 @@ class SinglePaperRetriever:
             claim_overlap = query_tokens & claim_tokens
             structured_overlap = query_tokens & structured_tokens
             evidence_overlap = query_tokens & evidence_tokens
-            if not (claim_overlap or structured_overlap or evidence_overlap):
+            fuzzy_overlap = _fuzzy_matches(
+                query_tokens, claim_tokens | structured_tokens | evidence_tokens
+            )
+            if not (claim_overlap or structured_overlap or evidence_overlap or fuzzy_overlap):
                 continue
             score = (
                 3 * len(claim_overlap)
                 + 2 * len(structured_overlap)
                 + len(evidence_overlap)
+                + 0.75 * len(fuzzy_overlap)
                 + len(claim_overlap | structured_overlap | evidence_overlap)
                 / len(query_tokens)
             )
@@ -267,6 +416,12 @@ class SinglePaperRetriever:
                 "hedges": claim["hedges"],
                 "verification_status": claim["verification_status"],
                 "score": round(score, 6),
+                "match_reasons": {
+                    "claim": sorted(claim_overlap),
+                    "structured": sorted(structured_overlap),
+                    "evidence": sorted(evidence_overlap),
+                    "fuzzy": sorted(fuzzy_overlap),
+                },
                 "evidence": [
                     {
                         "span_id": span["span_id"],
@@ -298,9 +453,21 @@ class AskService:
         self.retriever = retriever or SinglePaperRetriever()
         self.lookup = LookupService(database)
 
+    @staticmethod
+    def question_guide(resolved: dict[str, object]) -> dict[str, object]:
+        coverage = resolved.get("coverage") or {}
+        active_kinds = list(coverage.get("active_claim_kinds") or [])
+        excluded_kinds = list(coverage.get("excluded_claim_kinds") or [])
+        return {
+            "available_topics": [TOPIC_BY_KIND[kind] for kind in active_kinds],
+            "pending_review_topics": [TOPIC_BY_KIND[kind] for kind in excluded_kinds],
+            "suggested_questions": [QUESTION_BY_KIND[kind] for kind in active_kinds],
+        }
+
     def ask(self, *, paper: str, question: str) -> dict[str, object]:
         resolved = self.lookup.lookup(paper)
         ledger = self.retriever.retrieve(resolved, question)
+        guide = self.question_guide(resolved)
         retrieval = {
             "strategy": SINGLE_PAPER_RETRIEVAL_VERSION,
             "corpus_boundary": "one_active_paper",
@@ -310,6 +477,7 @@ class AskService:
                     "claim_id": item["claim_id"],
                     "score": item["score"],
                     "span_ids": [span["span_id"] for span in item["evidence"]],
+                    "match_reasons": item["match_reasons"],
                 }
                 for item in ledger
             ],
@@ -321,21 +489,26 @@ class AskService:
         )
         try:
             if ledger:
-                draft = self.provider.answer(
-                    question=question,
-                    paper={
-                        "paper_id": resolved["paper"]["paper_id"],
-                        "title": resolved["paper"]["title"],
-                        "authors": resolved["paper"]["authors"],
-                    },
-                    ledger=ledger,
-                )
+                try:
+                    draft = self.provider.answer(
+                        question=question,
+                        paper={
+                            "paper_id": resolved["paper"]["paper_id"],
+                            "title": resolved["paper"]["title"],
+                            "authors": resolved["paper"]["authors"],
+                        },
+                        ledger=ledger,
+                    )
+                except AnswerValidationError:
+                    retrieval["answer_resolution"] = "invalid_model_output_abstained"
+                    draft = AnswerDraft(
+                        abstained=True,
+                        abstention_reason=self._unsafe_model_message(guide),
+                    )
             else:
                 draft = AnswerDraft(
                     abstained=True,
-                    abstention_reason=(
-                        "No active verified claim in the selected paper matched the question."
-                    ),
+                    abstention_reason=self._no_match_message(guide),
                 )
             answer_claims = self._validate_and_assemble(draft, ledger)
             answer_text = (
@@ -368,7 +541,31 @@ class AskService:
             "abstention_reason": draft.abstention_reason,
             "reviewer_status": "unreviewed_trial",
             "retrieval": retrieval,
+            **guide,
         }
+
+    @staticmethod
+    def _no_match_message(guide: dict[str, object]) -> str:
+        topics = list(guide.get("available_topics") or [])
+        pending = list(guide.get("pending_review_topics") or [])
+        if topics:
+            message = (
+                "I could not match that question to verified evidence. This paper currently "
+                f"has answerable evidence about {', '.join(topics)}."
+            )
+        else:
+            message = "I could not find active verified evidence for that question."
+        if pending:
+            message += f" Evidence about {', '.join(pending)} is pending review."
+        return message
+
+    @classmethod
+    def _unsafe_model_message(cls, guide: dict[str, object]) -> str:
+        return (
+            "I found potentially relevant evidence, but the local answer model did not "
+            "produce a safely cited answer. Nothing was guessed. "
+            + cls._no_match_message(guide)
+        )
 
     def _start_query(
         self,

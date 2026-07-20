@@ -1,16 +1,61 @@
 from __future__ import annotations
 
+import json
 from html import escape
 
 
 STYLE = """
 :root{color-scheme:light dark;font-family:Inter,system-ui,sans-serif;--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;--danger:#f85149}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}.error{color:var(--danger)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button.secondary{background:#21262d}button.danger-button{background:#8e1519}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}.file-summary{margin:-.5rem 0 1rem}.status-panel{border-left:4px solid var(--accent)}.status-panel.success{border-left-color:var(--ok)}.status-panel.failure{border-left-color:var(--danger)}.progress-track{height:.65rem;background:#21262d;border-radius:99px;overflow:hidden;margin:.75rem 0}.progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}.status-actions{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem}.activity.current{border-color:var(--accent)}.help-item{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem}main{padding:1rem}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;z-index:10;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}.error{color:var(--danger)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button.secondary{background:#21262d}button.danger-button{background:#8e1519}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}.file-summary{margin:-.5rem 0 1rem}.status-panel{border-left:4px solid var(--accent)}.status-panel.success{border-left-color:var(--ok)}.status-panel.failure{border-left-color:var(--danger)}.progress-track{height:.65rem;background:#21262d;border-radius:99px;overflow:hidden;margin:.75rem 0}.progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}.status-actions{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem}.activity.current{border-color:var(--accent)}.help-item{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}.pdf-page{display:block;width:100%;height:auto;background:white;border:1px solid var(--line);border-radius:8px}.back-button{display:inline-block;padding:.55rem .8rem;border:1px solid var(--line);border-radius:8px;background:#21262d;text-decoration:none}.reason-options{display:grid;gap:.55rem;margin:.5rem 0 1rem}.reason-option{display:flex;gap:.6rem;align-items:flex-start}.reason-option input{width:auto;margin:.2rem 0 0}.reason-option span{line-height:1.35}.other-reason-details[hidden]{display:none}.inline-evidence{margin:.75rem 0;border:1px solid var(--line);border-radius:8px;background:var(--bg)}.inline-evidence summary{cursor:pointer;padding:.75rem;color:var(--accent);font-weight:600}.inline-evidence[open] summary{border-bottom:1px solid var(--line)}.inline-evidence-content{padding:.75rem}.inline-evidence-content blockquote{margin-top:.5rem}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem;gap:.75rem;overflow-x:auto}main{padding:1rem}}
 """
 
 
 def shell(title: str, body: str) -> str:
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/help">Help</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/review">Review</a><a href="/archive">Archive</a><a href="/help">Help</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+
+
+def review_reason_fields(prompt: str, options: tuple[str, ...]) -> str:
+    choices = "".join(
+        '<label class="reason-option"><input type="checkbox" name="reason_choice" '
+        f'value="{escape(option)}"><span>{escape(option)}</span></label>'
+        for option in options
+    )
+    return f"""
+    <fieldset class="reason-fields">
+      <legend>{escape(prompt)}</legend>
+      <p class="muted">Choose one or more. A written explanation is only needed for Other.</p>
+      <div class="reason-options">{choices}
+        <label class="reason-option"><input class="other-reason-toggle" type="checkbox" name="reason_choice" value="Other"><span>Other</span></label>
+      </div>
+      <div class="other-reason-details" hidden>
+        <label>Other reason
+          <textarea minlength="5" maxlength="2000" name="reason_other" placeholder="Add a short explanation."></textarea>
+        </label>
+      </div>
+      <input type="hidden" name="reason">
+    </fieldset>
+    """
+
+
+REASON_CONTROLS_SCRIPT = """
+function prepareReason(form) {
+  const result=form.closest('.review-item,.archive-item').querySelector('.review-result');
+  const selected=[...form.querySelectorAll('input[name="reason_choice"]:checked')];
+  if(!selected.length){result.innerHTML='<p class="error">Choose at least one reason.</p>';return false;}
+  const other=selected.some(item=>item.value==='Other');
+  const details=form.querySelector('[name="reason_other"]').value.trim();
+  if(other&&details.length<5){result.innerHTML='<p class="error">Add a short explanation for Other.</p>';form.querySelector('[name="reason_other"]').focus();return false;}
+  const reasons=selected.filter(item=>item.value!=='Other').map(item=>item.value);
+  if(other)reasons.push(`Other: ${details}`);
+  form.querySelector('input[name="reason"]').value=reasons.join('; ');
+  result.innerHTML='';
+  return true;
+}
+document.querySelectorAll('.reason-fields').forEach(fields=>{
+  const toggle=fields.querySelector('.other-reason-toggle'),details=fields.querySelector('.other-reason-details'),textarea=fields.querySelector('[name="reason_other"]');
+  toggle.addEventListener('change',()=>{details.hidden=!toggle.checked;if(toggle.checked)textarea.focus();});
+});
+"""
 
 
 def ask_view(papers: list[dict[str, object]]) -> str:
@@ -24,22 +69,35 @@ def ask_view(papers: list[dict[str, object]]) -> str:
         if options
         else "<p class='warn'>No active paper is available yet. Upload and activate one first.</p>"
     )
+    guides = {
+        str(paper["paper_id"]): paper.get("question_guide", {}) for paper in papers
+    }
+    guides_json = json.dumps(guides, ensure_ascii=False).replace("</", "<\\/")
     body = f"""
     <h1>Ask one verified paper</h1>
-    <p class="muted">This trial searches only the selected paper's active, verified claims. Every factual answer statement must link to exact stored evidence; insufficient evidence produces an abstention.</p>
+    <p class="muted">Ask in ordinary language. The system searches only the selected paper's active, verified claims, and every factual answer links to exact stored evidence.</p>
     {empty}
-    <section class="card"><form id="ask-form"><label>Active paper<select required name="paper"{disabled}>{options}</select></label><label>Question<textarea required minlength="3" name="question" placeholder="What accuracy was reported?"></textarea></label><button{disabled}>Retrieve and answer</button></form></section>
+    <section class="card"><form id="ask-form"><label>Active paper<select required name="paper"{disabled}>{options}</select></label><div id="question-guide"></div><label>Question<textarea required minlength="3" name="question" placeholder="What approach did the paper use?"></textarea></label><button id="ask-submit"{disabled}>Retrieve and answer</button></form></section>
     <section id="answer" class="card" hidden></section>
     <script>
-    const form=document.querySelector('#ask-form'),panel=document.querySelector('#answer');
+    const form=document.querySelector('#ask-form'),panel=document.querySelector('#answer'),guidePanel=document.querySelector('#question-guide'),guides={guides_json};
+    function renderGuide(guide){{const questions=guide?.suggested_questions||[],topics=guide?.available_topics||[],pending=guide?.pending_review_topics||[];guidePanel.innerHTML=`<p><strong>Available topics:</strong> ${{escapeHtml(topics.join(', ')||'none yet')}}</p>${{pending.length?`<p class="muted">Pending review: ${{escapeHtml(pending.join(', '))}}</p>`:''}}<div class="status-actions">${{questions.map(question=>`<button type="button" class="secondary suggestion">${{escapeHtml(question)}}</button>`).join('')}}</div>`;guidePanel.querySelectorAll('.suggestion').forEach(button=>button.addEventListener('click',()=>{{form.question.value=button.textContent;form.question.focus();}}));}}
+    form.paper.addEventListener('change',()=>renderGuide(guides[form.paper.value]));renderGuide(guides[form.paper.value]);
     form.addEventListener('submit',async(e)=>{{
-      e.preventDefault();const button=form.querySelector('button');button.disabled=true;button.textContent='Checking evidence…';panel.hidden=false;panel.innerHTML='<p class="muted">Searching the active verified claim ledger…</p>';
+      e.preventDefault();const button=form.querySelector('#ask-submit');button.disabled=true;button.textContent='Checking evidence…';panel.hidden=false;panel.innerHTML='<p class="muted">Searching the active verified claim ledger…</p>';
       const payload={{paper:form.paper.value,question:form.question.value}};
       try{{
         const response=await fetch('/api/ask',{{method:'POST',headers:{{'content-type':'application/json'}},body:JSON.stringify(payload)}});const data=await response.json();
         if(!response.ok)throw new Error(data.detail?.message||data.detail||'Answer failed');
-        const citations=(data.answer_claims||[]).map(item=>`<div class="claim"><p>${{escapeHtml(item.statement)}}</p>${{item.citations.map(c=>`<a href="/evidence/${{encodeURIComponent(c.span_id)}}">Evidence ${{escapeHtml(c.span_id)}}</a>`).join(' · ')}}</div>`).join('');
-        panel.innerHTML=`<span class="badge ${{data.abstained?'warn':'ok'}}">${{data.abstained?'abstained':'grounded trial answer'}}</span><h2>Answer</h2><p>${{escapeHtml(data.answer_text||'')}}</p>${{citations}}<p class="muted">One-paper boundary · ${{escapeHtml(data.query_run_id)}} · reviewer not yet run</p>`;
+        const citations=(data.answer_claims||[]).map(item=>`<div class="claim"><p>${{escapeHtml(item.statement)}}</p>${{item.citations.map(c=>`<details class="inline-evidence" data-span-id="${{escapeHtml(c.span_id)}}"><summary>Show evidence</summary><div class="inline-evidence-content" role="status"><p class="muted">Open this section to load the exact source quote.</p></div></details>`).join('')}}</div>`).join('');
+        const suggestions=(data.suggested_questions||[]).map(question=>`<button type="button" class="secondary answer-suggestion">${{escapeHtml(question)}}</button>`).join('');
+        panel.innerHTML=`<span class="badge ${{data.abstained?'warn':'ok'}}">${{data.abstained?'no matching verified evidence':'grounded trial answer'}}</span><h2>Answer</h2><p>${{escapeHtml(data.answer_text||'')}}</p>${{citations}}${{data.abstained&&suggestions?`<h3>Try asking</h3><div class="status-actions">${{suggestions}}</div>`:''}}<p class="muted">One-paper boundary · ${{escapeHtml(data.query_run_id)}} · reviewer not yet run</p>`;
+        panel.querySelectorAll('.answer-suggestion').forEach(button=>button.addEventListener('click',()=>{{form.question.value=button.textContent;form.requestSubmit();}}));
+        panel.querySelectorAll('.inline-evidence').forEach(details=>details.addEventListener('toggle',async()=>{{
+          if(!details.open||details.dataset.loaded)return;details.dataset.loaded='loading';const content=details.querySelector('.inline-evidence-content');content.innerHTML='<p class="muted">Loading exact evidence…</p>';
+          try{{const evidenceResponse=await fetch(`/api/evidence/${{encodeURIComponent(details.dataset.spanId)}}`,{{cache:'no-store'}}),evidence=await evidenceResponse.json();if(!evidenceResponse.ok)throw new Error(evidence.detail||'Evidence could not be loaded');const page=Number(evidence.page_start),pdfUrl=`/library/${{encodeURIComponent(evidence.paper_id)}}/pdf/view?page=${{page}}`;content.innerHTML=`<p><strong>${{escapeHtml(evidence.title)}}</strong> · Page ${{page}}${{evidence.section?` · ${{escapeHtml(evidence.section)}}`:''}}</p><blockquote>${{escapeHtml(evidence.quote_text)}}</blockquote><p class="muted">This is the exact stored source used for the answer above.</p><p><a class="back-button" href="${{pdfUrl}}" target="_blank" rel="noopener">Open original PDF at page ${{page}}</a></p>`;details.dataset.loaded='true';}}
+          catch(error){{content.innerHTML=`<p class="error">${{escapeHtml(error.message)}}</p>`;delete details.dataset.loaded;}}
+        }}));
       }}catch(error){{panel.innerHTML=`<span class="badge warn">error</span><p>${{escapeHtml(error.message)}}</p>`;}}
       finally{{button.disabled=false;button.textContent='Retrieve and answer';}}
     }});
@@ -203,16 +261,196 @@ def diagnostic_evidence_view(item: dict[str, object]) -> str:
     return shell("Diagnostic evidence", body)
 
 
+def review_view(pending_items: list[dict[str, object]]) -> str:
+    cards = ""
+    for item in pending_items:
+        evidence = "".join(
+            f"<blockquote>{escape(str(span['quote_text']))}</blockquote>"
+            f"<p>Page {escape(str(span['page_start']))} · "
+            f"{escape(str(span.get('section') or 'unsectioned'))} · "
+            f"{escape(str(span['source_kind']))} · "
+            f"<a href='/library/{escape(str(item['paper_id']))}/pdf/view?page={int(span['page_start'])}'>Open PDF at this page</a></p>"
+            for span in item["evidence"]
+        )
+        verification = item.get("verification") or {}
+        decision_reasons = review_reason_fields(
+            "Why are you accepting or rejecting this claim?",
+            (
+                "The evidence supports the complete claim",
+                "I corrected the wording to match the evidence",
+                "The evidence does not support the claim",
+                "This is a duplicate or garbage extraction",
+            ),
+        )
+        cards += f"""
+        <article class="card review-item" data-claim-id="{escape(str(item['claim_id']))}">
+          <span class="badge warn">excluded · needs review</span>
+          <h2>{escape(str(item['claim_kind']).replace('_', ' ').title())}</h2>
+          <p class="muted">{escape(str(item['title']))}</p>
+          <h3>Extracted claim</h3><p>{escape(str(item['claim_text']))}</p>
+          <h3>Exact source evidence</h3>{evidence}
+          <h3>Why verification stopped it</h3>
+          <p class="error">{escape(str(item.get('verifier_reason') or 'No verifier reason was retained.'))}</p>
+          <details class="help-item"><summary>Technical verification statuses</summary>
+            <p class="muted">Claim wording: {escape(str(verification.get('faithfulness') or 'not checked'))} · Source context: {escape(str(verification.get('context') or 'not checked'))} · Hedges: {escape(str(verification.get('hedge') or 'not checked'))}</p>
+          </details>
+          <form class="review-form claim-decision-form">
+            <label>Claim category
+              <select name="proposed_claim_kind">
+                {''.join(f'<option value="{kind}" {"selected" if kind == item["claim_kind"] else ""}>{kind.replace("_", " ").title()}</option>' for kind in ("problem", "method", "dataset", "limitation", "key_result"))}
+              </select>
+            </label>
+            <label>Claim to add to the answerable ledger
+              <textarea required minlength="10" maxlength="4000" name="proposed_claim_text">{escape(str(item['claim_text']))}</textarea>
+            </label>
+            {decision_reasons}
+            <label><input type="checkbox" name="confirm" value="true" style="width:auto"> I checked the original PDF and the exact quote supports the complete wording above.</label>
+            <div class="status-actions">
+              <button class="approve-button" type="submit" data-action="accept">Accept reviewed claim</button>
+              <button class="danger-button reject-button" type="submit" data-action="reject">Reject and archive</button>
+            </div>
+            <p class="muted">Accept requires source confirmation. Reject keeps an audit record and can be revoked later.</p>
+          </form>
+          <div class="review-result" role="status" aria-live="polite"></div>
+        </article>
+        """
+    if not cards:
+        cards = (
+            "<section class='card'><span class='badge ok'>clear</span>"
+            "<h2>No excluded claims need review</h2>"
+            "<p class='muted'>Claims appear here only when automatic verification blocks them.</p></section>"
+        )
+    body = f"""
+    <h1>Review claims</h1>
+    <p class="muted">Only unresolved problems stay in this queue. Accepting a claim creates an evidence-linked revision; rejecting it archives the bad extraction. Neither action erases the original.</p>
+    <p><a class="back-button" href="/archive">Open Archive and decision log</a></p>
+    <h2>Needs your decision ({len(pending_items)})</h2>
+    {cards}
+    <script>
+    function escapeHtml(value){{const element=document.createElement('div');element.textContent=String(value);return element.innerHTML;}}
+    async function submitReview(form,url,workingLabel,button){{const container=form.closest('.review-item,.archive-item'),result=container.querySelector('.review-result'),buttons=form.querySelectorAll('button');buttons.forEach(item=>item.disabled=true);const originalLabel=button.textContent;button.textContent=workingLabel;try{{const response=await fetch(url,{{method:'POST',body:new FormData(form)}}),data=await response.json();if(!response.ok)throw new Error(data.detail?.message||data.detail||'Review action failed');window.location.reload();}}catch(error){{result.innerHTML=`<p class="error">${{escapeHtml(error.message)}}</p>`;buttons.forEach(item=>item.disabled=false);button.textContent=originalLabel;}}}}
+    {REASON_CONTROLS_SCRIPT}
+    document.querySelectorAll('.claim-decision-form').forEach(form=>form.addEventListener('submit',event=>{{event.preventDefault();const card=form.closest('.review-item'),action=event.submitter?.dataset.action;if(!prepareReason(form))return;if(action==='accept'&&!form.confirm.checked){{card.querySelector('.review-result').innerHTML='<p class="error">Confirm that you checked the original PDF before accepting.</p>';return;}}const rejecting=action==='reject',url=rejecting?`/api/reviews/claims/${{encodeURIComponent(card.dataset.claimId)}}/reject`:`/api/reviews/claims/${{encodeURIComponent(card.dataset.claimId)}}`;submitReview(form,url,rejecting?'Archiving…':'Recording review…',event.submitter);}}));
+    </script>
+    """
+    return shell("Review", body)
+
+
+def review_archive_view(archive_items: list[dict[str, object]]) -> str:
+    archive_cards = ""
+    status_labels = {
+        "approved": "accepted",
+        "edited": "accepted with edits",
+        "rejected": "rejected as bad extraction",
+        "reversed": "decision revoked",
+    }
+    for item in archive_items:
+        events = "".join(
+            f"<li><strong>{escape(str(event['action']).replace('_', ' '))}</strong> · "
+            f"{escape(str(event.get('reason') or 'No reason recorded'))} "
+            f"<span class='muted'>({escape(str(event['created_at']))})</span></li>"
+            for event in item.get("events", [])
+        )
+        replacement = (
+            f"<h4>Reviewed replacement</h4><p>{escape(str(item['revised_claim_text']))}</p>"
+            if item.get("revised_claim_text")
+            else ""
+        )
+        source_link = (
+            f"<p><a href='/library/{escape(str(item['paper_id']))}/pdf/view?page={int(item['evidence_page'])}'>Open source PDF at page {int(item['evidence_page'])}</a></p>"
+            if item.get("evidence_page")
+            else ""
+        )
+        revoke = ""
+        if item["status"] != "reversed":
+            reopen_reasons = review_reason_fields(
+                "Why are you reopening this item?",
+                (
+                    "I want to re-check the source",
+                    "The prior decision was mistaken",
+                    "New context changed my decision",
+                ),
+            )
+            revoke = f"""
+            <form class="revoke-review-form" data-correction-id="{escape(str(item['correction_id']))}">
+              {reopen_reasons}
+              <button class="secondary revoke-button" type="submit">Revoke decision and return to queue</button>
+            </form>
+            """
+        archive_cards += f"""
+        <article class="card archive-item">
+          <span class="badge {'warn' if item['status'] == 'reversed' else 'ok'}">{escape(status_labels.get(str(item['status']), str(item['status'])))}</span>
+          <h3>{escape(str(item['source_claim_kind']).replace('_', ' ').title())} · {escape(str(item['title']))}</h3>
+          <h4>Original extracted claim</h4><p>{escape(str(item['source_claim_text']))}</p>
+          {source_link}
+          {replacement}
+          <details class="help-item"><summary>Decision history</summary><ul>{events or '<li>No events recorded.</li>'}</ul></details>
+          {revoke}
+          <div class="review-result" role="status" aria-live="polite"></div>
+        </article>
+        """
+    if not archive_cards:
+        archive_cards = "<section class='card'><p class='muted'>No review decisions have been archived yet.</p></section>"
+    body = f"""
+    <h1>Archive and decision log ({len(archive_items)})</h1>
+    <p class="muted">Every accepted, edited, rejected, or revoked decision remains here. Active decisions can be revoked and returned to the review queue.</p>
+    <p><a class="back-button" href="/review">← Back to review queue</a></p>
+    {archive_cards}
+    <script>
+    function escapeHtml(value){{const element=document.createElement('div');element.textContent=String(value);return element.innerHTML;}}
+    async function submitReview(form,url,workingLabel,button){{const container=form.closest('.archive-item'),result=container.querySelector('.review-result'),buttons=form.querySelectorAll('button');buttons.forEach(item=>item.disabled=true);const originalLabel=button.textContent;button.textContent=workingLabel;try{{const response=await fetch(url,{{method:'POST',body:new FormData(form)}}),data=await response.json();if(!response.ok)throw new Error(data.detail?.message||data.detail||'Review action failed');window.location.reload();}}catch(error){{result.innerHTML=`<p class="error">${{escapeHtml(error.message)}}</p>`;buttons.forEach(item=>item.disabled=false);button.textContent=originalLabel;}}}}
+    {REASON_CONTROLS_SCRIPT}
+    document.querySelectorAll('.revoke-review-form').forEach(form=>form.addEventListener('submit',event=>{{event.preventDefault();if(!prepareReason(form))return;submitReview(form,`/api/reviews/${{encodeURIComponent(form.dataset.correctionId)}}/revoke`,'Reopening…',form.querySelector('.revoke-button'));}}));
+    </script>
+    """
+    return shell("Archive", body)
+
+
 def library_view(papers: list[dict[str, object]]) -> str:
     cards = "".join(
-        f"<article class='card'><span class='badge {('ok' if p['status']=='active' else 'warn')}'>{escape(str(p['status']))}</span><h2><a href='/library/{escape(str(p['paper_id']))}'>{escape(str(p['title']))}</a></h2><p class='muted'>{escape(str(p.get('doi') or 'No DOI'))}</p><small>{escape(str(p['paper_id']))}</small></article>"
+        f"<article class='card'><span class='badge {('ok' if p['status']=='active' else 'warn')}'>{escape(str(p['status']))}</span><h2><a class='paper-link' href='/library/{escape(str(p['paper_id']))}'>{escape(str(p['title']))}</a></h2><p class='muted'>{escape(str(p.get('doi') or 'No DOI'))}</p><small>{escape(str(p['paper_id']))}</small></article>"
         for p in papers
     ) or "<p class='muted'>No papers registered.</p>"
-    return shell("Library", f"<h1>Library</h1><div class='grid'>{cards}</div>")
+    body = f"""
+    <h1>Library</h1><div class='grid'>{cards}</div>
+    <script>
+    const libraryScrollKey='library-scroll-position';
+    if('scrollRestoration' in history)history.scrollRestoration='manual';
+    function restoreLibraryScroll(){{const saved=sessionStorage.getItem(libraryScrollKey);if(saved!==null)requestAnimationFrame(()=>window.scrollTo(0,Number(saved)));}}
+    document.querySelectorAll('.paper-link').forEach(link=>link.addEventListener('click',()=>sessionStorage.setItem(libraryScrollKey,String(window.scrollY))));
+    window.addEventListener('pageshow',restoreLibraryScroll);restoreLibraryScroll();
+    </script>
+    """
+    return shell("Library", body)
+
+
+def pdf_page_view(*, paper_id: str, title: str, page: int, page_count: int) -> str:
+    safe_paper_id = escape(paper_id)
+    previous = (
+        f'<a href="/library/{safe_paper_id}/pdf/view?page={page - 1}">← Previous page</a>'
+        if page > 1
+        else ""
+    )
+    following = (
+        f'<a href="/library/{safe_paper_id}/pdf/view?page={page + 1}">Next page →</a>'
+        if page < page_count
+        else ""
+    )
+    body = f"""
+    <p><a href="/library/{safe_paper_id}">← {escape(title)}</a></p>
+    <h1>{escape(title)}</h1>
+    <section class="card">
+      <div class="status-actions">{previous}<strong>Page {page} of {page_count}</strong>{following}</div>
+      <p><a href="/library/{safe_paper_id}/pdf?download=true">Download the original PDF</a></p>
+      <img class="pdf-page" src="/library/{safe_paper_id}/pdf/pages/{page}.png" alt="{escape(title)}, page {page}">
+    </section>
+    """
+    return shell(f"{title} · page {page}", body)
 
 
 def paper_view(result: dict[str, object]) -> str:
     paper = result["paper"]
+    paper_id = escape(str(paper["paper_id"]))
     extraction = result["extraction"] or {}
     grouped: dict[str, list[dict[str, object]]] = {}
     for claim in result["claims"]:
@@ -222,22 +460,33 @@ def paper_view(result: dict[str, object]) -> str:
         items = ""
         for claim in claims:
             evidence = "".join(
-                f"<p><a href='/evidence/{escape(str(span['span_id']))}'>Evidence · p.{span['page_start']}</a> — {escape(str(span['quote_text']))}</p>"
+                f"<p><a class='evidence-link' href='/evidence/{escape(str(span['span_id']))}'>Evidence · p.{span['page_start']}</a> — {escape(str(span['quote_text']))}</p>"
                 for span in claim["evidence"]
             )
             items += f"<div class='claim'><span class='badge ok'>{escape(str(claim['verification_status']))}</span><p>{escape(str(claim['claim_text']))}</p><p class='muted'>Hedges: {escape(str(claim['hedges'] or 'none recorded'))}</p>{evidence}</div>"
         sections += f"<section class='card'><h2>{escape(kind.replace('_',' ').title())}</h2>{items}</section>"
     summary = escape(str(extraction.get("navigation_summary") or "No navigation summary"))
-    body = f"<h1>{escape(str(paper['title']))}</h1><p class='muted'>{escape(', '.join(paper['authors']))}</p><div class='card'><span class='badge warn'>Not evidence</span><h2>Navigation summary</h2><p>{summary}</p></div>{sections}"
+    body = f"""
+    <p><a class="back-button" href="/library">← Back to library</a></p>
+    <h1>{escape(str(paper['title']))}</h1><p class='muted'>{escape(', '.join(paper['authors']))}</p>
+    <div class='card'><span class='badge warn'>Not evidence</span><h2>Navigation summary</h2><p>{summary}</p></div>{sections}
+    <script>
+    const paperScrollKey='paper-scroll-position:{paper_id}';
+    if('scrollRestoration' in history)history.scrollRestoration='manual';
+    function restorePaperScroll(){{const saved=sessionStorage.getItem(paperScrollKey);if(saved!==null)requestAnimationFrame(()=>window.scrollTo(0,Number(saved)));}}
+    document.querySelectorAll('.evidence-link').forEach(link=>link.addEventListener('click',()=>sessionStorage.setItem(paperScrollKey,String(window.scrollY))));
+    window.addEventListener('pageshow',restorePaperScroll);restorePaperScroll();
+    </script>
+    """
     return shell(str(paper["title"]), body)
 
 
 def evidence_view(item: dict[str, object]) -> str:
     boxes = escape(str(item["bbox"]))
-    pdf_url = f"/library/{escape(str(item['paper_id']))}/pdf#page={int(item['page_start'])}"
+    pdf_url = f"/library/{escape(str(item['paper_id']))}/pdf/view?page={int(item['page_start'])}"
     body = f"""
-    <p><a href="/library/{escape(str(item['paper_id']))}">← {escape(str(item['title']))}</a></p><h1>Evidence inspector</h1>
-    <div class="card"><span class="badge ok">{escape(str(item['verification_status']))}</span><h2>Curated claim</h2><p>{escape(str(item['claim_text']))}</p><h2>Verbatim evidence</h2><blockquote>{escape(str(item['quote_text']))}</blockquote><p>Page {item['page_start']} · {escape(str(item.get('section') or 'unsectioned'))} · {escape(str(item['source_kind']))}</p><p class="muted">Source coordinates: {boxes}</p><p><a href="{pdf_url}" target="_blank">Open the original PDF at this page</a></p></div>
+    <p><a class="back-button" href="/library/{escape(str(item['paper_id']))}">← Back to paper</a></p><h1>Evidence inspector</h1>
+    <div class="card"><span class="badge ok">{escape(str(item['verification_status']))}</span><h2>Curated claim</h2><p>{escape(str(item['claim_text']))}</p><h2>Verbatim evidence</h2><blockquote>{escape(str(item['quote_text']))}</blockquote><p>{escape(str(item['title']))} · Page {item['page_start']} · {escape(str(item.get('section') or 'unsectioned'))}</p><p><a href="{pdf_url}">Open the original PDF at this page</a></p><details class="help-item"><summary>Technical source anchor</summary><p class="muted">Source coordinates: {boxes}</p><p class="muted">Coordinates are retained for exact anchoring, verification, reprocessing checks, and future page highlighting. Normal citations use the paper title and page.</p></details></div>
     <div class="card"><h2>Provenance</h2><p>Claim: <code>{escape(str(item['claim_id']))}</code><br>Span: <code>{escape(str(item['span_id']))}</code><br>Extraction: <code>{escape(str(item['extraction_id']))}</code><br>Parse: <code>{escape(str(item['parse_id']))}</code><br>Config: <code>{escape(str(item['model_config_version']))}</code></p></div>
     """
     return shell("Evidence", body)

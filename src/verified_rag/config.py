@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     verification_model: str = "unconfigured"
     answer_model: str = "unconfigured"
     llm_timeout_seconds: float = Field(default=300.0, gt=0)
+    verification_max_output_tokens: int = Field(default=512, ge=128, le=4096)
+    answer_max_output_tokens: int = Field(default=768, ge=128, le=4096)
 
     @model_validator(mode="after")
     def lease_outlasts_parser_request(self) -> "Settings":

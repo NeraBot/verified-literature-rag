@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Literal, Protocol
 
 import httpx
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
@@ -21,7 +21,7 @@ class VerificationDecision(BaseModel):
     faithfulness: Literal["clean", "qualified", "contradicted", "insufficient_evidence"]
     context: Literal["clean", "qualified", "contradicted", "insufficient_evidence"]
     hedge: Literal["clean", "qualified", "missing", "not_applicable"]
-    reason: str = ""
+    reason: str = Field(default="", max_length=800)
 
     @property
     def final_status(self) -> Literal["verified", "qualified", "failed"]:
@@ -89,7 +89,9 @@ class OpenAICompatibleVerificationProvider:
         prompt = (
             f"Verify this {target_type} against the verbatim evidence and surrounding source. "
             "Check subject, value, metric, unit, scope, nearby qualifications, table headers, "
-            "and whether material hedges were captured. Do not infer support.\n"
+            "and whether material hedges were captured. Do not infer support. Give one direct, "
+            "complete reason sentence under 240 characters. State only the decisive mismatch or "
+            "qualification; do not restate the full claim or evidence.\n"
             + canonical_json(
                 {"statement": statement, "hedges": hedges, "evidence": evidence}
             )
@@ -105,6 +107,7 @@ class OpenAICompatibleVerificationProvider:
                     json={
                         "model": model,
                         "temperature": 0,
+                        "max_tokens": self.settings.verification_max_output_tokens,
                         "messages": [
                             {"role": "system", "content": DOCUMENT_BOUNDARY},
                             {"role": "user", "content": prompt},

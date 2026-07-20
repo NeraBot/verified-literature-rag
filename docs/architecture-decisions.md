@@ -114,3 +114,109 @@ The later reviewer may populate per-mapping verdicts without changing citation
 identity. Multi-paper synthesis may reuse the same mapping table while changing
 the route and retrieval manifest; historical queries remain bound to their
 original extraction even after a paper is reactivated with a newer one.
+
+## ADR-010 — Evidence proposals resolve to exact immutable source text
+
+**Decision:** I2 may normalize punctuation and whitespace to locate a
+model-proposed quote, correct only sparse high-confidence OCR differences within
+the proposed source, or re-anchor one exact normalized quote to one other source
+of the same kind in the same immutable parse. The stored quote is always copied
+from the resolved source substring. Ambiguous matches and paraphrases fail
+extraction.
+
+**Why:** Local models can reproduce visible PDF text while differing from parser
+output in spacing, punctuation, or an isolated OCR character, and may occasionally
+return an adjacent chunk ID. Persisting model text makes a valid citation fail
+later, while broadly accepting fuzzy text would weaken the evidence boundary.
+
+**Later compatibility:** Verification, claim correction, retrieval, and answer
+citations continue to consume exact immutable parse text. The narrowly bounded OCR
+rule is intentionally local to the proposed source; cross-source reassignment
+requires a unique exact normalized match. Any future semantic evidence locator
+must create a new explicit provenance mechanism rather than relaxing this rule.
+
+## ADR-011 — Answer models cite request-local aliases, not durable UUIDs
+
+**Decision:** The answer provider replaces retrieved claim/span UUID pairs with
+short request-local citation keys and constrains the structured response to those
+keys. Application code deterministically maps each key back to its immutable pair
+before the existing ledger validator and persistence boundary.
+
+**Why:** Small local models can corrupt or combine long UUIDs even when the correct
+ledger item was retrieved. Short schema-enumerated aliases reduce copying errors
+without allowing the model to broaden its citation set.
+
+**Later compatibility:** Durable answer provenance remains the exact claim ID and
+span ID; aliases are never stored. Reranking, multi-paper retrieval, and answer
+review can change the request-local aliases without changing historical citation
+identity or the rule that every returned pair must belong to the retrieved ledger.
+
+## ADR-012 — Plain-language expansion changes recall, never evidence eligibility
+
+**Decision:** Single-paper retrieval expands common language such as "approach",
+"data", "findings", and "weaknesses" into claim-kind concepts and tolerates one
+high-similarity misspelling. Expansion may rank only claims already present in the
+active verified ledger. Retrieval manifests retain the expanded tokens and match
+reasons.
+
+**Why:** Requiring a researcher to reproduce a paper's terminology makes a
+personal tool unnecessarily difficult to use. Deterministic expansion improves
+recall and remains inspectable, unlike silently asking the answer model to search
+unverified source text.
+
+**Later compatibility:** Embedding or reranking models may supplement this
+retriever, but they must preserve the active-ledger boundary and record their
+candidate identities and scores. Plain-language similarity never upgrades an
+excluded or unverified claim into evidence.
+
+## ADR-013 — Personal review creates a new qualified claim revision
+
+**Decision:** Manual review never changes an excluded claim in place. After the
+researcher confirms the original PDF and exact stored evidence, the system creates
+a new claim with the same lineage, links it to the excluded predecessor and source
+spans, records a decided correction and event, marks the new revision `qualified`,
+and atomically replaces the active derived index with a maintenance snapshot.
+
+**Why:** A local verifier can produce false negatives, while some extracted claims
+need narrower wording or a corrected category. Preserving the rejected original
+and the researcher's reason makes the intervention reversible and auditable.
+
+**Later compatibility:** Manually qualified claims are distinguishable through
+their verification result details and correction record. Future reviewer models,
+claim correction, and synthesis must retain that provenance and must not present a
+personal qualification as an automatic verification verdict.
+
+## ADR-014 — Review decisions are archived and reversible, never destructive
+
+**Decision:** Rejecting a false or garbage extraction records a `rejected`
+correction and removes it from the unresolved queue without deleting its claim or
+evidence. Revoking an accepted or edited decision marks its qualified successor
+excluded, removes that successor from a newly activated index snapshot, records a
+`reversed` event, and restores the excluded predecessor to the review queue.
+The queue admits only the original extraction claim for a lineage; reviewed
+successors can never become new queue roots. The archive consolidates all review
+attempts for a lineage into one decision history, and writes re-check active
+decision uniqueness inside the same SQLite transaction.
+
+**Why:** A personal researcher must be able to clean the working queue and undo a
+mistake without losing the extraction history needed to diagnose model behavior.
+
+**Later compatibility:** Retrieval and synthesis must respect the current claim
+status and active index, while evaluation and correction-learning workflows may
+use the complete decision event history. Reversal must never resurrect a claim
+silently; it returns the source item to explicit review.
+
+## ADR-015 — Citations are simple; precise source anchors remain internal
+
+**Decision:** Normal evidence displays cite the paper title and page. PDF bounding
+boxes remain stored and available under technical provenance rather than appearing
+in the primary citation.
+
+**Why:** Researchers normally need a paper and page to read a citation. Bounding
+boxes are implementation detail in that interface, but they prove that a quote
+maps to the original page, support parser-drift checks and exact reprocessing, and
+preserve compatibility with future page-region highlighting.
+
+**Later compatibility:** Export formats may omit coordinates, but verification,
+correction, re-anchoring, and evidence-inspection services must retain them. Page-
+only presentation must not weaken the exact source-anchor integrity checks.

@@ -26,6 +26,7 @@ PREFIXES = {
     "verification": "vf",
     "exclusion": "ex",
     "index_generation": "ig",
+    "pattern": "pe",
 }
 
 

@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Literal, Protocol
 
 import httpx
@@ -195,8 +197,145 @@ class ResolvedEvidence:
     char_end: int | None
 
 
+@dataclass(frozen=True)
+class _CanonicalText:
+    text: str
+    raw_offsets: tuple[int, ...]
+
+
+_MIN_FUZZY_QUOTE_CHARS = 48
+_MAX_FUZZY_ERROR_RATE = 0.02
+_MIN_FUZZY_SIMILARITY = 0.985
+
+
 def normalize_evidence_text(value: str) -> str:
     return " ".join(value.casefold().split())
+
+
+def _canonicalize_evidence_text(value: str) -> _CanonicalText:
+    characters: list[str] = []
+    offsets: list[int] = []
+    for offset, character in enumerate(value):
+        if character.isalnum():
+            characters.append(character.casefold())
+            offsets.append(offset)
+    return _CanonicalText("".join(characters), tuple(offsets))
+
+
+def _canonical_occurrences(haystack: str, needle: str) -> list[int]:
+    occurrences: list[int] = []
+    start = 0
+    while needle:
+        offset = haystack.find(needle, start)
+        if offset < 0:
+            break
+        occurrences.append(offset)
+        start = offset + 1
+    return occurrences
+
+
+def _raw_span(canonical: _CanonicalText, start: int, end: int) -> tuple[int, int]:
+    return canonical.raw_offsets[start], canonical.raw_offsets[end - 1] + 1
+
+
+def _canonical_exact_spans(quote: str, source_text: str) -> list[tuple[int, int]]:
+    canonical_quote = _canonicalize_evidence_text(quote).text
+    canonical_source = _canonicalize_evidence_text(source_text)
+    if not canonical_quote:
+        return []
+    return [
+        _raw_span(canonical_source, start, start + len(canonical_quote))
+        for start in _canonical_occurrences(canonical_source.text, canonical_quote)
+    ]
+
+
+def _high_confidence_ocr_span(quote: str, source_text: str) -> tuple[int, int] | None:
+    """Locate one near-verbatim span while tolerating sparse parser OCR errors."""
+
+    canonical_quote = _canonicalize_evidence_text(quote).text
+    canonical_source = _canonicalize_evidence_text(source_text)
+    if len(canonical_quote) < _MIN_FUZZY_QUOTE_CHARS or not canonical_source.text:
+        return None
+    max_edits = max(1, math.ceil(len(canonical_quote) * _MAX_FUZZY_ERROR_RATE))
+    matcher = SequenceMatcher(
+        None, canonical_quote, canonical_source.text, autojunk=False
+    )
+    candidate_starts: set[int] = set()
+    for block in matcher.get_matching_blocks():
+        if block.size:
+            approximate_start = block.b - block.a
+            candidate_starts.update(
+                approximate_start + delta
+                for delta in range(-max_edits, max_edits + 1)
+            )
+    candidates: list[tuple[float, int, int]] = []
+    for start in candidate_starts:
+        if start < 0 or start >= len(canonical_source.text):
+            continue
+        for length in range(
+            max(1, len(canonical_quote) - max_edits),
+            len(canonical_quote) + max_edits + 1,
+        ):
+            end = start + length
+            if end > len(canonical_source.text):
+                continue
+            similarity = SequenceMatcher(
+                None,
+                canonical_quote,
+                canonical_source.text[start:end],
+                autojunk=False,
+            ).ratio()
+            if similarity >= _MIN_FUZZY_SIMILARITY:
+                candidates.append((similarity, start, end))
+    if not candidates:
+        return None
+
+    # Adjacent windows describe the same OCR location. Distant high-scoring windows
+    # mean the quote is repeated and cannot be assigned an unambiguous source span.
+    cluster_gap = max(4, max_edits * 3)
+    starts = sorted({item[1] for item in candidates})
+    clusters = 1 + sum(
+        current - previous > cluster_gap
+        for previous, current in zip(starts, starts[1:])
+    )
+    if clusters > 1:
+        return None
+    def candidate_rank(item: tuple[float, int, int]) -> tuple[int, float]:
+        similarity, start, end = item
+        candidate_length = end - start
+        return (
+            -abs(candidate_length - len(canonical_quote)),
+            similarity,
+        )
+
+    _, best_start, best_end = max(candidates, key=candidate_rank)
+    return _raw_span(canonical_source, best_start, best_end)
+
+
+def _resolved_evidence(
+    proposal: EvidenceProposal,
+    source: EvidenceSource,
+    raw_start: int,
+    raw_end: int,
+) -> ResolvedEvidence:
+    quote = source.text[raw_start:raw_end]
+    char_start = (
+        source.char_start + raw_start if source.char_start is not None else None
+    )
+    char_end = source.char_start + raw_end if source.char_start is not None else None
+    resolved_proposal = proposal.model_copy(
+        update={"source_id": source.source_id, "quote_text": quote}
+    )
+    return ResolvedEvidence(
+        span_id=new_id("span"),
+        proposal=resolved_proposal,
+        source=source,
+        normalized_quote_hash=hashlib.sha256(
+            normalize_evidence_text(quote).encode("utf-8")
+        ).hexdigest(),
+        char_start=char_start,
+        char_end=char_end,
+    )
 
 
 def load_evidence_sources(
@@ -237,21 +376,47 @@ def resolve_evidence(
         )
     quote = proposal.quote_text.strip()
     exact_offset = source.text.find(quote)
-    char_start = (
-        source.char_start + exact_offset
-        if exact_offset >= 0 and source.char_start is not None
-        else None
-    )
-    char_end = char_start + len(quote) if char_start is not None else None
-    return ResolvedEvidence(
-        span_id=new_id("span"),
-        proposal=proposal.model_copy(update={"quote_text": quote}),
-        source=source,
-        normalized_quote_hash=hashlib.sha256(
-            normalize_evidence_text(quote).encode("utf-8")
-        ).hexdigest(),
-        char_start=char_start,
-        char_end=char_end,
+    if exact_offset >= 0:
+        return _resolved_evidence(
+            proposal, source, exact_offset, exact_offset + len(quote)
+        )
+
+    selected_spans = _canonical_exact_spans(quote, source.text)
+    if len(selected_spans) == 1:
+        return _resolved_evidence(proposal, source, *selected_spans[0])
+    if len(selected_spans) > 1:
+        raise ExtractionRejected(
+            f"Evidence quote is ambiguous within source {source.source_id!r}."
+        )
+
+    # A local model occasionally selects an adjacent chunk while reproducing the
+    # quote exactly. Re-anchor only when there is one canonical match in another
+    # source of the same immutable parse and source kind.
+    alternate_matches: list[tuple[EvidenceSource, int, int]] = []
+    for alternate in sources.values():
+        if (
+            alternate.source_id == source.source_id
+            or alternate.source_kind != source.source_kind
+        ):
+            continue
+        alternate_matches.extend(
+            (alternate, start, end)
+            for start, end in _canonical_exact_spans(quote, alternate.text)
+        )
+    if len(alternate_matches) == 1:
+        alternate, start, end = alternate_matches[0]
+        return _resolved_evidence(proposal, alternate, start, end)
+    if len(alternate_matches) > 1:
+        raise ExtractionRejected(
+            "Evidence quote matches multiple immutable parse sources and cannot be re-anchored."
+        )
+
+    fuzzy_span = _high_confidence_ocr_span(quote, source.text)
+    if fuzzy_span is not None:
+        return _resolved_evidence(proposal, source, *fuzzy_span)
+    raise ExtractionRejected(
+        f"Evidence quote for source {source.source_id!r} is not a unique verbatim or "
+        "high-confidence OCR match in the immutable parse."
     )
 
 

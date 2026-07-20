@@ -367,6 +367,43 @@ class WorkerRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 run = self._assert_lease(connection, claim, failed_at)
+                if run["cancel_requested"]:
+                    connection.execute(
+                        """
+                        UPDATE pipeline_steps
+                        SET status = 'cancelled', finished_at = ?,
+                            error_message = 'Cancelled by user at a safe checkpoint.'
+                        WHERE run_id = ? AND step_name = ? AND attempt = ?
+                          AND status = 'running'
+                        """,
+                        (failed_at, claim.run_id, claim.current_step, attempt),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs
+                        SET status = 'cancelled', updated_at = ?, finished_at = ?,
+                            error_code = NULL, error_message = NULL,
+                            lease_owner = NULL, lease_expires_at = NULL
+                        WHERE run_id = ? AND status = 'running' AND lease_owner = ?
+                        """,
+                        (failed_at, failed_at, claim.run_id, claim.owner),
+                    )
+                    self._event(
+                        connection,
+                        claim.run_id,
+                        "cancelled",
+                        "running",
+                        "cancelled",
+                        {
+                            "step": claim.current_step,
+                            "attempt": attempt,
+                            "result_discarded": True,
+                            "external_failure": failure.code,
+                        },
+                        failed_at,
+                    )
+                    connection.commit()
+                    return "cancelled"
                 if failure.persist is not None:
                     failure.persist(connection)
                 retry_count = run["retry_count"] + 1
