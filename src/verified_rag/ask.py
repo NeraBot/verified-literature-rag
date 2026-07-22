@@ -167,6 +167,10 @@ class AskRequest(StrictModel):
     question: str = Field(min_length=3, max_length=4000)
 
 
+class CorpusAskRequest(StrictModel):
+    question: str = Field(min_length=3, max_length=4000)
+
+
 class AnswerProvider(Protocol):
     def answer(
         self,
@@ -561,6 +565,144 @@ class AskService:
             **guide,
         }
 
+    def ask_corpus(
+        self,
+        *,
+        question: str,
+        coverage: dict[str, object],
+    ) -> dict[str, object]:
+        selected = list(coverage.get("selected_candidates") or [])
+        resolved_papers: list[dict[str, object]] = []
+        ledger: list[dict[str, object]] = []
+        retrieval_candidates: list[dict[str, object]] = []
+        for candidate in selected:
+            paper_id = str(candidate["paper_id"])
+            resolved = self.lookup.lookup(paper_id)
+            resolved_papers.append(resolved)
+            paper = resolved["paper"]
+            paper_ledger = self.retriever.retrieve(resolved, question, limit=3)
+            for item in paper_ledger:
+                item = {
+                    **item,
+                    "paper_id": paper["paper_id"],
+                    "paper_title": paper["title"],
+                }
+                ledger.append(item)
+                retrieval_candidates.append(
+                    {
+                        "paper_id": paper["paper_id"],
+                        "claim_id": item["claim_id"],
+                        "score": item["score"],
+                        "span_ids": [span["span_id"] for span in item["evidence"]],
+                        "match_reasons": item["match_reasons"],
+                    }
+                )
+        ledger.sort(
+            key=lambda item: (
+                -float(item["score"]),
+                str(item["paper_id"]),
+                str(item["claim_id"]),
+            )
+        )
+        retrieval = {
+            "strategy": "corpus_selected_claim_ledger_v1",
+            "corpus_boundary": "coverage_selected_active_papers",
+            "corpus_index_generation_id": coverage.get("corpus_index_generation_id"),
+            "question_tokens": sorted(lexical_tokens(question)),
+            "selected_paper_ids": [
+                str(resolved["paper"]["paper_id"]) for resolved in resolved_papers
+            ],
+            "candidates": retrieval_candidates,
+        }
+        run_id, query_run_id = self._start_corpus_query(
+            question=question,
+            coverage=coverage,
+            retrieval=retrieval,
+        )
+        try:
+            if ledger:
+                try:
+                    draft = self.provider.answer(
+                        question=question,
+                        paper={
+                            "scope": "selected_active_papers",
+                            "papers": [
+                                {
+                                    "paper_id": resolved["paper"]["paper_id"],
+                                    "title": resolved["paper"]["title"],
+                                    "authors": resolved["paper"]["authors"],
+                                }
+                                for resolved in resolved_papers
+                            ],
+                        },
+                        ledger=ledger,
+                    )
+                except AnswerValidationError:
+                    retrieval["answer_resolution"] = "invalid_model_output_abstained"
+                    draft = AnswerDraft(
+                        abstained=True,
+                        abstention_reason=(
+                            "I found potentially relevant verified evidence across the "
+                            "selected papers, but the local answer model did not produce "
+                            "a safely cited synthesis. Nothing was guessed."
+                        ),
+                    )
+            else:
+                draft = AnswerDraft(
+                    abstained=True,
+                    abstention_reason=(
+                        "I could not match the question to verified claims in the papers "
+                        "selected by the corpus search."
+                    ),
+                )
+            answer_claims = self._validate_and_assemble(draft, ledger)
+            answer_text = (
+                draft.abstention_reason
+                if draft.abstained
+                else " ".join(item["statement"] for item in answer_claims)
+            )
+            self._complete_query(
+                run_id=run_id,
+                query_run_id=query_run_id,
+                answer_text=answer_text or "",
+                answer_claims=answer_claims,
+                draft=draft,
+                retrieval=retrieval,
+                step_name="Q_synthesis_answer",
+            )
+        except Exception as exc:
+            self._fail_query(
+                run_id,
+                query_run_id,
+                exc,
+                step_name="Q_synthesis_answer",
+            )
+            raise
+        return {
+            "query_run_id": query_run_id,
+            "pipeline_run_id": run_id,
+            "papers": [
+                {
+                    "paper_id": resolved["paper"]["paper_id"],
+                    "title": resolved["paper"]["title"],
+                }
+                for resolved in resolved_papers
+            ],
+            "question": question,
+            "answer_text": answer_text,
+            "answer_claims": answer_claims,
+            "abstained": draft.abstained,
+            "abstention_reason": draft.abstention_reason,
+            "reviewer_status": "unreviewed_trial",
+            "coverage": coverage,
+            "retrieval": retrieval,
+            "suggested_questions": [
+                "What approaches do these papers use?",
+                "What findings are shared across these papers?",
+                "How do the papers differ?",
+            ],
+        }
+
     @staticmethod
     def _no_match_message(guide: dict[str, object]) -> str:
         topics = list(guide.get("available_topics") or [])
@@ -656,6 +798,59 @@ class AskService:
             )
         return run_id, query_run_id
 
+    def _start_corpus_query(
+        self,
+        *,
+        question: str,
+        coverage: dict[str, object],
+        retrieval: dict[str, object],
+    ) -> tuple[str, str]:
+        now = utc_now()
+        run_id = new_id("run")
+        query_run_id = new_id("query")
+        with self.database.connection() as connection, connection:
+            config_version = connection.execute(
+                "SELECT active_config_version FROM configuration_state WHERE singleton = 1"
+            ).fetchone()[0]
+            connection.execute(
+                """
+                INSERT INTO pipeline_runs (
+                  run_id, paper_id, document_version_id, run_kind, status,
+                  current_step, config_version, started_at, updated_at
+                ) VALUES (?, NULL, NULL, 'query', 'running',
+                  'Q_synthesis_answer', ?, ?, ?)
+                """,
+                (run_id, config_version, now, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO pipeline_steps (
+                  run_id, step_name, status, attempt, started_at
+                ) VALUES (?, 'Q_synthesis_answer', 'running', 1, ?)
+                """,
+                (run_id, now),
+            )
+            connection.execute(
+                """
+                INSERT INTO query_runs (
+                  query_run_id, pipeline_run_id, question, route, status,
+                  config_version, coverage_json, created_at, paper_id,
+                  document_version_id, extraction_id, retrieval_json
+                ) VALUES (?, ?, ?, 'synthesis', 'running', ?, ?, ?,
+                  NULL, NULL, NULL, ?)
+                """,
+                (
+                    query_run_id,
+                    run_id,
+                    question,
+                    config_version,
+                    canonical_json(coverage),
+                    now,
+                    canonical_json(retrieval),
+                ),
+            )
+        return run_id, query_run_id
+
     @staticmethod
     def _validate_and_assemble(
         draft: AnswerDraft, ledger: list[dict[str, object]]
@@ -695,6 +890,7 @@ class AskService:
         answer_claims: list[dict[str, object]],
         draft: AnswerDraft,
         retrieval: dict[str, object],
+        step_name: str = "Q_fast_answer",
     ) -> None:
         now = utc_now()
         with self.database.connection() as connection, connection:
@@ -735,7 +931,7 @@ class AskService:
                 UPDATE pipeline_steps
                 SET status = 'completed', progress_current = 1, progress_total = 1,
                     artifact_manifest_json = ?, finished_at = ?
-                WHERE run_id = ? AND step_name = 'Q_fast_answer' AND attempt = 1
+                WHERE run_id = ? AND step_name = ? AND attempt = 1
                 """,
                 (
                     canonical_json(
@@ -747,6 +943,7 @@ class AskService:
                     ),
                     now,
                     run_id,
+                    step_name,
                 ),
             )
             connection.execute(
@@ -758,7 +955,14 @@ class AskService:
                 (now, now, run_id),
             )
 
-    def _fail_query(self, run_id: str, query_run_id: str, exc: Exception) -> None:
+    def _fail_query(
+        self,
+        run_id: str,
+        query_run_id: str,
+        exc: Exception,
+        *,
+        step_name: str = "Q_fast_answer",
+    ) -> None:
         now = utc_now()
         message = f"{type(exc).__name__}: {exc}"
         code = getattr(exc, "code", "query_failed")
@@ -771,9 +975,9 @@ class AskService:
                 """
                 UPDATE pipeline_steps
                 SET status = 'failed', error_message = ?, finished_at = ?
-                WHERE run_id = ? AND step_name = 'Q_fast_answer' AND attempt = 1
+                WHERE run_id = ? AND step_name = ? AND attempt = 1
                 """,
-                (message, now, run_id),
+                (message, now, run_id, step_name),
             )
             connection.execute(
                 """

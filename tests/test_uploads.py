@@ -262,6 +262,7 @@ def test_invalid_uploads_leave_no_records_or_files(
 def test_size_and_page_limits_are_enforced(tmp_path: Path) -> None:
     payload = make_pdf(page_count=2)
     size_settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "size",
         max_upload_bytes=len(payload) - 1,
         max_pdf_pages=5,
@@ -275,6 +276,7 @@ def test_size_and_page_limits_are_enforced(tmp_path: Path) -> None:
         )
 
     page_settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "pages",
         max_upload_bytes=2 * 1024 * 1024,
         max_pdf_pages=1,

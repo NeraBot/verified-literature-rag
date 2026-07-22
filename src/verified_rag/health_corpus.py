@@ -16,6 +16,7 @@ from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
 from verified_rag.retrieval import EmbeddingProvider
 from verified_rag.uploads import UploadService
+from verified_rag.verification import requeue_failed_verification
 
 
 HEALTH_CORPUS_VERSION = "dialogue-retrieval-v1"
@@ -570,6 +571,26 @@ class HealthCorpusManager:
                 connection.rollback()
                 raise
         return queued
+
+    def queue_failed_verification(self, *, limit: int = 1) -> int:
+        """Retry failed I3 decisions without repeating a completed extraction."""
+
+        self.database.initialize()
+        with self.database.connection() as connection:
+            run_ids = [
+                row["run_id"]
+                for row in connection.execute(
+                    """
+                    SELECT run_id FROM pipeline_runs
+                    WHERE status = 'failed' AND current_step = 'I3_verify'
+                    ORDER BY updated_at, run_id LIMIT ?
+                    """,
+                    (max(limit, 1),),
+                ).fetchall()
+            ]
+        for run_id in run_ids:
+            requeue_failed_verification(self.database, run_id)
+        return len(run_ids)
 
     def latest_summary(self) -> dict[str, object]:
         status = self.status()

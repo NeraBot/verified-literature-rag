@@ -32,6 +32,13 @@ class Settings(BaseSettings):
     health_corpus_dir: Path = Field(default=Path("data/health-corpus"))
     max_upload_bytes: int = Field(default=100 * 1024 * 1024, gt=0)
     max_pdf_pages: int = Field(default=1000, gt=0)
+    pdf_probe_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    pdf_probe_memory_mb: int = Field(default=512, ge=128, le=4096)
+    pdf_probe_max_output_bytes: int = Field(default=64 * 1024, ge=4096, le=1024 * 1024)
+    pdf_render_timeout_seconds: float = Field(default=30.0, gt=0, le=300)
+    pdf_render_memory_mb: int = Field(default=1024, ge=256, le=8192)
+    pdf_render_max_pixels: int = Field(default=40_000_000, ge=1_000_000)
+    pdf_render_max_output_bytes: int = Field(default=32 * 1024 * 1024, ge=1024 * 1024)
     sqlite_busy_timeout_ms: int = Field(default=5000, ge=100)
     upload_chunk_bytes: int = Field(default=1024 * 1024, ge=4096)
     reviewer_policy: ReviewerPolicy = "local_only"
@@ -40,6 +47,17 @@ class Settings(BaseSettings):
     auto_recover_interrupted_runs: bool = True
     grobid_url: str = "http://127.0.0.1:8070"
     grobid_timeout_seconds: float = Field(default=180.0, gt=0)
+    parser_max_output_bytes: int = Field(default=128 * 1024 * 1024, ge=1024 * 1024)
+    docling_enabled: bool = False
+    docling_timeout_seconds: float = Field(default=600.0, gt=0, le=3600)
+    docling_document_timeout_seconds: float = Field(default=540.0, gt=0, le=3540)
+    docling_memory_mb: int = Field(default=8192, ge=1024, le=32768)
+    docling_max_output_bytes: int = Field(
+        default=256 * 1024 * 1024, ge=1024 * 1024
+    )
+    docling_short_document_full_scan_pages: int = Field(default=6, ge=0, le=50)
+    docling_neighbor_pages: int = Field(default=1, ge=0, le=2)
+    docling_max_routed_pages: int = Field(default=100, ge=1, le=1000)
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     remote_processing_enabled: bool = False
     extraction_provider_location: ProviderLocation = "local"
@@ -74,12 +92,24 @@ class Settings(BaseSettings):
     coverage_synthesis_limit: int = Field(default=10, ge=1, le=50)
     coverage_evidence_chars: int = Field(default=2400, ge=400, le=12000)
     extraction_unit_max_chars: int = Field(default=12000, ge=1000, le=100000)
+    extraction_evidence_batch_size: int = Field(default=16, ge=1, le=100)
 
     @model_validator(mode="after")
     def lease_outlasts_parser_request(self) -> "Settings":
         if self.worker_lease_seconds <= self.grobid_timeout_seconds + 15:
             raise ValueError(
                 "worker_lease_seconds must exceed grobid_timeout_seconds by more than 15 seconds"
+            )
+        if self.docling_enabled and self.worker_lease_seconds <= self.docling_timeout_seconds + 15:
+            raise ValueError(
+                "worker_lease_seconds must exceed docling_timeout_seconds by more than 15 seconds when Docling is enabled"
+            )
+        if (
+            self.docling_enabled
+            and self.docling_document_timeout_seconds >= self.docling_timeout_seconds
+        ):
+            raise ValueError(
+                "docling_document_timeout_seconds must be shorter than docling_timeout_seconds"
             )
         return self
 

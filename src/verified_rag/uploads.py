@@ -10,12 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Sequence
 
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
-
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
+from verified_rag.isolated_process import IsolationError, run_isolated_python
 
 
 PDF_MIME_TYPES = {"application/pdf", "application/x-pdf", "application/octet-stream"}
@@ -42,6 +40,10 @@ class InvalidPdf(UploadError):
 class PdfPageLimitExceeded(UploadError):
     code = "pdf_page_limit_exceeded"
     http_status = 413
+
+
+class PdfInspectionFailed(UploadError):
+    code = "pdf_inspection_failed"
 
 
 class DuplicateDocument(UploadError):
@@ -229,21 +231,40 @@ class UploadService:
 
     def _validate_pdf_structure(self, path: Path) -> int:
         try:
-            reader = PdfReader(path, strict=False)
-            if reader.is_encrypted:
-                raise InvalidPdf("Encrypted PDFs are not supported in the ingestion pipeline yet.")
-            page_count = len(reader.pages)
-        except InvalidPdf:
-            raise
-        except (PdfReadError, OSError, ValueError) as exc:
-            raise InvalidPdf(f"The PDF structure could not be read: {exc}") from exc
-        if page_count < 1:
-            raise InvalidPdf("The PDF contains no pages.")
-        if page_count > self.settings.max_pdf_pages:
-            raise PdfPageLimitExceeded(
-                f"PDF has {page_count} pages; the configured limit is {self.settings.max_pdf_pages}."
+            result = run_isolated_python(
+                Path(__file__).with_name("pdf_probe.py"),
+                [str(path.resolve()), str(self.settings.max_pdf_pages)],
+                timeout_seconds=self.settings.pdf_probe_timeout_seconds,
+                memory_bytes=self.settings.pdf_probe_memory_mb * 1024 * 1024,
+                max_output_bytes=self.settings.pdf_probe_max_output_bytes,
             )
-        return page_count
+        except IsolationError as exc:
+            raise PdfInspectionFailed(
+                f"The PDF could not be inspected safely: {exc}"
+            ) from exc
+        try:
+            payload = json.loads(result.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise PdfInspectionFailed(
+                "The isolated PDF inspector returned an invalid response."
+            ) from exc
+        if not isinstance(payload, dict):
+            raise PdfInspectionFailed(
+                "The isolated PDF inspector returned an invalid response."
+            )
+        if payload.get("ok") is True and result.returncode == 0:
+            page_count = payload.get("page_count")
+            if isinstance(page_count, int) and page_count > 0:
+                return page_count
+            raise PdfInspectionFailed(
+                "The isolated PDF inspector omitted the page count."
+            )
+        message = str(payload.get("message") or "The PDF structure could not be read.")
+        if payload.get("code") == "page_limit":
+            raise PdfPageLimitExceeded(message)
+        if payload.get("code") in {"encrypted", "invalid_structure", "no_pages"}:
+            raise InvalidPdf(message)
+        raise PdfInspectionFailed(message)
 
     @staticmethod
     def _find_exact_duplicate(connection: sqlite3.Connection, source_sha256: str):

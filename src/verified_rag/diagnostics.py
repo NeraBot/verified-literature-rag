@@ -47,6 +47,42 @@ ERROR_GUIDES: dict[str, dict[str, object]] = {
             "Try a text-based copy of the paper rather than a damaged or scan-only PDF.",
         ],
     },
+    "docling_unavailable": {
+        "title": "The local table and formula parser is unavailable",
+        "summary": (
+            "Docling did not complete inside its isolated local process. The run was "
+            "not partially committed and can be retried from its durable checkpoint."
+        ),
+        "steps": [
+            "Confirm the project layout extra is installed in the worker environment.",
+            "Check available memory and the Docling timeout, then retry the run.",
+            "Disable Docling to use the GROBID-only fallback if specialist extraction is not required.",
+        ],
+    },
+    "docling_rejected": {
+        "title": "The table and formula output failed validation",
+        "summary": (
+            "Docling completed, but its structured output or page coordinates did not "
+            "meet the immutable evidence contract. Nothing from that parse was activated."
+        ),
+        "steps": [
+            "Confirm Docling 2.114.0 is installed through the pinned layout extra.",
+            "Try a clean text-based copy of the PDF.",
+            "Do not bypass the coordinate or structured-output validation.",
+        ],
+    },
+    "specialist_routing_rejected": {
+        "title": "Too many pages require specialist layout processing",
+        "summary": (
+            "The conservative table, formula, and figure router selected more pages "
+            "than the configured local safety limit. The PDF was not partially parsed."
+        ),
+        "steps": [
+            "Inspect whether the PDF is primarily figures, scans, or unusually sparse text.",
+            "Raise VRAG_DOCLING_MAX_ROUTED_PAGES only when the laptop has sufficient time and memory.",
+            "Disable Docling to use the GROBID-only path when specialist content is not needed.",
+        ],
+    },
     "source_anchor_failure": {
         "title": "Parsed text could not be anchored to the source pages",
         "summary": "The parser output did not retain enough page-location evidence for verification.",

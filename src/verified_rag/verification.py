@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass, replace
@@ -12,10 +13,12 @@ from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.extraction import (
     DOCUMENT_BOUNDARY,
+    EvidenceSource,
     load_evidence_sources,
     normalize_evidence_text,
 )
 from verified_rag.ids import new_id
+from verified_rag.numeric_validation import verify_numeric_value
 from verified_rag.providers import ProviderPolicyError, model_endpoint
 from verified_rag.worker import (
     PermanentStepFailure,
@@ -25,13 +28,127 @@ from verified_rag.worker import (
 )
 
 
+VERIFICATION_RUBRIC = (
+    "Use these labels literally. faithfulness=clean when the statement is directly stated "
+    "or fully entailed by the evidence; qualified when it is supported but needs a material "
+    "non-fatal qualification; contradicted only when the source conflicts with it; and "
+    "insufficient_evidence only when the source does not establish it. context=clean when "
+    "the statement preserves the source's subject, population, conditions, comparison, and "
+    "scope; qualified when a missing context detail changes interpretation without making the "
+    "statement false; contradicted only when context materially reverses or changes the claim; "
+    "and insufficient_evidence only when the supplied context cannot decide. hedge=clean when "
+    "material hedging is preserved in either the statement text or the hedges field, qualified "
+    "for a minor hedge issue, missing when a material "
+    "hedge was omitted, and not_applicable when neither statement nor source is hedged. An exact "
+    "or meaning-preserving quotation should normally be clean/clean, even when it describes the "
+    "paper's aim or method. Parsed academic text may split one sentence across adjacent chunks "
+    "or place a table caption immediately after its table values; treat labeled adjacent chunks "
+    "as continuous source order when they complete the selected evidence. The reason must agree "
+    "with the labels: never choose contradicted or "
+    "insufficient_evidence while saying the target is directly stated, quoted, or fully supported."
+)
+
+
+_VERIFICATION_CONTEXT_MAX_CHARS = 12_000
+_VERIFICATION_NEIGHBOR_MAX_CHARS = 2_000
+
+
+def _verification_context(
+    selected: EvidenceSource,
+    sources: dict[str, EvidenceSource],
+) -> str:
+    """Return bounded immutable context without changing the selected evidence source."""
+    if selected.source_kind != "text":
+        return selected.text[:_VERIFICATION_CONTEXT_MAX_CHARS]
+
+    text_sources = sorted(
+        (source for source in sources.values() if source.source_kind == "text"),
+        key=lambda source: (source.source_ordinal, source.source_id),
+    )
+    try:
+        selected_index = next(
+            index
+            for index, source in enumerate(text_sources)
+            if source.source_id == selected.source_id
+        )
+    except StopIteration:
+        return selected.text[:_VERIFICATION_CONTEXT_MAX_CHARS]
+
+    sections: list[str] = []
+    if selected_index > 0:
+        preceding = text_sources[selected_index - 1].text
+        sections.append(
+            "[PRECEDING IMMUTABLE CHUNK]\n"
+            + preceding[-_VERIFICATION_NEIGHBOR_MAX_CHARS:]
+        )
+    sections.append("[SELECTED IMMUTABLE SOURCE]\n" + selected.text)
+    if selected_index + 1 < len(text_sources):
+        following = text_sources[selected_index + 1].text
+        sections.append(
+            "[FOLLOWING IMMUTABLE CHUNK]\n"
+            + following[:_VERIFICATION_NEIGHBOR_MAX_CHARS]
+        )
+    context = "\n\n".join(sections)
+    if len(context) <= _VERIFICATION_CONTEXT_MAX_CHARS:
+        return context
+
+    # The selected source has priority. Neighbors are context only and may be trimmed.
+    selected_section = "[SELECTED IMMUTABLE SOURCE]\n" + selected.text
+    if len(selected_section) >= _VERIFICATION_CONTEXT_MAX_CHARS:
+        return selected_section[:_VERIFICATION_CONTEXT_MAX_CHARS]
+    remaining = _VERIFICATION_CONTEXT_MAX_CHARS - len(selected_section) - 4
+    before_budget = remaining // 2
+    after_budget = remaining - before_budget
+    bounded: list[str] = []
+    if selected_index > 0 and before_budget > 0:
+        preceding = text_sources[selected_index - 1].text
+        bounded.append("[PRECEDING CHUNK TAIL]\n" + preceding[-before_budget:])
+    bounded.append(selected_section)
+    if selected_index + 1 < len(text_sources) and after_budget > 0:
+        following = text_sources[selected_index + 1].text
+        bounded.append("[FOLLOWING CHUNK HEAD]\n" + following[:after_budget])
+    return "\n\n".join(bounded)[:_VERIFICATION_CONTEXT_MAX_CHARS]
+
+
 class VerificationDecision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    faithfulness: Literal["clean", "qualified", "contradicted", "insufficient_evidence"]
-    context: Literal["clean", "qualified", "contradicted", "insufficient_evidence"]
-    hedge: Literal["clean", "qualified", "missing", "not_applicable"]
-    reason: str = Field(default="", max_length=800)
+    faithfulness: Literal[
+        "clean", "qualified", "contradicted", "insufficient_evidence"
+    ] = Field(
+        description=(
+            "Whether the statement itself is supported: clean=directly stated or fully "
+            "entailed; qualified=supported with a material non-fatal qualification; "
+            "contradicted=the source conflicts; insufficient_evidence=the source does not "
+            "establish it."
+        )
+    )
+    context: Literal["clean", "qualified", "contradicted", "insufficient_evidence"] = (
+        Field(
+            description=(
+                "Whether subject, population, conditions, comparison, and scope are preserved: "
+                "clean=preserved; qualified=a material non-fatal detail is missing; "
+                "contradicted=context reverses or materially changes the claim; "
+                "insufficient_evidence=the supplied context cannot decide."
+            )
+        )
+    )
+    hedge: Literal["clean", "qualified", "missing", "not_applicable"] = Field(
+        description=(
+            "Whether uncertainty language is preserved: clean=material hedges preserved in "
+            "the statement text or hedges field; "
+            "qualified=minor hedge issue; missing=material hedge omitted; "
+            "not_applicable=no hedge is present or needed."
+        )
+    )
+    reason: str = Field(
+        min_length=1,
+        max_length=240,
+        description=(
+            "One concise sentence consistent with the labels. Use exactly 'Directly supported.' "
+            "when faithfulness and context are clean and no material hedge is missing."
+        ),
+    )
 
     @property
     def final_status(self) -> Literal["verified", "qualified", "failed"]:
@@ -79,6 +196,90 @@ class VerificationBlocked(PermanentStepFailure):
     code = "verification_blocked"
 
 
+class VerificationRetryError(ValueError):
+    pass
+
+
+def requeue_failed_verification(database: Database, run_id: str) -> dict[str, object]:
+    """Retry I3 against the same claims and spans while retaining prior decisions."""
+
+    now = utc_now()
+    with database.connection() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            run = connection.execute(
+                "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+            if run is None:
+                raise VerificationRetryError("Run not found")
+            if run["status"] != "failed" or run["current_step"] != "I3_verify":
+                raise VerificationRetryError(
+                    "Only a run blocked at verification can retry verification."
+                )
+            failed_count = connection.execute(
+                """
+                SELECT
+                  (SELECT count(*) FROM claims c JOIN extractions e
+                    ON e.extraction_id = c.extraction_id
+                    WHERE e.run_id = ? AND c.verification_status = 'failed')
+                  +
+                  (SELECT count(*) FROM study_attributes a JOIN extractions e
+                    ON e.extraction_id = a.extraction_id
+                    WHERE e.run_id = ? AND a.verification_status = 'failed')
+                """,
+                (run_id, run_id),
+            ).fetchone()[0]
+            if failed_count == 0:
+                raise VerificationRetryError(
+                    "No failed verification fields are available to retry."
+                )
+            connection.execute(
+                """
+                UPDATE pipeline_runs SET status = 'queued', retry_count = 0,
+                  error_code = NULL, error_message = NULL, finished_at = NULL,
+                  lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                WHERE run_id = ?
+                """,
+                (now, run_id),
+            )
+            connection.execute(
+                "DELETE FROM verification_batch_checkpoints WHERE run_id = ?",
+                (run_id,),
+            )
+            connection.execute(
+                """
+                INSERT INTO pipeline_run_events (
+                  event_id, run_id, event_type, from_status, to_status,
+                  details_json, created_at
+                ) VALUES (?, ?, 'requeued', 'failed', 'queued', ?, ?)
+                """,
+                (
+                    new_id("event"),
+                    run_id,
+                    canonical_json(
+                        {
+                            "step": "I3_verify",
+                            "failed_fields": failed_count,
+                            "reused_extraction": True,
+                        }
+                    ),
+                    now,
+                ),
+            )
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+    return {
+        "run_id": run_id,
+        "status": "queued",
+        "current_step": "I3_verify",
+        "failed_fields": failed_count,
+        "reused_extraction": True,
+    }
+
+
 class OpenAICompatibleVerificationProvider:
     def __init__(
         self,
@@ -108,9 +309,11 @@ class OpenAICompatibleVerificationProvider:
         prompt = (
             f"Verify this {target_type} against the verbatim evidence and surrounding source. "
             "Check subject, value, metric, unit, scope, nearby qualifications, table headers, "
-            "and whether material hedges were captured. Do not infer support. Give one direct, "
+            "and whether material hedges were captured. Do not infer support. "
+            f"{VERIFICATION_RUBRIC} Give one direct, "
             "complete reason sentence under 240 characters. State only the decisive mismatch or "
-            "qualification; do not restate the full claim or evidence.\n"
+            "qualification; do not restate the full claim or evidence. When the target is clean, "
+            "use exactly: Directly supported.\n"
             + canonical_json(
                 {"statement": statement, "hedges": hedges, "evidence": evidence}
             )
@@ -199,8 +402,10 @@ class OpenAICompatibleVerificationProvider:
         prompt = (
             "Verify every target independently against only its verbatim evidence and surrounding "
             "source. Check subject, value, metric, unit, scope, qualifications, table headers, "
-            "and hedges. Do not infer support. Return exactly one concise decision per target_key; "
-            "each reason must be one direct sentence under 240 characters.\n"
+            "and hedges. Do not infer support. "
+            f"{VERIFICATION_RUBRIC} Return exactly one concise decision per target_key; "
+            "each reason must be one direct sentence under 240 characters. For every clean target, "
+            "use exactly: Directly supported.\n"
             + canonical_json(
                 {
                     "targets": [
@@ -377,6 +582,12 @@ class I3VerifyHandler:
                         extraction_id=extraction["extraction_id"],
                         statement=row["claim_text"],
                         hedges=row["hedges"],
+                        structured_value=(
+                            json.loads(row["value_json"])
+                            if row["value_json"] is not None
+                            else None
+                        ),
+                        unit=row["unit"],
                         spans=spans,
                         sources=sources,
                         attempt=attempt,
@@ -400,6 +611,8 @@ class I3VerifyHandler:
                         extraction_id=extraction["extraction_id"],
                         statement=f"{row['name']}: {row['value_json']}",
                         hedges="",
+                        structured_value=json.loads(row["value_json"]),
+                        unit=None,
                         spans=[span] if span is not None else [],
                         sources=sources,
                         attempt=attempt,
@@ -409,21 +622,48 @@ class I3VerifyHandler:
                     model_write_positions.append(len(writes) - 1)
 
             if deferred:
-                decisions = batch_method(deferred.requests)
-                if len(decisions) != len(model_write_positions):
-                    raise VerificationRejected(
-                        "Verification provider returned an incomplete decision batch."
-                    )
-                for position, decision in zip(
-                    model_write_positions, decisions, strict=True
+                batch_size = self.settings.verification_batch_size
+                batch_specs = []
+                for start in range(0, len(deferred.requests), batch_size):
+                    positions = model_write_positions[start : start + batch_size]
+                    requests = deferred.requests[start : start + batch_size]
+                    target_ids = [writes[position].target_id for position in positions]
+                    batch_key = hashlib.sha256(
+                        canonical_json(target_ids).encode("utf-8")
+                    ).hexdigest()
+                    batch_specs.append((batch_key, positions, requests, target_ids))
+                self._prepare_batch_checkpoints(claim.run_id, batch_specs)
+                for ordinal, (batch_key, positions, requests, _target_ids) in enumerate(
+                    batch_specs
                 ):
-                    writes[position] = replace(
-                        writes[position],
-                        faithfulness_status=decision.faithfulness,
-                        context_status=decision.context,
-                        hedge_status=decision.hedge,
-                        verdict=decision.final_status,
-                        reason=decision.reason,
+                    decisions = self._load_completed_batch(claim.run_id, batch_key)
+                    if decisions is None:
+                        if self._cancel_requested(claim.run_id):
+                            raise VerificationRejected(
+                                "Verification cancelled at a batch checkpoint."
+                            )
+                        self._mark_batch_running(claim.run_id, batch_key)
+                        try:
+                            decisions = batch_method(requests)
+                            if len(decisions) != len(positions):
+                                raise VerificationRejected(
+                                    "Verification provider returned an incomplete decision batch."
+                                )
+                            self._complete_batch(claim.run_id, batch_key, decisions)
+                        except Exception as exc:
+                            self._fail_batch(claim.run_id, batch_key, exc)
+                            raise
+                    for position, decision in zip(positions, decisions, strict=True):
+                        writes[position] = replace(
+                            writes[position],
+                            faithfulness_status=decision.faithfulness,
+                            context_status=decision.context,
+                            hedge_status=decision.hedge,
+                            verdict=decision.final_status,
+                            reason=decision.reason,
+                        )
+                    self._update_batch_progress(
+                        claim.run_id, ordinal + 1, len(batch_specs)
                     )
 
         created_at = utc_now()
@@ -498,6 +738,139 @@ class I3VerifyHandler:
             persist=persist,
         )
 
+    def _prepare_batch_checkpoints(
+        self,
+        run_id: str,
+        batch_specs: list[tuple[str, list[int], list[dict[str, object]], list[str]]],
+    ) -> None:
+        now = utc_now()
+        with self.database.connection() as connection, connection:
+            for ordinal, (batch_key, _positions, _requests, target_ids) in enumerate(
+                batch_specs
+            ):
+                existing = connection.execute(
+                    """
+                    SELECT batch_key, target_ids_json FROM verification_batch_checkpoints
+                    WHERE run_id = ? AND batch_key = ?
+                    """,
+                    (run_id, batch_key),
+                ).fetchone()
+                encoded_targets = canonical_json(target_ids)
+                if existing is not None:
+                    if existing["target_ids_json"] != encoded_targets:
+                        raise VerificationRejected(
+                            "Verification targets changed after checkpoint creation."
+                        )
+                    continue
+                ordinal_owner = connection.execute(
+                    """
+                    SELECT batch_key FROM verification_batch_checkpoints
+                    WHERE run_id = ? AND ordinal = ?
+                    """,
+                    (run_id, ordinal),
+                ).fetchone()
+                if ordinal_owner is not None:
+                    raise VerificationRejected(
+                        "Verification batch layout changed after checkpoint creation."
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO verification_batch_checkpoints (
+                      run_id, batch_key, ordinal, target_ids_json, status,
+                      attempt_count, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                    """,
+                    (run_id, batch_key, ordinal, encoded_targets, now, now),
+                )
+
+    def _load_completed_batch(
+        self, run_id: str, batch_key: str
+    ) -> list[VerificationDecision] | None:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT status, decisions_json FROM verification_batch_checkpoints
+                WHERE run_id = ? AND batch_key = ?
+                """,
+                (run_id, batch_key),
+            ).fetchone()
+        if row is None or row["status"] != "completed":
+            return None
+        try:
+            payload = json.loads(row["decisions_json"])
+            return [VerificationDecision.model_validate(item) for item in payload]
+        except (TypeError, ValueError) as exc:
+            raise VerificationRejected(
+                "A completed verification checkpoint is invalid."
+            ) from exc
+
+    def _mark_batch_running(self, run_id: str, batch_key: str) -> None:
+        now = utc_now()
+        with self.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE verification_batch_checkpoints
+                SET status = 'running', attempt_count = attempt_count + 1,
+                  error_code = NULL, error_message = NULL, updated_at = ?
+                WHERE run_id = ? AND batch_key = ? AND status != 'completed'
+                """,
+                (now, run_id, batch_key),
+            )
+
+    def _complete_batch(
+        self,
+        run_id: str,
+        batch_key: str,
+        decisions: list[VerificationDecision],
+    ) -> None:
+        now = utc_now()
+        payload = canonical_json([decision.model_dump() for decision in decisions])
+        with self.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE verification_batch_checkpoints
+                SET status = 'completed', decisions_json = ?, error_code = NULL,
+                  error_message = NULL, updated_at = ?, completed_at = ?
+                WHERE run_id = ? AND batch_key = ?
+                """,
+                (payload, now, now, run_id, batch_key),
+            )
+
+    def _fail_batch(self, run_id: str, batch_key: str, error: Exception) -> None:
+        now = utc_now()
+        error_code = getattr(error, "code", error.__class__.__name__)
+        with self.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE verification_batch_checkpoints
+                SET status = 'failed', error_code = ?, error_message = ?, updated_at = ?
+                WHERE run_id = ? AND batch_key = ?
+                """,
+                (str(error_code), str(error), now, run_id, batch_key),
+            )
+
+    def _update_batch_progress(self, run_id: str, completed: int, total: int) -> None:
+        with self.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE pipeline_steps SET progress_current = ?, progress_total = ?
+                WHERE rowid = (
+                  SELECT rowid FROM pipeline_steps
+                  WHERE run_id = ? AND step_name = 'I3_verify' AND status = 'running'
+                  ORDER BY attempt DESC LIMIT 1
+                )
+                """,
+                (completed, total, run_id),
+            )
+
+    def _cancel_requested(self, run_id: str) -> bool:
+        with self.database.connection() as connection:
+            row = connection.execute(
+                "SELECT cancel_requested FROM pipeline_runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return bool(row and row["cancel_requested"])
+
     @staticmethod
     def _next_attempt(
         connection: sqlite3.Connection, target_type: str, target_id: str
@@ -519,23 +892,44 @@ class I3VerifyHandler:
         extraction_id: str,
         statement: str,
         hedges: str,
+        structured_value: object,
+        unit: str | None,
         spans: list[sqlite3.Row],
-        sources: dict[str, object],
+        sources: dict[str, EvidenceSource],
         attempt: int,
     ) -> VerificationWrite:
         evidence: list[dict[str, object]] = []
-        existence_ok = bool(spans)
-        anchoring_ok = bool(spans)
+
+        def evidence_role(span: sqlite3.Row) -> str:
+            # Study attributes reference a span directly, so they have no
+            # claim_evidence row; that direct span is supporting by definition.
+            return (
+                str(span["evidence_role"])
+                if "evidence_role" in span.keys()
+                else "supports"
+            )
+
+        supporting_spans = [
+            span for span in spans if evidence_role(span) in {"supports", "qualifies"}
+        ]
+        existence_ok = bool(supporting_spans)
+        verbatim_ok = bool(supporting_spans)
+        anchoring_ok = bool(supporting_spans)
         for span in spans:
             source = sources.get(span["source_locator_id"])
+            role = evidence_role(span)
+            supporting = role in {"supports", "qualifies"}
             if source is None:
-                existence_ok = False
-                anchoring_ok = False
+                if supporting:
+                    existence_ok = False
+                    anchoring_ok = False
                 continue
             quote_exists = normalize_evidence_text(
                 span["quote_text"]
             ) in normalize_evidence_text(source.text)
-            existence_ok = existence_ok and quote_exists
+            if supporting:
+                verbatim_ok = verbatim_ok and quote_exists
+                existence_ok = existence_ok and quote_exists
             try:
                 boxes = json.loads(span["bbox_json"])
             except (TypeError, json.JSONDecodeError):
@@ -545,12 +939,14 @@ class I3VerifyHandler:
                 and int(box.get("page", 0)) <= span["page_end"]
                 for box in boxes
             )
-            anchoring_ok = anchoring_ok and span_anchored
+            if supporting:
+                anchoring_ok = anchoring_ok and span_anchored
             evidence.append(
                 {
                     "span_id": span["span_id"],
                     "quote": span["quote_text"],
-                    "surrounding_source": source.text,
+                    "evidence_role": role,
+                    "surrounding_source": _verification_context(source, sources),
                     "page_start": span["page_start"],
                     "page_end": span["page_end"],
                     "section": span["section"],
@@ -560,6 +956,16 @@ class I3VerifyHandler:
                     else None,
                 }
             )
+        numeric_report = verify_numeric_value(
+            structured_value,
+            (
+                str(span["quote_text"])
+                for span in supporting_spans
+            ),
+            unit=unit,
+        )
+        numeric_ok = numeric_report.passed
+        existence_ok = existence_ok and numeric_ok
         if existence_ok and anchoring_ok:
             decision = provider.verify(
                 target_type=target_type,
@@ -579,7 +985,18 @@ class I3VerifyHandler:
             hedge = "not_checked"
             failures = []
             if not existence_ok:
-                failures.append("verbatim evidence does not exist in its parsed source")
+                if not supporting_spans:
+                    failures.append(
+                        "claim has no evidence with a supporting or qualifying role"
+                    )
+                elif not verbatim_ok:
+                    failures.append(
+                        "verbatim supporting evidence does not exist in its parsed source"
+                    )
+                if not numeric_ok:
+                    failures.append(
+                        "one or more structured numeric values do not occur in the cited supporting evidence"
+                    )
             if not anchoring_ok:
                 failures.append("evidence lacks a valid original-page anchor")
             reason = "; ".join(failures)
@@ -587,7 +1004,11 @@ class I3VerifyHandler:
             target_type=target_type,
             target_id=target_id,
             extraction_id=extraction_id,
-            span_id=spans[0]["span_id"] if spans else None,
+            span_id=(
+                supporting_spans[0]["span_id"]
+                if supporting_spans
+                else (spans[0]["span_id"] if spans else None)
+            ),
             attempt=attempt,
             existence_ok=existence_ok,
             anchoring_ok=anchoring_ok,
@@ -596,5 +1017,8 @@ class I3VerifyHandler:
             hedge_status=hedge,
             verdict=verdict,
             reason=reason,
-            details={"evidence_count": len(evidence)},
+            details={
+                "evidence_count": len(evidence),
+                "numeric_validation": numeric_report.as_dict(),
+            },
         )

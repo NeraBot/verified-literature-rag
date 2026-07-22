@@ -378,3 +378,109 @@ to repair missing evidence or decide deterministic provenance facts.
 must retain an independent verdict and durable verification record. A missing,
 duplicate or unknown batch decision rejects the batch; it cannot silently default
 to verified.
+
+## ADR-024 — Multi-parser outputs are immutable components of a parse bundle
+
+**Decision:** A `document_parses` row identifies one immutable, internally
+consistent parse bundle. Each structure, layout, table, formula, OCR, render or
+Markdown producer is recorded as a versioned `parser_component` with a configuration
+snapshot and output hash. Detected page regions and their structured extractions are
+immutable records in the canonical `pdf_units_top_left` coordinate system. A newer
+parser or model always creates a new parse bundle; it never updates the text,
+structure, coordinates or hashes of an older bundle.
+
+Reviewed evidence remains pinned to the exact parse against which it was reviewed.
+A decision may carry forward only when a versioned deterministic equivalence policy
+records an `exact` or `normalized_equivalent` result. Material changes and ambiguous
+comparisons require re-verification. The original PDF page remains the human evidence
+authority; Markdown and other projections are rebuildable machine-facing artifacts.
+
+**Why:** GROBID is strong for scholarly structure while layout-aware parsers are
+needed for tables and mathematics. Combining them must not let a later parser upgrade
+silently change an accepted claim's proof. Immutable components permit selective
+processing on modest hardware while preserving a reconstruction trail for every
+claim, source region and review decision.
+
+**Later compatibility:** GROBID remains the primary prose, metadata and bibliography
+component; Docling may become the primary table/formula component. Parser precedence
+does not override a material disagreement. Coordinates from pixels or another origin
+must be normalized before persistence. Historical component outputs and equivalence
+decisions remain queryable even after a newer parse becomes active.
+
+## ADR-025 — Structured numbers must exist in exact supporting evidence
+
+**Decision:** Before contextual model verification, every numeric atom in a claim or
+study attribute's structured value is deterministically matched against its exact
+supporting or qualifying quotation. Formatting-only equivalence such as thousands
+separators or decimal precision is recorded explicitly. Missing values, comparison
+operators or percent markers fail deterministic verification and never reach the
+verification model. Unit presence is recorded now and becomes blocking only after
+layout-aware header and footnote context is available.
+
+**Why:** A model can return valid JSON containing a plausible but invented statistic.
+Schema validation proves shape, not provenance. Matching locally against the selected
+immutable evidence prevents this class of numeric poisoning without spending model
+tokens or weakening the evidence boundary.
+
+**Later compatibility:** Table-aware validation will bind values to row and column
+headers, units, captions and footnotes rather than searching a whole page. Formula
+validation will use a separate symbol-preserving policy; it must not treat ordinary
+numeric equivalence as proof that two equations are equivalent.
+
+## ADR-026 — Docling is an optional specialist, not evidence authority
+
+**Decision:** Docling 2.114.0 is an exact-pinned optional dependency and remains
+disabled by default. When enabled, it runs locally in a constrained subprocess with
+remote services and external plugins disabled. Its raw JSON, table structures,
+formula strings and machine-facing Markdown are hashed immutable parser components.
+Coordinates are converted into `pdf_units_top_left` and validated against the page
+map established for the same PDF parse. GROBID remains authoritative for scholarly
+prose and bibliography; Docling is preferred for structured tables and formulas.
+
+Overlapping GROBID and Docling tables are reconciled deterministically. Exact or
+normalization-only agreement permits the Docling structure into extraction. A
+material disagreement is retained as two immutable alternatives plus a
+`parser_reconciliations` decision, but the specialist table is marked failed so I2
+cannot extract claims from it. A non-overlapping, structurally valid Docling table
+is admitted with an `insufficient` cross-parser status because absence from GROBID
+is not itself a contradiction. Formula regions are stored now but do not yet become
+claim evidence until a symbol-aware verification policy is implemented.
+
+**Why:** Layout-aware extraction improves numeric, header and mathematical fidelity,
+but parser precedence cannot silently replace the evidence a reviewer sees. Keeping
+both candidates and blocking material conflicts protects auditability without
+discarding specialist output or forcing every laptop to install a large model stack.
+
+**Later compatibility:** The raw PDF page remains the human source of truth and the
+Markdown projection remains hidden processing state. A review UI may resolve stored
+parser conflicts, but a resolution must create an auditable decision rather than
+mutate either candidate. Docling upgrades require a new parse bundle and explicit
+equivalence checks before reviewed evidence can carry forward.
+
+## ADR-027 — Specialist parsing uses conservative original-page routing
+
+**Decision:** GROBID always performs the whole-document scholarly structure pass.
+Docling receives only original-PDF page ranges selected by a deterministic,
+versioned router. Primary signals are GROBID tables, formulas, figures and charts;
+secondary recall signals include table/figure/equation captions, mathematical text,
+sparse pages inside the body, and configurable adjacent pages. Short papers may be
+fully scanned because their bounded cost is preferable to missing specialist
+content. A configured maximum rejects excessive routing rather than silently
+truncating it. The selected pages and reasons are stored in the immutable page map
+and Docling component configuration.
+
+Docling processes source page ranges directly—no cropped or rewritten PDF becomes
+evidence. Tables and formulas retain their original page coordinates. Pictures and
+charts are stored as inspectable regions, but graph pixels are not converted into
+claim-level numeric data. A graph value requires textual support or a future
+plot-aware verification policy.
+
+**Why:** Whole-document Docling materially increases memory and latency on weaker
+laptops, while tight region crops can remove captions, units, footnotes and continued
+table context. Conservative page routing preserves recall and original coordinates
+without paying the specialist cost on every page.
+
+**Later compatibility:** Routing policy changes are configuration changes and create
+a new parse bundle. Hardware modes may tune the page cap and adjacency but cannot
+silently omit a signaled page. A future lightweight layout detector may add routing
+signals; GROBID must not become the sole detector for specialist content.

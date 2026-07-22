@@ -1,0 +1,482 @@
+from __future__ import annotations
+
+import json
+from io import BytesIO
+from pathlib import Path
+
+import pytest
+from conftest import make_pdf
+from test_parsing import VALID_TEI, grobid_transport
+from verified_rag.config import Settings
+from verified_rag.db import Database
+from verified_rag.docling import (
+    DoclingClient,
+    DoclingRejected,
+    parse_docling_envelope,
+    reconcile_tables,
+)
+from verified_rag.extraction import load_evidence_sources
+from verified_rag.isolated_process import IsolatedResult
+from verified_rag.docling_worker import _contiguous_ranges
+from verified_rag.parsing import GrobidClient, I1ParseHandler, PageSurface
+from verified_rag.uploads import UploadService
+from verified_rag.worker import PipelineWorker, WorkerRepository
+
+
+def _envelope(*, value: str = "0.95") -> bytes:
+    return json.dumps(
+        {
+            "parser_name": "docling",
+            "parser_version": "2.114.0",
+            "segments": [{
+                "page_start": 1,
+                "page_end": 1,
+                "document": {
+                "groups": [],
+                "pictures": [],
+                "texts": [
+                    {
+                        "self_ref": "#/texts/0",
+                        "label": "caption",
+                        "text": "Primary results",
+                        "prov": [],
+                    },
+                    {
+                        "self_ref": "#/texts/1",
+                        "label": "formula",
+                        "text": "x^2 + y^2 = z^2",
+                        "prov": [
+                            {
+                                "page_no": 1,
+                                "bbox": {
+                                    "l": 60,
+                                    "t": 500,
+                                    "r": 200,
+                                    "b": 480,
+                                    "coord_origin": "BOTTOMLEFT",
+                                },
+                            }
+                        ],
+                    },
+                ],
+                "tables": [
+                    {
+                        "self_ref": "#/tables/0",
+                        "captions": [{"$ref": "#/texts/0"}],
+                        "prov": [
+                            {
+                                "page_no": 1,
+                                "bbox": {
+                                    "l": 50,
+                                    "t": 200,
+                                    "r": 450,
+                                    "b": 320,
+                                    "coord_origin": "TOPLEFT",
+                                },
+                            }
+                        ],
+                        "data": {
+                            "table_cells": [
+                                {
+                                    "start_row_offset_idx": 0,
+                                    "end_row_offset_idx": 1,
+                                    "start_col_offset_idx": 0,
+                                    "end_col_offset_idx": 1,
+                                    "text": "Accuracy",
+                                },
+                                {
+                                    "start_row_offset_idx": 0,
+                                    "end_row_offset_idx": 1,
+                                    "start_col_offset_idx": 1,
+                                    "end_col_offset_idx": 2,
+                                    "text": value,
+                                },
+                            ]
+                        },
+                    }
+                ],
+                },
+                "markdown": f"| Accuracy | {value} |",
+            }],
+        }
+    ).encode()
+
+
+def _document(payload: dict) -> dict:
+    return payload["segments"][0]["document"]
+
+
+def _add_picture(payload: dict) -> None:
+    _document(payload)["pictures"] = [
+        {
+            "self_ref": "#/pictures/0",
+            "label": "chart",
+            "captions": [{"$ref": "#/texts/0"}],
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 40,
+                        "t": 350,
+                        "r": 500,
+                        "b": 650,
+                        "coord_origin": "TOPLEFT",
+                    },
+                }
+            ],
+        }
+    ]
+
+
+def test_docling_adapter_preserves_tables_formulas_and_pdf_coordinates() -> None:
+    parsed = parse_docling_envelope(
+        _envelope(), [PageSurface(page=1, width=612, height=792)]
+    )
+
+    assert parsed.parser_version == "2.114.0"
+    assert parsed.tables[0].caption == "Primary results"
+    assert parsed.tables[0].linearized_text == "Accuracy | 0.95"
+    assert parsed.tables[0].boxes[0].model_dump() == {
+        "page": 1,
+        "x": 50.0,
+        "y": 200.0,
+        "width": 400.0,
+        "height": 120.0,
+    }
+    assert parsed.formulas[0].latex == "x^2 + y^2 = z^2"
+    assert parsed.formulas[0].boxes[0].y == 292.0
+    assert parsed.routed_pages == [1]
+
+
+def test_docling_adapter_preserves_figures_and_noncontiguous_source_ranges() -> None:
+    payload = json.loads(_envelope())
+    _add_picture(payload)
+    payload["segments"].append(
+        {
+            "page_start": 3,
+            "page_end": 3,
+            "document": {"groups": [], "pictures": [], "texts": [], "tables": []},
+            "markdown": "Page three",
+        }
+    )
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [
+            PageSurface(page=1, width=612, height=792),
+            PageSurface(page=2, width=612, height=792),
+            PageSurface(page=3, width=612, height=792),
+        ],
+    )
+
+    assert parsed.figures[0].kind == "chart"
+    assert parsed.figures[0].caption == "Primary results"
+    assert parsed.routed_pages == [1, 3]
+    assert "source pages 3-3" in parsed.markdown
+    assert _contiguous_ranges([1, 2, 4, 7, 8]) == [(1, 2), (4, 4), (7, 8)]
+
+
+def test_docling_adapter_rejects_output_outside_routed_pages() -> None:
+    payload = json.loads(_envelope())
+    payload["segments"][0]["page_start"] = 2
+    payload["segments"][0]["page_end"] = 2
+    with pytest.raises(DoclingRejected, match="escaped its routed"):
+        parse_docling_envelope(
+            json.dumps(payload).encode(),
+            [
+                PageSurface(page=1, width=612, height=792),
+                PageSurface(page=2, width=612, height=792),
+            ],
+        )
+
+
+def test_docling_adapter_preserves_header_roles_and_cell_coordinates() -> None:
+    payload = json.loads(_envelope())
+    cells = _document(payload)["tables"][0]["data"]["table_cells"]
+    cells[0]["column_header"] = True
+    cells[0]["bbox"] = {
+        "l": 50,
+        "t": 200,
+        "r": 250,
+        "b": 240,
+        "coord_origin": "TOPLEFT",
+    }
+    cells[1]["row_header"] = True
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(), [PageSurface(page=1, width=612, height=792)]
+    )
+
+    assert parsed.tables[0].cells[0].role == "column_header"
+    assert parsed.tables[0].cells[0].coords[0].width == 200
+    assert parsed.tables[0].cells[1].role == "row_header"
+
+
+def test_table_reconciliation_detects_material_disagreement() -> None:
+    pages = [PageSurface(page=1, width=612, height=792)]
+    left = parse_docling_envelope(_envelope(), pages).tables
+    exact = reconcile_tables(left, parse_docling_envelope(_envelope(), pages).tables)
+    conflict = reconcile_tables(
+        left, parse_docling_envelope(_envelope(value="0.15"), pages).tables
+    )
+
+    assert exact[0].verdict == "exact"
+    assert conflict[0].verdict == "material_conflict"
+    assert conflict[0].overlap == 1.0
+
+    unmatched = reconcile_tables([], left)
+    assert unmatched[0].verdict == "insufficient"
+    assert unmatched[0].structure_ordinal is None
+
+
+def test_docling_adapter_rejects_malformed_boundary_payloads() -> None:
+    pages = [PageSurface(page=1, width=612, height=792)]
+    with pytest.raises(DoclingRejected, match="invalid structured output"):
+        parse_docling_envelope(b"not-json", pages)
+
+    malformed = json.loads(_envelope())
+    _document(malformed)["tables"] = {}
+    with pytest.raises(DoclingRejected, match="must be a list"):
+        parse_docling_envelope(json.dumps(malformed).encode(), pages)
+
+    malformed = json.loads(_envelope())
+    _document(malformed)["tables"] = ["not-an-object"]
+    with pytest.raises(DoclingRejected, match="non-object item"):
+        parse_docling_envelope(json.dumps(malformed).encode(), pages)
+
+    malformed = json.loads(_envelope())
+    _document(malformed)["tables"][0]["data"] = "not-an-object"
+    with pytest.raises(DoclingRejected, match="invalid cell data"):
+        parse_docling_envelope(json.dumps(malformed).encode(), pages)
+
+    malformed = json.loads(_envelope())
+    _document(malformed)["tables"][0]["data"]["table_cells"] = [None]
+    with pytest.raises(DoclingRejected, match="invalid cell"):
+        parse_docling_envelope(json.dumps(malformed).encode(), pages)
+
+    malformed = json.loads(_envelope())
+    _document(malformed)["tables"][0]["data"]["table_cells"][0].pop(
+        "start_row_offset_idx"
+    )
+    with pytest.raises(DoclingRejected, match="invalid cell indices"):
+        parse_docling_envelope(json.dumps(malformed).encode(), pages)
+
+
+class _FakeDocling:
+    def __init__(self, payload: bytes):
+        self.payload = payload
+
+    def parse_pdf(self, _pdf_path, pages, selected_pages):
+        assert selected_pages == [1]
+        return parse_docling_envelope(self.payload, pages)
+
+
+def test_i1_persists_specialist_outputs_and_excludes_conflicting_table(
+    database: Database, settings: Settings
+) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="specialist parse")),
+        filename="paper.pdf",
+        content_type="application/pdf",
+        title="Specialist paper",
+    )
+    handler = I1ParseHandler(
+        database,
+        settings,
+        client=GrobidClient(settings, transport=grobid_transport()),
+        layout_client=_FakeDocling(_envelope(value="0.15")),
+    )
+    PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-worker",
+        handlers={"I1_parse": handler},
+    ).run_once()
+
+    with database.connection() as connection:
+        parse_id = connection.execute(
+            "SELECT parse_id FROM document_parses WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()[0]
+        table = connection.execute(
+            "SELECT extraction_status, reconciliation_status FROM parsed_tables WHERE parse_id = ?",
+            (parse_id,),
+        ).fetchone()
+        components = connection.execute(
+            "SELECT parser_name, component_role FROM parser_components WHERE parse_id = ?",
+            (parse_id,),
+        ).fetchall()
+        region_kinds = connection.execute(
+            "SELECT region_kind, count(*) FROM source_regions WHERE parse_id = ? GROUP BY region_kind",
+            (parse_id,),
+        ).fetchall()
+        reconciliation = connection.execute(
+            "SELECT verdict, policy_version FROM parser_reconciliations WHERE parse_id = ?",
+            (parse_id,),
+        ).fetchone()
+        artifacts = connection.execute(
+            "SELECT artifact_kind FROM run_artifacts WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchall()
+        sources = load_evidence_sources(connection, parse_id)
+
+    assert tuple(table) == ("failed", "material_conflict")
+    assert ("docling", "layout") in [tuple(row) for row in components]
+    assert ("docling", "markdown") in [tuple(row) for row in components]
+    assert [tuple(row) for row in region_kinds] == [("formula", 1), ("table", 2)]
+    assert tuple(reconciliation) == ("material_conflict", "table-structure-v1")
+    assert {row[0] for row in artifacts} >= {
+        "grobid_tei",
+        "docling_json",
+        "machine_markdown",
+    }
+    assert all(source.source_kind != "table" for source in sources.values())
+
+
+def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
+    database: Database, settings: Settings
+) -> None:
+    specialist_tei = VALID_TEI.replace(
+        b"</div>",
+        b"""
+        <formula coords="1,60,350,180,24">E = mc^2</formula>
+        <figure type="chart" coords="1,70,400,300,180">
+          <figDesc>Graph 1. Accuracy by condition</figDesc>
+        </figure>
+        </div>
+        """,
+        1,
+    )
+    payload = json.loads(_envelope())
+    _add_picture(payload)
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="combined specialist parse")),
+        filename="combined.pdf",
+        content_type="application/pdf",
+        title="Combined specialist paper",
+    )
+    PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-worker",
+        handlers={
+            "I1_parse": I1ParseHandler(
+                database,
+                settings,
+                client=GrobidClient(
+                    settings, transport=grobid_transport(specialist_tei)
+                ),
+                layout_client=_FakeDocling(json.dumps(payload).encode()),
+            )
+        },
+    ).run_once()
+
+    with database.connection() as connection:
+        regions = connection.execute(
+            """
+            SELECT pc.parser_name, sr.region_kind, count(*)
+            FROM source_regions sr
+            JOIN parser_components pc
+              ON pc.parser_component_id = sr.detector_component_id
+            JOIN document_parses dp ON dp.parse_id = sr.parse_id
+            WHERE dp.run_id = ?
+            GROUP BY pc.parser_name, sr.region_kind
+            ORDER BY pc.parser_name, sr.region_kind
+            """,
+            (registration.run_id,),
+        ).fetchall()
+
+    assert [tuple(row) for row in regions] == [
+        ("docling", "chart", 1),
+        ("docling", "formula", 1),
+        ("docling", "table", 1),
+        ("grobid", "chart", 1),
+        ("grobid", "formula", 1),
+        ("grobid", "table", 1),
+    ]
+
+
+def test_docling_enablement_requires_a_long_enough_worker_lease(tmp_path) -> None:
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        grobid_timeout_seconds=20,
+        worker_lease_seconds=100,
+        docling_enabled=False,
+        docling_timeout_seconds=600,
+    )
+    assert settings.docling_enabled is False
+
+    with pytest.raises(ValueError, match="worker_lease_seconds must exceed docling"):
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path,
+            grobid_timeout_seconds=20,
+            worker_lease_seconds=100,
+            docling_enabled=True,
+            docling_timeout_seconds=600,
+        )
+    with pytest.raises(ValueError, match="document_timeout_seconds must be shorter"):
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path,
+            grobid_timeout_seconds=20,
+            worker_lease_seconds=1000,
+            docling_enabled=True,
+            docling_timeout_seconds=600,
+            docling_document_timeout_seconds=600,
+        )
+
+
+def test_docling_client_runs_worker_and_validates_bounded_artifact(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(make_pdf())
+
+    def fake_worker(_script, arguments, **_limits):
+        Path(arguments[1]).write_bytes(_envelope())
+        return IsolatedResult(returncode=0, stdout=b'{"ok":true}', stderr=b"")
+
+    monkeypatch.setattr("verified_rag.docling.run_isolated_python", fake_worker)
+    result = DoclingClient(settings).parse_pdf(
+        source, [PageSurface(page=1, width=612, height=792)], [1]
+    )
+
+    assert result.tables[0].linearized_text == "Accuracy | 0.95"
+
+
+def test_docling_client_reports_missing_optional_dependency(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(make_pdf())
+    monkeypatch.setattr(
+        "verified_rag.docling.run_isolated_python",
+        lambda *_args, **_kwargs: IsolatedResult(
+            returncode=78,
+            stdout=b"",
+            stderr=b"install the layout extra",
+        ),
+    )
+
+    with pytest.raises(DoclingRejected, match="install the layout extra"):
+        DoclingClient(settings).parse_pdf(
+            source, [PageSurface(page=1, width=612, height=792)], [1]
+        )
+
+
+def test_docling_client_rejects_a_missing_worker_artifact(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(make_pdf())
+    monkeypatch.setattr(
+        "verified_rag.docling.run_isolated_python",
+        lambda *_args, **_kwargs: IsolatedResult(
+            returncode=0,
+            stdout=b'{"ok":true}',
+            stderr=b"",
+        ),
+    )
+
+    with pytest.raises(DoclingRejected, match="bounded structured artifact"):
+        DoclingClient(settings).parse_pdf(
+            source, [PageSurface(page=1, width=612, height=792)], [1]
+        )

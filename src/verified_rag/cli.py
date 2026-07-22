@@ -4,6 +4,7 @@ import argparse
 import os
 import socket
 import time
+from pathlib import Path
 
 import uvicorn
 
@@ -11,6 +12,7 @@ from verified_rag.api import create_app
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.parsing import I1ParseHandler
+from verified_rag.parser_ab import parser_ab_cli_summary, run_parser_ab
 from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
 from verified_rag.verification import (
     I3VerifyHandler,
@@ -70,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Queue explicit I2 replacement runs for inactive parsed health fixtures",
     )
     health_retry.add_argument("--limit", type=int, default=1)
+    health_verify_retry = subparsers.add_parser(
+        "health-corpus-retry-verification",
+        help="Retry failed health verification without repeating extraction",
+    )
+    health_verify_retry.add_argument("--limit", type=int, default=1)
     subparsers.add_parser(
         "health-corpus-fast-index",
         help="Build the deterministic isolated retrieval-health index",
@@ -83,6 +90,24 @@ def build_parser() -> argparse.ArgumentParser:
         "health-corpus-status",
         help="Show aggregate readiness and latest health metrics",
     )
+    parser_ab = subparsers.add_parser(
+        "parser-ab",
+        help="Compare isolated GROBID-only and selective-Docling parser outputs",
+    )
+    parser_ab.add_argument(
+        "--pdf",
+        nargs="+",
+        type=Path,
+        required=True,
+        help="One or more PDF paths; the active application library is never modified",
+    )
+    parser_ab.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Evaluation root (default: DATA_DIR/evaluations/parser-ab)",
+    )
+    parser_ab.add_argument("--repetitions", type=int, default=1)
     return parser
 
 
@@ -185,6 +210,18 @@ def main(argv: list[str] | None = None) -> None:
             )
         )
         return
+    if args.command == "health-corpus-retry-verification":
+        manager = HealthCorpusManager(settings)
+        print(
+            canonical_json(
+                {
+                    "queued_verification_retries": manager.queue_failed_verification(
+                        limit=args.limit
+                    )
+                }
+            )
+        )
+        return
     if args.command == "health-corpus-check":
         manager = HealthCorpusManager(settings)
         embeddings = OpenAICompatibleEmbeddingProvider(manager.runtime_settings)
@@ -206,6 +243,18 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.command == "health-corpus-status":
         print(canonical_json(HealthCorpusManager(settings).latest_summary()))
+        return
+    if args.command == "parser-ab":
+        output_root = args.output_dir or (
+            settings.data_dir / "evaluations" / "parser-ab"
+        )
+        report = run_parser_ab(
+            settings,
+            args.pdf,
+            output_root=output_root,
+            repetitions=args.repetitions,
+        )
+        print(parser_ab_cli_summary(report))
 
 
 if __name__ == "__main__":

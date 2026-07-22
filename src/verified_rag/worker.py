@@ -116,7 +116,14 @@ class WorkerRepository:
                       AND cancel_requested = 0
                       AND pause_requested = 0
                       AND current_step IN ({placeholders})
-                    ORDER BY updated_at, run_id
+                    ORDER BY CASE current_step
+                               WHEN 'I6_activate' THEN 0
+                               WHEN 'I3_verify' THEN 1
+                               WHEN 'I2_extract' THEN 2
+                               WHEN 'I1_parse' THEN 3
+                               ELSE 4
+                             END,
+                             updated_at, run_id
                     LIMIT 1
                     """,
                     tuple(supported_steps),

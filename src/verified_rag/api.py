@@ -4,7 +4,6 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 
-import pymupdf
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import (
     FileResponse,
@@ -19,6 +18,7 @@ from verified_rag.ask import (
     AnswerProvider,
     AskRequest,
     AskService,
+    CorpusAskRequest,
 )
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
@@ -27,6 +27,7 @@ from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
+from verified_rag.pdf_rendering import PdfRenderError, render_pdf_page_isolated
 from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.retrieval import (
     CorpusCoverageService,
@@ -57,13 +58,17 @@ from verified_rag.uploads import (
     UploadError,
     UploadService,
 )
+from verified_rag.verification import (
+    VerificationRetryError,
+    requeue_failed_verification,
+)
 
 
 def _active_pdf(request: Request, paper_id: str):
     with request.app.state.database.connection() as connection:
         row = connection.execute(
             """
-            SELECT p.title, dv.pdf_path FROM papers p
+            SELECT p.title, dv.pdf_path, dv.page_count FROM papers p
             JOIN document_versions dv ON dv.paper_id = p.paper_id
             JOIN pipeline_runs r ON r.document_version_id = dv.document_version_id
             WHERE p.paper_id = ? AND p.status = 'active' AND r.run_id = p.active_run_id
@@ -337,13 +342,7 @@ def create_app(
         page: int = Query(default=1, ge=1),
     ) -> str:
         row, path = _active_pdf(request, paper_id)
-        try:
-            with pymupdf.open(path) as document:
-                page_count = document.page_count
-        except pymupdf.FileDataError as exc:
-            raise HTTPException(
-                status_code=422, detail="The stored PDF cannot be rendered"
-            ) from exc
+        page_count = int(row["page_count"])
         if page > page_count:
             raise HTTPException(status_code=404, detail="PDF page not found")
         return pdf_page_view(
@@ -363,16 +362,16 @@ def create_app(
         page_number: int,
     ) -> Response:
         _row, path = _active_pdf(request, paper_id)
+        if page_number < 1 or page_number > int(_row["page_count"]):
+            raise HTTPException(status_code=404, detail="PDF page not found")
         try:
-            with pymupdf.open(path) as document:
-                if page_number < 1 or page_number > document.page_count:
-                    raise HTTPException(status_code=404, detail="PDF page not found")
-                page = document.load_page(page_number - 1)
-                pixmap = page.get_pixmap(matrix=pymupdf.Matrix(1.6, 1.6), alpha=False)
-                image = pixmap.tobytes("png")
-        except pymupdf.FileDataError as exc:
+            image = render_pdf_page_isolated(
+                path, page_number, request.app.state.settings
+            )
+        except PdfRenderError as exc:
             raise HTTPException(
-                status_code=422, detail="The stored PDF cannot be rendered"
+                status_code=404 if exc.page_not_found else 422,
+                detail="The stored PDF cannot be rendered",
             ) from exc
         return Response(
             image,
@@ -474,7 +473,8 @@ def create_app(
                     response_status = "cancel_requested"
                     message = (
                         "Cancellation requested. The current external model/parser call may "
-                        "finish, but its result will be discarded at the safe checkpoint."
+                        "finish. Completed safe checkpoints are preserved, and nothing from "
+                        "the cancelled run will be activated."
                     )
                 else:
                     connection.execute(
@@ -646,6 +646,14 @@ def create_app(
             )
         return {"run_id": run_id, "status": "queued", "excluded_fields": len(targets)}
 
+    @app.post("/api/runs/{run_id}/retry-verification")
+    def retry_verification(request: Request, run_id: str) -> dict[str, object]:
+        try:
+            return requeue_failed_verification(request.app.state.database, run_id)
+        except VerificationRetryError as exc:
+            status_code = 404 if str(exc) == "Run not found" else 409
+            raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+
     @app.post("/api/runs/{run_id}/retry-extraction", status_code=201)
     def retry_extraction(request: Request, run_id: str) -> dict[str, object]:
         now = utc_now()
@@ -782,6 +790,14 @@ def create_app(
             )
         except PaperNotFound:
             raise HTTPException(status_code=404, detail="Active paper not found")
+
+    @app.post("/api/ask/corpus")
+    def ask_corpus(request: Request, payload: CorpusAskRequest) -> dict[str, object]:
+        coverage = request.app.state.coverage.check(payload.question)
+        return request.app.state.ask.ask_corpus(
+            question=payload.question,
+            coverage=coverage,
+        )
 
     @app.post("/api/reviews/claims/{claim_id}")
     def approve_reviewed_claim(

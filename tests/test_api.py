@@ -18,7 +18,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 7}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 9}
     assert retrieval_health.status_code == 200
     assert retrieval_health.json()["configured"] is False
     assert retrieval_health.json()["last_evaluation"] is None

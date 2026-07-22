@@ -144,6 +144,24 @@ class CleanVerifier:
         )
 
 
+class RecordingVerifier(CleanVerifier):
+    def __init__(self) -> None:
+        self.statements: list[str] = []
+
+    def verify(self, **kwargs) -> VerificationDecision:
+        self.statements.append(str(kwargs["statement"]))
+        return super().verify(**kwargs)
+
+
+class MismatchedNumericExtractor(FixtureExtractor):
+    def extract(self, document: ExtractionDocument) -> ExtractionPayload:
+        payload = super().extract(document)
+        for claim in payload.claims:
+            if claim.claim_kind == "key_result":
+                claim.value = 0.59
+        return payload
+
+
 def evidence_source(
     source_id: str, text: str, *, char_start: int | None = 100
 ) -> EvidenceSource:
@@ -275,6 +293,28 @@ class TrialAnswerProvider:
         )
 
 
+class CrossPaperAnswerProvider:
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        selected: dict[str, dict[str, object]] = {}
+        for item in ledger:
+            if item["claim_kind"] == "method":
+                selected.setdefault(str(item["paper_id"]), item)
+        return AnswerDraft(
+            answer_claims=[
+                AnswerClaimDraft(
+                    statement=f"{item['paper_title']} reports that the authors tested the system.",
+                    citations=[
+                        CitationReference(
+                            claim_id=str(item["claim_id"]),
+                            span_id=str(item["evidence"][0]["span_id"]),
+                        )
+                    ],
+                )
+                for item in selected.values()
+            ]
+        )
+
+
 class InvalidCitationProvider:
     def answer(self, *, question, paper, ledger) -> AnswerDraft:
         return AnswerDraft(
@@ -337,14 +377,17 @@ def run_i1_i2_i3_i6(
     settings,
     *,
     include_bad_claim: bool = False,
+    marker: str = "phase one",
+    title: str = "Phase One Paper",
+    doi: str = "10.1000/phase1",
 ):
     registration = UploadService(database, settings).register_pdf(
-        BytesIO(make_pdf(marker="phase one")),
+        BytesIO(make_pdf(marker=marker)),
         filename="phase-one.pdf",
         content_type="application/pdf",
-        title="Phase One Paper",
+        title=title,
         authors=["Ada Lovelace"],
-        doi="10.1000/phase1",
+        doi=doi,
     )
     worker = PipelineWorker(
         WorkerRepository(database, settings),
@@ -484,6 +527,58 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(
     assert (settings.data_dir.resolve() / generation["index_path"]).is_file()
     assert tables["extraction_status"] == "structured"
     assert "Accuracy" in tables["cells_json"]
+
+
+def test_numeric_mismatch_fails_before_contextual_verification(
+    database: Database, settings
+) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="numeric mismatch")),
+        filename="numeric-mismatch.pdf",
+        content_type="application/pdf",
+        title="Numeric mismatch",
+    )
+    verifier = RecordingVerifier()
+    worker = PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="numeric-gate-worker",
+        handlers={
+            "I1_parse": I1ParseHandler(
+                database,
+                settings,
+                client=GrobidClient(settings, transport=grobid_transport()),
+            ),
+            "I2_extract": I2ExtractHandler(
+                database, settings, MismatchedNumericExtractor()
+            ),
+            "I3_verify": I3VerifyHandler(database, settings, verifier),
+        },
+    )
+    worker.run_once()
+    worker.run_once()
+    worker.run_once()
+
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status, error_code FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        numeric_result = connection.execute(
+            """
+            SELECT vr.verdict, vr.reason, vr.details_json
+            FROM verification_results vr
+            JOIN claims c ON c.claim_id = vr.target_id
+            WHERE c.claim_kind = 'key_result'
+            """
+        ).fetchone()
+
+    assert tuple(run) == ("failed", "verification_blocked")
+    assert numeric_result["verdict"] == "failed"
+    assert "numeric values" in numeric_result["reason"]
+    assert json.loads(numeric_result["details_json"])["numeric_validation"][
+        "status"
+    ] == "missing"
+    assert not any("accuracy" in statement.lower() for statement in verifier.statements)
 
 
 def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
@@ -642,7 +737,7 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
     api_provider = TrialAnswerProvider()
     with TestClient(create_app(settings, answer_provider=api_provider)) as client:
         ask_page = client.get("/ask").text
-        assert "Ask one verified paper" in ask_page
+        assert "Ask verified papers" in ask_page
         assert 'id="ask-submit"' in ask_page
         assert "form.querySelector('#ask-submit')" in ask_page
         response = client.post(
@@ -659,6 +754,75 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
         persisted = client.get(f"/api/query-runs/{payload['query_run_id']}")
         assert persisted.status_code == 200
         assert persisted.json()["retrieval"]["corpus_boundary"] == "one_active_paper"
+
+
+def test_multi_paper_ask_synthesizes_only_selected_verified_ledgers(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="phase two paper",
+        title="Second Verified Paper",
+        doi="10.1000/phase2",
+    )
+    coverage = {
+        "strategy": "corpus_coverage_v1",
+        "corpus_index_generation_id": "corpus-generation-test",
+        "active_corpus_papers": 2,
+        "selected_count": 2,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Second Verified Paper"},
+        ],
+    }
+
+    result = AskService(database, settings, CrossPaperAnswerProvider()).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+
+    assert result["abstained"] is False
+    assert {paper["paper_id"] for paper in result["papers"]} == {
+        first.paper_id,
+        second.paper_id,
+    }
+    assert len(result["answer_claims"]) == 2
+    cited_papers = {
+        LookupService(database).evidence_detail(item["citations"][0]["span_id"])[
+            "paper_id"
+        ]
+        for item in result["answer_claims"]
+    }
+    assert cited_papers == {first.paper_id, second.paper_id}
+    assert result["retrieval"]["corpus_boundary"] == ("coverage_selected_active_papers")
+
+    with database.connection() as connection:
+        query = connection.execute(
+            """
+            SELECT route, status, paper_id, document_version_id, extraction_id,
+                   coverage_json
+            FROM query_runs WHERE query_run_id = ?
+            """,
+            (result["query_run_id"],),
+        ).fetchone()
+        step = connection.execute(
+            """
+            SELECT step_name, status FROM pipeline_steps
+            WHERE run_id = ?
+            """,
+            (result["pipeline_run_id"],),
+        ).fetchone()
+    assert tuple(query[:5]) == ("synthesis", "completed", None, None, None)
+    assert json.loads(query["coverage_json"])["selected_count"] == 2
+    assert tuple(step) == ("Q_synthesis_answer", "completed")
+
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/ask")
+    assert page.status_code == 200
+    assert "All active papers (multi-paper)" in page.text
+    assert "/api/ask/corpus" in page.text
 
 
 def test_answer_cannot_cite_outside_retrieved_verified_ledger(
@@ -775,6 +939,72 @@ def test_failed_verification_can_be_explicitly_excluded_and_requeued(
             (registration.run_id,),
         ).fetchone()[0]
     assert excluded == 1
+
+
+def test_failed_verification_can_retry_same_extraction_with_a_new_audit_attempt(
+    database: Database, settings
+) -> None:
+    registration, _worker = run_i1_i2_i3_i6(database, settings, include_bad_claim=True)
+    with database.connection() as connection:
+        extraction_id = connection.execute(
+            "SELECT extraction_id FROM extractions WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()[0]
+        first_attempt_count = connection.execute(
+            "SELECT count(*) FROM verification_results WHERE extraction_id = ?",
+            (extraction_id,),
+        ).fetchone()[0]
+
+    with TestClient(create_app(settings)) as client:
+        response = client.post(f"/api/runs/{registration.run_id}/retry-verification")
+    assert response.status_code == 200
+    assert response.json()["reused_extraction"] is True
+
+    class AcceptAllVerifier:
+        def verify(self, **_kwargs) -> VerificationDecision:
+            return VerificationDecision(
+                faithfulness="clean",
+                context="clean",
+                hedge="clean",
+                reason="The supplied evidence directly supports the target.",
+            )
+
+    worker = PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="verification-retry-worker",
+        handlers={
+            "I3_verify": I3VerifyHandler(database, settings, AcceptAllVerifier()),
+            "I6_activate": I6ActivationHandler(database, settings),
+        },
+    )
+    worker.run_once()
+    worker.run_once()
+
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        extraction_ids = connection.execute(
+            "SELECT DISTINCT extraction_id FROM verification_results WHERE extraction_id = ?",
+            (extraction_id,),
+        ).fetchall()
+        attempts = connection.execute(
+            "SELECT count(*) FROM verification_results WHERE extraction_id = ?",
+            (extraction_id,),
+        ).fetchone()[0]
+        event = connection.execute(
+            """
+            SELECT details_json FROM pipeline_run_events
+            WHERE run_id = ? AND event_type = 'requeued'
+              AND details_json LIKE '%\"reused_extraction\":true%'
+            """,
+            (registration.run_id,),
+        ).fetchone()
+    assert run["status"] == "active"
+    assert len(extraction_ids) == 1
+    assert attempts > first_attempt_count
+    assert json.loads(event["details_json"])["reused_extraction"] is True
 
 
 def test_excluded_claim_can_be_manually_reviewed_as_a_new_audited_revision(
@@ -1157,11 +1387,34 @@ def test_openai_compatible_provider_envelopes(settings) -> None:
         verification_request["response_format"]["json_schema"]["schema"]["properties"][
             "reason"
         ]["maxLength"]
-        == 800
+        == 240
+    )
+    assert (
+        verification_request["response_format"]["json_schema"]["schema"]["properties"][
+            "reason"
+        ]["minLength"]
+        == 1
     )
     assert (
         "one direct, complete reason sentence under 240 characters"
         in (verification_request["messages"][1]["content"])
+    )
+    verification_prompt = verification_request["messages"][1]["content"]
+    assert (
+        "faithfulness=clean when the statement is directly stated"
+        in verification_prompt
+    )
+    assert "The reason must agree with the labels" in verification_prompt
+    assert "use exactly: Directly supported." in verification_prompt
+    assert (
+        "preserved in either the statement text or the hedges field"
+        in verification_prompt
+    )
+    assert (
+        "directly stated or fully entailed"
+        in verification_request["response_format"]["json_schema"]["schema"][
+            "properties"
+        ]["faithfulness"]["description"]
     )
     answer_request = next(
         body

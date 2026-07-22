@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from io import BytesIO
 from pathlib import Path
 
@@ -11,9 +12,16 @@ from verified_rag.config import Settings
 from verified_rag.db import Database
 from verified_rag.parsing import (
     GrobidClient,
+    GrobidRejected,
     I1ParseHandler,
+    PageSurface,
+    ParserOutputLimitExceeded,
+    SourceBox,
+    SpecialistRoutingFailure,
     SourceAnchorFailure,
+    normalize_pixel_box,
     parse_grobid_tei,
+    select_specialist_pages,
     validate_source_anchors,
 )
 from verified_rag.uploads import UploadService
@@ -83,6 +91,70 @@ def test_parse_grobid_tei_preserves_structure_and_coordinates() -> None:
     assert parsed.references[0].year == 2024
 
 
+def test_grobid_flags_formula_and_chart_regions_for_specialist_routing() -> None:
+    specialist_tei = VALID_TEI.replace(
+        b"</div>",
+        b"""
+        <formula coords="1,60,350,180,24">E = mc^2</formula>
+        <figure type="chart" coords="1,70,400,300,180">
+          <figDesc>Graph 1. Accuracy by condition</figDesc>
+        </figure>
+        </div>
+        """,
+        1,
+    )
+    parsed = parse_grobid_tei(specialist_tei, parser_version="0.9.0")
+    routing = select_specialist_pages(
+        parsed,
+        page_count=1,
+        short_document_full_scan_pages=0,
+        neighbor_pages=0,
+        max_routed_pages=10,
+    )
+
+    assert parsed.formulas[0].latex == "E = mc^2"
+    assert parsed.figures[0].kind == "chart"
+    assert routing.pages == [1]
+    assert routing.reasons[1] == ["grobid_chart", "grobid_formula", "grobid_table"]
+
+
+def test_specialist_router_combines_text_sparse_and_neighbor_signals() -> None:
+    parsed = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
+    first = parsed.chunks[0].model_copy(
+        update={"text": "Figure 2 reports p < 0.05."}
+    )
+    third = parsed.chunks[0].model_copy(
+        update={
+            "ordinal": 1,
+            "text": "This page contains enough ordinary prose to be a body page. " * 3,
+            "boxes": [SourceBox(page=3, x=40, y=100, width=500, height=40)],
+        }
+    )
+    routed_document = parsed.model_copy(update={"chunks": [first, third]})
+    routing = select_specialist_pages(
+        routed_document,
+        page_count=3,
+        short_document_full_scan_pages=0,
+        neighbor_pages=1,
+        max_routed_pages=3,
+    )
+
+    assert routing.pages == [1, 2, 3]
+    assert "caption_text_signal" in routing.reasons[1]
+    assert "mathematical_text_signal" in routing.reasons[1]
+    assert "sparse_grobid_body_text" in routing.reasons[2]
+    assert "adjacent_to_specialist_page" in routing.reasons[3]
+
+    with pytest.raises(SpecialistRoutingFailure, match="selected 3 pages"):
+        select_specialist_pages(
+            routed_document,
+            page_count=3,
+            short_document_full_scan_pages=0,
+            neighbor_pages=1,
+            max_routed_pages=2,
+        )
+
+
 def test_source_anchor_validation_rejects_missing_coordinates() -> None:
     parsed = parse_grobid_tei(
         VALID_TEI.replace(b'<p coords="1,40,110,500,40">', b"<p>").replace(
@@ -98,6 +170,50 @@ def test_source_anchor_validation_rejects_incomplete_page_map() -> None:
     parsed = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
     with pytest.raises(SourceAnchorFailure, match="Page map is incomplete"):
         validate_source_anchors(parsed, expected_page_count=2)
+
+
+def test_pixel_coordinates_normalize_to_pdf_units() -> None:
+    box = normalize_pixel_box(
+        page=1,
+        x=100,
+        y=200,
+        width=400,
+        height=300,
+        image_width=1200,
+        image_height=1600,
+        page_surface=PageSurface(page=1, width=600, height=800),
+    )
+    assert box.model_dump() == {
+        "page": 1,
+        "x": 50.0,
+        "y": 100.0,
+        "width": 200.0,
+        "height": 150.0,
+    }
+
+
+def test_pixel_coordinates_reject_a_region_outside_the_page() -> None:
+    with pytest.raises(SourceAnchorFailure, match="exceed page"):
+        normalize_pixel_box(
+            page=1,
+            x=1100,
+            y=0,
+            width=200,
+            height=100,
+            image_width=1200,
+            image_height=1600,
+            page_surface=PageSurface(page=1, width=600, height=800),
+        )
+
+
+def test_tei_parser_rejects_oversized_or_dtd_output() -> None:
+    with pytest.raises(ParserOutputLimitExceeded):
+        parse_grobid_tei(VALID_TEI, parser_version="0.9.0", max_bytes=10)
+    with pytest.raises(GrobidRejected, match="forbidden XML DTD"):
+        parse_grobid_tei(
+            b'<!DOCTYPE TEI [<!ENTITY bad "value">]>' + VALID_TEI,
+            parser_version="0.9.0",
+        )
 
 
 def test_grobid_client_uses_versioned_coordinate_request(
@@ -145,6 +261,24 @@ def test_i1_worker_persists_staged_parse_and_requeues_i2(
         table_count = connection.execute(
             "SELECT count(*) FROM parsed_tables WHERE parse_id = ?", (parse["parse_id"],)
         ).fetchone()[0]
+        components = connection.execute(
+            """
+            SELECT component_role, parser_name, parser_version, status
+            FROM parser_components WHERE parse_id = ? ORDER BY component_role
+            """,
+            (parse["parse_id"],),
+        ).fetchall()
+        table_provenance = connection.execute(
+            """
+            SELECT pt.source_region_id, pt.structure_sha256,
+                   sr.coordinate_system, re.extraction_status
+            FROM parsed_tables pt
+            JOIN source_regions sr ON sr.source_region_id = pt.source_region_id
+            JOIN region_extractions re ON re.source_region_id = sr.source_region_id
+            WHERE pt.parse_id = ?
+            """,
+            (parse["parse_id"],),
+        ).fetchone()
         reference_count = connection.execute(
             "SELECT count(*) FROM parsed_references WHERE parse_id = ?", (parse["parse_id"],)
         ).fetchone()[0]
@@ -162,9 +296,25 @@ def test_i1_worker_persists_staged_parse_and_requeues_i2(
     assert chunk["text_content"] == "We tested the system."
     assert chunk["page_start"] == 1
     assert table_count == 1
+    assert [tuple(component) for component in components] == [
+        ("structure", "grobid", "0.9.0", "verified"),
+        ("table", "grobid", "0.9.0", "verified"),
+    ]
+    assert table_provenance["source_region_id"].startswith("sr-")
+    assert len(table_provenance["structure_sha256"]) == 64
+    assert table_provenance["coordinate_system"] == "pdf_units_top_left"
+    assert table_provenance["extraction_status"] == "structured"
     assert reference_count == 1
     assert document["parser_version"] is None
     assert document["page_map_json"] is None
+
+    with database.connection() as connection, pytest.raises(
+        sqlite3.IntegrityError, match="immutable document parse"
+    ):
+        connection.execute(
+            "UPDATE document_parses SET parser_version = 'changed' WHERE parse_id = ?",
+            (parse["parse_id"],),
+        )
 
 
 def test_i1_grobid_outage_is_retryable(database: Database, settings: Settings) -> None:

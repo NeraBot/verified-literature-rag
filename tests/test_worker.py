@@ -42,6 +42,38 @@ def test_only_one_worker_can_claim_a_run(database: Database, settings: Settings)
     assert second is None
 
 
+def test_worker_finishes_later_pipeline_stages_before_starting_more_extraction(
+    database: Database, settings: Settings
+) -> None:
+    extraction = registered_run(database, settings, "older-extraction")
+    verification = registered_run(database, settings, "newer-verification")
+    with database.connection() as connection, connection:
+        connection.execute(
+            """
+            UPDATE pipeline_runs SET current_step = 'I2_extract', updated_at = ?
+            WHERE run_id = ?
+            """,
+            ((NOW - timedelta(minutes=5)).isoformat(), extraction.run_id),
+        )
+        connection.execute(
+            """
+            UPDATE pipeline_runs SET current_step = 'I3_verify', updated_at = ?
+            WHERE run_id = ?
+            """,
+            (NOW.isoformat(), verification.run_id),
+        )
+
+    claim = WorkerRepository(database, settings).claim_next(
+        "stage-priority-worker",
+        supported_steps=["I2_extract", "I3_verify"],
+        now=NOW + timedelta(seconds=1),
+    )
+
+    assert claim is not None
+    assert claim.run_id == verification.run_id
+    assert claim.current_step == "I3_verify"
+
+
 def test_checkpoint_requeues_next_stage_atomically(
     database: Database, settings: Settings
 ) -> None:
@@ -133,6 +165,7 @@ def test_renew_rejects_an_expired_lease(database: Database, settings: Settings) 
 
 def test_expired_lease_stops_after_retry_budget(tmp_path) -> None:
     exhausted_settings = Settings(
+        _env_file=None,
         data_dir=tmp_path / "exhausted",
         worker_lease_seconds=60,
         grobid_timeout_seconds=30,

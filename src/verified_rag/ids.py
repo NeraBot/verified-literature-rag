@@ -28,6 +28,11 @@ PREFIXES = {
     "index_generation": "ig",
     "corpus_index_generation": "cig",
     "pattern": "pe",
+    "parser_component": "pc",
+    "source_region": "sr",
+    "region_extraction": "rx",
+    "reconciliation": "rc",
+    "equivalence": "eq",
 }
 
 

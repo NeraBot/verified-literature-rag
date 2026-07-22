@@ -153,66 +153,75 @@ class OpenAICompatibleExtractionProvider:
             raise ExtractionRejected(
                 "The extraction unit did not contain usable source text."
             )
-        schema = ModelExtractionPayload.model_json_schema()
-        schema["$defs"]["EvidenceSelection"]["properties"]["evidence_id"]["enum"] = (
-            sorted(evidence_aliases)
-        )
-        prompt = (
-            "Inspect every supplied evidence unit and extract every directly stated atomic "
-            "research claim grouped as problem, method, dataset, limitation, or key_result. "
-            "Emit at least one claim for each evidence unit that explicitly states a research "
-            "method, evaluation, dataset, result, problem, or limitation; do not omit a stated "
-            "method or numerical result merely because the section is short. Every claim and "
-            "synthesis-relevant study attribute must cite one "
-            "or more supplied evidence_id values exactly. Never copy or rewrite evidence text; "
-            "select the smallest evidence units that directly establish the claim. Return no "
-            "claims only when none of the supplied units state a research claim. Preserve "
-            "material qualifiers in hedges or conditions. The navigation summary is unverified and "
-            "must be separate.\n\n"
-            + canonical_json(
-                {
-                    "title": document.title,
-                    "evidence_units": evidence_units,
-                }
-            )
-        )
-        payload = self._complete_json(
-            endpoint=endpoint,
-            system=DOCUMENT_BOUNDARY,
-            user=prompt,
-            schema=schema,
-        )
-        try:
-            extracted = ModelExtractionPayload.model_validate(payload)
-            claims = [
-                ClaimProposal(
-                    **claim.model_dump(exclude={"evidence"}),
-                    evidence=[
-                        _proposal_from_selection(selection, evidence_aliases)
-                        for selection in claim.evidence
-                    ],
+        batch_size = self.settings.extraction_evidence_batch_size
+        payloads: list[ExtractionPayload] = []
+        for start in range(0, len(evidence_units), batch_size):
+            model_units = evidence_units[start : start + batch_size]
+            batch_aliases = {
+                str(item["evidence_id"]): evidence_aliases[str(item["evidence_id"])]
+                for item in model_units
+            }
+            schema = ModelExtractionPayload.model_json_schema()
+            schema["$defs"]["EvidenceSelection"]["properties"]["evidence_id"][
+                "enum"
+            ] = sorted(batch_aliases)
+            prompt = (
+                "Inspect every supplied evidence unit and extract every directly stated atomic "
+                "research claim grouped as problem, method, dataset, limitation, or key_result. "
+                "Emit at least one claim for each evidence unit that explicitly states a research "
+                "method, evaluation, dataset, result, problem, or limitation; do not omit a stated "
+                "method or numerical result merely because the section is short. Every claim and "
+                "synthesis-relevant study attribute must cite one "
+                "or more supplied evidence_id values exactly. Never copy or rewrite evidence text; "
+                "select the smallest evidence units that directly establish the claim. Return no "
+                "claims only when none of the supplied units state a research claim. Preserve "
+                "material qualifiers in hedges or conditions. The navigation summary is unverified and "
+                "must be separate.\n\n"
+                + canonical_json(
+                    {
+                        "title": document.title,
+                        "evidence_units": model_units,
+                    }
                 )
-                for claim in extracted.claims
-            ]
-            attributes = [
-                AttributeProposal(
-                    name=attribute.name,
-                    value=attribute.value,
-                    evidence=_proposal_from_selection(
-                        attribute.evidence, evidence_aliases
-                    ),
-                )
-                for attribute in extracted.study_attributes
-            ]
-            return ExtractionPayload(
-                navigation_summary=extracted.navigation_summary,
-                claims=claims,
-                study_attributes=attributes,
             )
-        except (ValidationError, KeyError) as exc:
-            raise ExtractionOutputInvalid(
-                f"Extraction JSON failed its contract: {exc}"
-            ) from exc
+            payload = self._complete_json(
+                endpoint=endpoint,
+                system=DOCUMENT_BOUNDARY,
+                user=prompt,
+                schema=schema,
+            )
+            try:
+                extracted = ModelExtractionPayload.model_validate(payload)
+                payloads.append(
+                    ExtractionPayload(
+                        navigation_summary=extracted.navigation_summary,
+                        claims=[
+                            ClaimProposal(
+                                **claim.model_dump(exclude={"evidence"}),
+                                evidence=[
+                                    _proposal_from_selection(selection, batch_aliases)
+                                    for selection in claim.evidence
+                                ],
+                            )
+                            for claim in extracted.claims
+                        ],
+                        study_attributes=[
+                            AttributeProposal(
+                                name=attribute.name,
+                                value=attribute.value,
+                                evidence=_proposal_from_selection(
+                                    attribute.evidence, batch_aliases
+                                ),
+                            )
+                            for attribute in extracted.study_attributes
+                        ],
+                    )
+                )
+            except (ValidationError, KeyError) as exc:
+                raise ExtractionOutputInvalid(
+                    f"Extraction JSON failed its contract: {exc}"
+                ) from exc
+        return _merge_unit_payloads(payloads)
 
     def _complete_json(
         self,
@@ -374,9 +383,12 @@ def _source_evidence_units(source: dict[str, object]) -> list[EvidenceUnit]:
     units: list[EvidenceUnit] = []
     if source_kind == "table":
         cursor = 0
-        for cell in list(source.get("cells") or []):
-            if not isinstance(cell, dict) or not str(cell.get("text") or "").strip():
-                continue
+        cells = [
+            cell
+            for cell in list(source.get("cells") or [])
+            if isinstance(cell, dict) and str(cell.get("text") or "").strip()
+        ]
+        for cell in cells:
             cell_text = str(cell["text"])
             start = text.find(cell_text, cursor)
             if start < 0:
@@ -392,7 +404,12 @@ def _source_evidence_units(source: dict[str, object]) -> list[EvidenceUnit]:
                     source_offset_start=start,
                     source_offset_end=end,
                     table_cell={
-                        key: value for key, value in cell.items() if key != "text"
+                        **{key: value for key, value in cell.items() if key != "text"},
+                        "headers": _table_cell_headers(
+                            cells,
+                            cell,
+                            caption=str(source.get("caption") or "").strip() or None,
+                        ),
                     },
                 )
             )
@@ -407,6 +424,44 @@ def _source_evidence_units(source: dict[str, object]) -> list[EvidenceUnit]:
                 )
             )
     return units
+
+
+def _table_cell_headers(
+    cells: list[dict[str, object]],
+    selected: dict[str, object],
+    *,
+    caption: str | None,
+) -> dict[str, object]:
+    row = int(selected.get("row") or 0)
+    column = int(selected.get("column") or 0)
+
+    def is_header(cell: dict[str, object], *, axis: Literal["row", "column"]) -> bool:
+        role = str(cell.get("role") or "").casefold()
+        if "head" in role:
+            return True
+        return int(cell.get("column") or 0) == 0 if axis == "row" else int(
+            cell.get("row") or 0
+        ) == 0
+
+    column_headers = [
+        str(cell["text"])
+        for cell in cells
+        if int(cell.get("column") or 0) == column
+        and int(cell.get("row") or 0) < row
+        and is_header(cell, axis="column")
+    ]
+    row_headers = [
+        str(cell["text"])
+        for cell in cells
+        if int(cell.get("row") or 0) == row
+        and int(cell.get("column") or 0) < column
+        and is_header(cell, axis="row")
+    ]
+    return {
+        "caption": caption,
+        "column_headers": column_headers,
+        "row_headers": row_headers,
+    }
 
 
 def build_model_evidence_units(
@@ -596,7 +651,9 @@ def load_evidence_sources(
                trim(COALESCE(caption || ' ', '') || COALESCE(linearized_text, '')) AS text,
                page_start, page_end, caption AS section, NULL AS char_start, bbox_json,
                ordinal AS source_ordinal, COALESCE(cells_json, '[]') AS cells_json
-        FROM parsed_tables WHERE parse_id = ? ORDER BY ordinal
+        FROM parsed_tables
+        WHERE parse_id = ? AND extraction_status = 'structured'
+        ORDER BY ordinal
         """,
         (parse_id,),
     ):

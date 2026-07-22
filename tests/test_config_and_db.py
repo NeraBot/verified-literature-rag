@@ -44,6 +44,8 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (5, "0005_cancellation_events.sql"),
         (6, "0006_corpus_retrieval_index.sql"),
         (7, "0007_extraction_unit_checkpoints.sql"),
+        (8, "0008_verification_batch_checkpoints.sql"),
+        (9, "0009_immutable_parser_components.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -69,6 +71,12 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "index_generations",
         "corpus_index_generations",
         "extraction_unit_checkpoints",
+        "verification_batch_checkpoints",
+        "parser_components",
+        "source_regions",
+        "region_extractions",
+        "parser_reconciliations",
+        "evidence_equivalence_decisions",
     }.issubset(tables)
 
 
@@ -104,6 +112,7 @@ def test_foreign_key_check_is_clean(database: Database) -> None:
 def test_worker_lease_must_outlast_parser_timeout(tmp_path) -> None:
     with pytest.raises(ValidationError, match="worker_lease_seconds"):
         Settings(
+            _env_file=None,
             data_dir=tmp_path,
             worker_lease_seconds=60,
             grobid_timeout_seconds=60,
@@ -135,6 +144,7 @@ def test_initialization_activates_new_provider_provenance_without_storing_secret
     tmp_path,
 ) -> None:
     configured = Settings(
+        _env_file=None,
         data_dir=tmp_path / "provider-data",
         remote_processing_enabled=True,
         extraction_provider_location="remote",

@@ -2,10 +2,20 @@ services:
   grobid:
     image: grobid/grobid:0.9.0-full
     init: true
-    restart: unless-stopped
+    restart: "on-failure:3"
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 2.0
+    pids_limit: 256
+    stop_grace_period: 10s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8070:8070"
-      - "8071:8071"
+      - "127.0.0.1:8070:8070"
     ulimits:
       core: 0
-
+      nofile:
+        soft: 1024
+        hard: 2048

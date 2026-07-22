@@ -6,10 +6,10 @@ import sqlite3
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
-from typing import Iterable, Literal
+from typing import Any, Iterable, Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
@@ -24,24 +24,85 @@ from verified_rag.worker import (
 
 TEI_NAMESPACE = "http://www.tei-c.org/ns/1.0"
 NS = {"tei": TEI_NAMESPACE}
-COORDINATE_ELEMENTS = ("p", "s", "head", "figure", "biblStruct", "note", "title")
+COORDINATE_ELEMENTS = (
+    "p",
+    "s",
+    "head",
+    "figure",
+    "formula",
+    "biblStruct",
+    "note",
+    "title",
+)
+COORDINATE_SYSTEM = "pdf_units_top_left"
+DEFAULT_MAX_TEI_BYTES = 128 * 1024 * 1024
 
 
-class SourceBox(BaseModel):
+class StrictParseModel(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class SourceBox(StrictParseModel):
     page: int = Field(gt=0)
-    x: float = Field(ge=0)
-    y: float = Field(ge=0)
-    width: float = Field(gt=0)
-    height: float = Field(gt=0)
+    x: float = Field(ge=0, allow_inf_nan=False)
+    y: float = Field(ge=0, allow_inf_nan=False)
+    width: float = Field(gt=0, allow_inf_nan=False)
+    height: float = Field(gt=0, allow_inf_nan=False)
 
 
-class PageSurface(BaseModel):
+class PageSurface(StrictParseModel):
     page: int = Field(gt=0)
-    width: float = Field(gt=0)
-    height: float = Field(gt=0)
+    width: float = Field(gt=0, allow_inf_nan=False)
+    height: float = Field(gt=0, allow_inf_nan=False)
 
 
-class ParsedChunk(BaseModel):
+def normalize_pixel_box(
+    *,
+    page: int,
+    x: float,
+    y: float,
+    width: float,
+    height: float,
+    image_width: float,
+    image_height: float,
+    page_surface: PageSurface,
+) -> SourceBox:
+    """Convert a top-left pixel box to the canonical PDF-page coordinate space."""
+    if page != page_surface.page:
+        raise SourceAnchorFailure("Pixel box page does not match its PDF page surface")
+    if image_width <= 0 or image_height <= 0:
+        raise SourceAnchorFailure("Rendered page dimensions must be positive")
+    try:
+        box = SourceBox(
+            page=page,
+            x=x * page_surface.width / image_width,
+            y=y * page_surface.height / image_height,
+            width=width * page_surface.width / image_width,
+            height=height * page_surface.height / image_height,
+        )
+    except ValueError as exc:
+        raise SourceAnchorFailure(f"Invalid pixel source coordinates: {exc}") from exc
+    _validate_box_within_surface(box, page_surface, tolerance=0.5)
+    return box
+
+
+def _validate_box_within_surface(
+    box: SourceBox, surface: PageSurface, *, tolerance: float = 1.0
+) -> None:
+    if box.page != surface.page:
+        raise SourceAnchorFailure(
+            f"Source box page {box.page} does not match page surface {surface.page}"
+        )
+    if (
+        box.x + box.width > surface.width + tolerance
+        or box.y + box.height > surface.height + tolerance
+    ):
+        raise SourceAnchorFailure(
+            f"Source coordinates exceed page {surface.page} dimensions"
+        )
+
+
+class ParsedChunk(StrictParseModel):
     ordinal: int = Field(ge=0)
     section: str | None = None
     text: str = Field(min_length=1)
@@ -49,15 +110,69 @@ class ParsedChunk(BaseModel):
     source_kind: Literal["text", "ocr"] = "text"
 
 
-class ParsedTable(BaseModel):
+class ParsedTableCell(StrictParseModel):
+    row: int = Field(ge=0)
+    column: int = Field(ge=0)
+    text: str = Field(min_length=1)
+    role: str | None = None
+    row_span: int = Field(default=1, ge=1)
+    column_span: int = Field(default=1, ge=1)
+    coords: list[SourceBox] = Field(default_factory=list)
+
+
+class ParsedTable(StrictParseModel):
     ordinal: int = Field(ge=0)
     caption: str | None = None
     linearized_text: str | None = None
-    cells: list[dict[str, object]] = Field(default_factory=list)
+    cells: list[ParsedTableCell] = Field(default_factory=list)
+    boxes: list[SourceBox]
+
+    @model_validator(mode="after")
+    def cells_have_unique_grid_origins(self) -> "ParsedTable":
+        origins = [(cell.row, cell.column) for cell in self.cells]
+        if len(origins) != len(set(origins)):
+            raise ValueError("table cells must have unique row and column origins")
+        if self.cells and not (self.linearized_text or "").strip():
+            raise ValueError("a structured table requires model-facing text")
+        return self
+
+
+class ParsedFormula(StrictParseModel):
+    ordinal: int = Field(ge=0)
+    latex: str | None = None
+    mathml: str | None = None
+    nearby_text: str | None = None
+    boxes: list[SourceBox]
+    confidence: float | None = Field(default=None, ge=0, le=1)
+
+    @model_validator(mode="after")
+    def has_symbol_preserving_representation(self) -> "ParsedFormula":
+        if not (self.latex or "").strip() and not (self.mathml or "").strip():
+            raise ValueError("a parsed formula requires LaTeX or MathML")
+        return self
+
+
+class ParsedFigure(StrictParseModel):
+    ordinal: int = Field(ge=0)
+    kind: Literal["figure", "chart"] = "figure"
+    caption: str | None = None
     boxes: list[SourceBox]
 
 
-class ParsedReference(BaseModel):
+class SpecialistPageSelection(StrictParseModel):
+    pages: list[int]
+    reasons: dict[int, list[str]]
+
+    @model_validator(mode="after")
+    def pages_and_reasons_match(self) -> "SpecialistPageSelection":
+        if self.pages != sorted(set(self.pages)):
+            raise ValueError("specialist pages must be sorted and unique")
+        if set(self.pages) != set(self.reasons):
+            raise ValueError("every specialist page requires routing reasons")
+        return self
+
+
+class ParsedReference(StrictParseModel):
     ordinal: int = Field(ge=0)
     raw_text: str = Field(min_length=1)
     title: str | None = None
@@ -67,13 +182,15 @@ class ParsedReference(BaseModel):
     boxes: list[SourceBox] = Field(default_factory=list)
 
 
-class ParsedDocument(BaseModel):
+class ParsedDocument(StrictParseModel):
     parser_name: str
     parser_version: str
     tei_xml: bytes
     pages: list[PageSurface]
     chunks: list[ParsedChunk]
     tables: list[ParsedTable] = Field(default_factory=list)
+    formulas: list[ParsedFormula] = Field(default_factory=list)
+    figures: list[ParsedFigure] = Field(default_factory=list)
     references: list[ParsedReference] = Field(default_factory=list)
 
 
@@ -87,6 +204,14 @@ class GrobidUnavailable(RetryableStepFailure):
 
 class GrobidRejected(PermanentStepFailure):
     code = "grobid_rejected"
+
+
+class ParserOutputLimitExceeded(PermanentStepFailure):
+    code = "parser_output_limit_exceeded"
+
+
+class SpecialistRoutingFailure(PermanentStepFailure):
+    code = "specialist_routing_rejected"
 
 
 def _local_name(element: ET.Element) -> str:
@@ -138,7 +263,19 @@ def _element_boxes(element: ET.Element) -> list[SourceBox]:
     return boxes
 
 
-def parse_grobid_tei(tei_xml: bytes, *, parser_version: str) -> ParsedDocument:
+def parse_grobid_tei(
+    tei_xml: bytes,
+    *,
+    parser_version: str,
+    max_bytes: int = DEFAULT_MAX_TEI_BYTES,
+) -> ParsedDocument:
+    if len(tei_xml) > max_bytes:
+        raise ParserOutputLimitExceeded(
+            f"GROBID output exceeds the configured {max_bytes}-byte limit"
+        )
+    upper_prefix = tei_xml[: min(len(tei_xml), 65536)].upper()
+    if b"<!DOCTYPE" in upper_prefix or b"<!ENTITY" in upper_prefix:
+        raise GrobidRejected("GROBID output contains a forbidden XML DTD or entity declaration")
     try:
         root = ET.fromstring(tei_xml)
     except ET.ParseError as exc:
@@ -165,23 +302,23 @@ def parse_grobid_tei(tei_xml: bytes, *, parser_version: str) -> ParsedDocument:
             figure.find("./tei:head", NS)
         )
         table_node = figure.find("./tei:table", NS)
-        structured_cells: list[dict[str, object]] = []
+        structured_cells: list[ParsedTableCell] = []
         if table_node is not None:
             for row_index, row in enumerate(table_node.findall("./tei:row", NS)):
                 for column_index, cell in enumerate(row.findall("./tei:cell", NS)):
                     value = _text(cell)
                     if value:
                         structured_cells.append(
-                            {
-                                "row": row_index,
-                                "column": column_index,
-                                "text": value,
-                                "role": cell.attrib.get("role"),
-                                "coords": [box.model_dump() for box in _element_boxes(cell)],
-                            }
+                            ParsedTableCell(
+                                row=row_index,
+                                column=column_index,
+                                text=value,
+                                role=cell.attrib.get("role"),
+                                coords=_element_boxes(cell),
+                            )
                         )
         content = " | ".join(
-            str(cell["text"]) for cell in structured_cells
+            cell.text for cell in structured_cells
         ) or _text(table_node)
         tables.append(
             ParsedTable(
@@ -190,6 +327,45 @@ def parse_grobid_tei(tei_xml: bytes, *, parser_version: str) -> ParsedDocument:
                 linearized_text=content or None,
                 cells=structured_cells,
                 boxes=_element_boxes(figure),
+            )
+        )
+
+    formulas: list[ParsedFormula] = []
+    for formula in root.findall(".//tei:formula", NS):
+        symbolic_text = _text(formula)
+        boxes = _element_boxes(formula)
+        if symbolic_text and boxes:
+            formulas.append(
+                ParsedFormula(
+                    ordinal=len(formulas),
+                    latex=symbolic_text,
+                    boxes=boxes,
+                )
+            )
+
+    figures: list[ParsedFigure] = []
+    for figure in root.findall(".//tei:figure", NS):
+        if figure.attrib.get("type") == "table":
+            continue
+        boxes = _element_boxes(figure)
+        if not boxes:
+            continue
+        caption = _text(figure.find("./tei:figDesc", NS)) or _text(
+            figure.find("./tei:head", NS)
+        )
+        figure_type = (figure.attrib.get("type") or "").casefold()
+        kind = (
+            "chart"
+            if figure_type in {"chart", "graph", "plot"}
+            or re.search(r"\b(chart|graph|plot)\b", caption, re.IGNORECASE)
+            else "figure"
+        )
+        figures.append(
+            ParsedFigure(
+                ordinal=len(figures),
+                kind=kind,
+                caption=caption or None,
+                boxes=boxes,
             )
         )
 
@@ -228,7 +404,78 @@ def parse_grobid_tei(tei_xml: bytes, *, parser_version: str) -> ParsedDocument:
         pages=sorted(pages, key=lambda item: item.page),
         chunks=chunks,
         tables=tables,
+        formulas=formulas,
+        figures=figures,
         references=references,
+    )
+
+
+_SPECIALIST_CAPTION = re.compile(
+    r"\b(?:table|figure|fig\.?|chart|graph|plot|equation|eq\.?)\s*\(?[A-Z]?\d+",
+    re.IGNORECASE,
+)
+_MATH_SIGNAL = re.compile(r"[=∑∫√±≤≥≈]|\b(?:p|r)\s*[<=>]\s*0?\.\d+", re.IGNORECASE)
+
+
+def select_specialist_pages(
+    document: ParsedDocument,
+    *,
+    page_count: int,
+    short_document_full_scan_pages: int,
+    neighbor_pages: int,
+    max_routed_pages: int,
+) -> SpecialistPageSelection:
+    """Conservatively route likely specialist pages without trusting one detector."""
+    reasons: dict[int, set[str]] = {}
+
+    def add(page: int, reason: str) -> None:
+        if 1 <= page <= page_count:
+            reasons.setdefault(page, set()).add(reason)
+
+    for table in document.tables:
+        for box in table.boxes:
+            add(box.page, "grobid_table")
+    for formula in document.formulas:
+        for box in formula.boxes:
+            add(box.page, "grobid_formula")
+    for figure in document.figures:
+        for box in figure.boxes:
+            add(box.page, f"grobid_{figure.kind}")
+
+    page_characters: Counter[int] = Counter()
+    for chunk in document.chunks:
+        chunk_pages = {box.page for box in chunk.boxes}
+        for page in chunk_pages:
+            page_characters[page] += len(chunk.text)
+            if _SPECIALIST_CAPTION.search(chunk.text):
+                add(page, "caption_text_signal")
+            if _MATH_SIGNAL.search(chunk.text):
+                add(page, "mathematical_text_signal")
+
+    if page_count <= short_document_full_scan_pages:
+        for page in range(1, page_count + 1):
+            add(page, "short_document_recall_scan")
+    elif page_characters:
+        last_body_page = max(page_characters)
+        for page in range(2, last_body_page + 1):
+            if page_characters.get(page, 0) < 80:
+                add(page, "sparse_grobid_body_text")
+
+    primary_pages = sorted(reasons)
+    for page in primary_pages:
+        for offset in range(1, neighbor_pages + 1):
+            add(page - offset, "adjacent_to_specialist_page")
+            add(page + offset, "adjacent_to_specialist_page")
+
+    pages = sorted(reasons)
+    if len(pages) > max_routed_pages:
+        raise SpecialistRoutingFailure(
+            f"Specialist routing selected {len(pages)} pages, exceeding the configured "
+            f"limit of {max_routed_pages}; increase the limit or inspect the PDF layout"
+        )
+    return SpecialistPageSelection(
+        pages=pages,
+        reasons={page: sorted(reasons[page]) for page in pages},
     )
 
 
@@ -283,10 +530,10 @@ def validate_source_anchors(document: ParsedDocument, *, expected_page_count: in
             surface = surfaces.get(box.page)
             if surface is None:
                 raise SourceAnchorFailure(f"{label} points to unknown page {box.page}")
-            if box.x + box.width > surface.width + 1 or box.y + box.height > surface.height + 1:
-                raise SourceAnchorFailure(
-                    f"{label} coordinates exceed page {box.page} dimensions"
-                )
+            try:
+                _validate_box_within_surface(box, surface)
+            except SourceAnchorFailure as exc:
+                raise SourceAnchorFailure(f"{label} {exc.message}") from exc
 
 
 def _all_anchored_items(
@@ -296,6 +543,10 @@ def _all_anchored_items(
         yield f"chunk {chunk.ordinal}", chunk.boxes
     for table in document.tables:
         yield f"table {table.ordinal}", table.boxes
+    for formula in document.formulas:
+        yield f"formula {formula.ordinal}", formula.boxes
+    for figure in document.figures:
+        yield f"{figure.kind} {figure.ordinal}", figure.boxes
 
 
 class GrobidClient:
@@ -318,7 +569,8 @@ class GrobidClient:
                 version_response = client.get(f"{base_url}/api/version")
                 version_response.raise_for_status()
                 with pdf_path.open("rb") as source:
-                    response = client.post(
+                    with client.stream(
+                        "POST",
                         f"{base_url}/api/processFulltextDocument",
                         files={"input": (pdf_path.name, source, "application/pdf")},
                         data={
@@ -326,8 +578,15 @@ class GrobidClient:
                             "includeRawCitations": "1",
                             "teiCoordinates": list(COORDINATE_ELEMENTS),
                         },
-                    )
-                response.raise_for_status()
+                    ) as response:
+                        response.raise_for_status()
+                        output = bytearray()
+                        for chunk in response.iter_bytes():
+                            output.extend(chunk)
+                            if len(output) > self.settings.parser_max_output_bytes:
+                                raise ParserOutputLimitExceeded(
+                                    "GROBID output exceeded the configured parser output limit"
+                                )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise GrobidUnavailable(f"GROBID is unreachable: {exc}") from exc
         except httpx.HTTPStatusError as exc:
@@ -337,7 +596,9 @@ class GrobidClient:
                 ) from exc
             raise GrobidRejected(f"GROBID rejected the PDF: HTTP {exc.response.status_code}") from exc
         return parse_grobid_tei(
-            response.content, parser_version=version_response.text.strip()
+            bytes(output),
+            parser_version=version_response.text.strip(),
+            max_bytes=self.settings.parser_max_output_bytes,
         )
 
 
@@ -347,10 +608,16 @@ class I1ParseHandler:
         database: Database,
         settings: Settings,
         client: GrobidClient | None = None,
+        layout_client: Any | None = None,
     ):
         self.database = database
         self.settings = settings
         self.client = client or GrobidClient(settings)
+        if layout_client is None and settings.docling_enabled:
+            from verified_rag.docling import DoclingClient
+
+            layout_client = DoclingClient(settings)
+        self.layout_client = layout_client
 
     def __call__(self, claim: RunClaim) -> StepOutcome:
         with self.database.connection() as connection:
@@ -371,6 +638,28 @@ class I1ParseHandler:
 
         parsed = self.client.parse_pdf(pdf_path)
         validate_source_anchors(parsed, expected_page_count=row["page_count"])
+        routing = select_specialist_pages(
+            parsed,
+            page_count=row["page_count"],
+            short_document_full_scan_pages=(
+                self.settings.docling_short_document_full_scan_pages
+            ),
+            neighbor_pages=self.settings.docling_neighbor_pages,
+            max_routed_pages=(
+                self.settings.docling_max_routed_pages
+                if self.layout_client is not None
+                else row["page_count"]
+            ),
+        )
+        layout = (
+            self.layout_client.parse_pdf(pdf_path, parsed.pages, routing.pages)
+            if self.layout_client is not None and routing.pages
+            else None
+        )
+        if layout is not None and layout.routed_pages != routing.pages:
+            raise SourceAnchorFailure(
+                "Docling output page ranges do not match the immutable routing decision"
+            )
         parse_id = new_id("parse")
         run_directory = self.settings.staged_run_dir / claim.run_id
         run_directory.mkdir(parents=True, exist_ok=True)
@@ -379,13 +668,137 @@ class I1ParseHandler:
         relative_tei_path = tei_path.relative_to(data_root).as_posix()
         tei_sha256 = hashlib.sha256(parsed.tei_xml).hexdigest()
         created_at = utc_now()
+        structure_component_id = new_id("parser_component")
+        table_component_id = new_id("parser_component")
+        table_records: list[dict[str, object]] = []
+        for table in parsed.tables:
+            cells = [cell.model_dump() for cell in table.cells]
+            structured_json = canonical_json(
+                {"caption": table.caption, "cells": cells}
+            )
+            table_records.append(
+                {
+                    "table": table,
+                    "cells_json": canonical_json(cells),
+                    "structured_json": structured_json,
+                    "structure_sha256": hashlib.sha256(
+                        structured_json.encode("utf-8")
+                    ).hexdigest(),
+                    "source_region_id": new_id("source_region"),
+                    "region_extraction_id": new_id("region_extraction"),
+                }
+            )
+        table_component_output = canonical_json(
+            [record["structured_json"] for record in table_records]
+        )
+        table_component_sha256 = hashlib.sha256(
+            table_component_output.encode("utf-8")
+        ).hexdigest()
+        grobid_formula_records = [
+            {
+                "formula": formula,
+                "structured_json": canonical_json(formula.model_dump()),
+                "source_region_id": new_id("source_region"),
+                "region_extraction_id": new_id("region_extraction"),
+            }
+            for formula in parsed.formulas
+        ]
+        grobid_figure_records = [
+            {
+                "figure": figure,
+                "structured_json": canonical_json(figure.model_dump()),
+                "source_region_id": new_id("source_region"),
+                "region_extraction_id": new_id("region_extraction"),
+            }
+            for figure in parsed.figures
+        ]
+        layout_records: list[dict[str, object]] = []
+        formula_records: list[dict[str, object]] = []
+        figure_records: list[dict[str, object]] = []
+        layout_components: dict[str, tuple[str, str]] = {}
+        reconciliations: list[Any] = []
+        docling_json_path: Path | None = None
+        markdown_path: Path | None = None
+        relative_docling_path: str | None = None
+        relative_markdown_path: str | None = None
+        if layout is not None:
+            from verified_rag.docling import reconcile_tables, table_structure
+
+            docling_json_path = run_directory / "document.docling.json"
+            markdown_path = run_directory / "document.machine.md"
+            docling_json_path.write_bytes(layout.raw_json)
+            markdown_path.write_text(layout.markdown, encoding="utf-8")
+            relative_docling_path = docling_json_path.relative_to(data_root).as_posix()
+            relative_markdown_path = markdown_path.relative_to(data_root).as_posix()
+            reconciliations = reconcile_tables(parsed.tables, layout.tables)
+            verdicts = {item.specialist_ordinal: item for item in reconciliations}
+            for table in layout.tables:
+                cells = [cell.model_dump() for cell in table.cells]
+                structured_json = table_structure(table)
+                verdict = verdicts[table.ordinal]
+                layout_records.append(
+                    {
+                        "table": table,
+                        "cells_json": canonical_json(cells),
+                        "structured_json": structured_json,
+                        "structure_sha256": hashlib.sha256(structured_json.encode()).hexdigest(),
+                        "source_region_id": new_id("source_region"),
+                        "region_extraction_id": new_id("region_extraction"),
+                        "verdict": verdict.verdict,
+                    }
+                )
+            for formula in layout.formulas:
+                structured_json = canonical_json(formula.model_dump())
+                formula_records.append(
+                    {
+                        "formula": formula,
+                        "structured_json": structured_json,
+                        "content_sha256": hashlib.sha256(structured_json.encode()).hexdigest(),
+                        "source_region_id": new_id("source_region"),
+                        "region_extraction_id": new_id("region_extraction"),
+                    }
+                )
+            for figure in layout.figures:
+                structured_json = canonical_json(figure.model_dump())
+                figure_records.append(
+                    {
+                        "figure": figure,
+                        "structured_json": structured_json,
+                        "content_sha256": hashlib.sha256(structured_json.encode()).hexdigest(),
+                        "source_region_id": new_id("source_region"),
+                        "region_extraction_id": new_id("region_extraction"),
+                    }
+                )
+            layout_components = {
+                "layout": (
+                    new_id("parser_component"),
+                    hashlib.sha256(layout.raw_json).hexdigest(),
+                ),
+                "table": (
+                    new_id("parser_component"),
+                    hashlib.sha256(
+                        canonical_json([record["structured_json"] for record in layout_records]).encode()
+                    ).hexdigest(),
+                ),
+                "formula": (
+                    new_id("parser_component"),
+                    hashlib.sha256(
+                        canonical_json([record["structured_json"] for record in formula_records]).encode()
+                    ).hexdigest(),
+                ),
+                "markdown": (
+                    new_id("parser_component"),
+                    hashlib.sha256(layout.markdown.encode("utf-8")).hexdigest(),
+                ),
+            }
         page_counts = Counter(
             box.page for chunk in parsed.chunks for box in chunk.boxes
         )
         page_map = {
-            "coordinate_system": "pdf_units_top_left",
+            "coordinate_system": COORDINATE_SYSTEM,
             "pages": [page.model_dump() for page in parsed.pages],
             "anchored_chunks_by_page": dict(sorted(page_counts.items())),
+            "specialist_routing": routing.model_dump(),
         }
 
         def persist(connection: sqlite3.Connection) -> None:
@@ -412,6 +825,101 @@ class I1ParseHandler:
                     created_at,
                 ),
             )
+            if layout is not None:
+                for artifact_kind, artifact_uri, checksum in (
+                    (
+                        "docling_json",
+                        relative_docling_path,
+                        layout_components["layout"][1],
+                    ),
+                    (
+                        "machine_markdown",
+                        relative_markdown_path,
+                        layout_components["markdown"][1],
+                    ),
+                ):
+                    connection.execute(
+                        """
+                        INSERT INTO run_artifacts (
+                          artifact_id, run_id, artifact_kind, store_kind, artifact_uri,
+                          checksum, status, metadata_json, created_at
+                        ) VALUES (?, ?, ?, 'filesystem', ?, ?, 'verified', ?, ?)
+                        """,
+                        (
+                            new_id("artifact"), claim.run_id, artifact_kind, artifact_uri,
+                            checksum,
+                            canonical_json(
+                                {
+                                    "parse_id": parse_id,
+                                    "parser": layout.parser_name,
+                                    "parser_version": layout.parser_version,
+                                    "human_authority": False,
+                                }
+                            ),
+                            created_at,
+                        ),
+                    )
+            for component_id, component_role, output_sha256 in (
+                (structure_component_id, "structure", tei_sha256),
+                (table_component_id, "table", table_component_sha256),
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO parser_components (
+                      parser_component_id, parse_id, document_version_id,
+                      component_role, parser_name, parser_version, config_json,
+                      output_sha256, status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?)
+                    """,
+                    (
+                        component_id,
+                        parse_id,
+                        claim.document_version_id,
+                        component_role,
+                        parsed.parser_name,
+                        parsed.parser_version,
+                        canonical_json(
+                            {
+                                "coordinate_system": COORDINATE_SYSTEM,
+                                "tei_coordinates": list(COORDINATE_ELEMENTS),
+                            }
+                        ),
+                        output_sha256,
+                        created_at,
+                    ),
+                )
+            if layout is not None:
+                for component_role, (component_id, output_sha256) in layout_components.items():
+                    connection.execute(
+                        """
+                        INSERT INTO parser_components (
+                          parser_component_id, parse_id, document_version_id,
+                          component_role, parser_name, parser_version, config_json,
+                          output_sha256, status, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?)
+                        """,
+                        (
+                            component_id,
+                            parse_id,
+                            claim.document_version_id,
+                            component_role,
+                            layout.parser_name,
+                            layout.parser_version,
+                            canonical_json(
+                                {
+                                    "coordinate_system": COORDINATE_SYSTEM,
+                                    "remote_services": False,
+                                    "external_plugins": False,
+                                    "table_mode": "accurate",
+                                    "artifact_is_authority": False,
+                                    "routed_pages": routing.pages,
+                                    "routing_reasons": routing.reasons,
+                                }
+                            ),
+                            output_sha256,
+                            created_at,
+                        ),
+                    )
             for page in parsed.pages:
                 connection.execute(
                     """
@@ -462,30 +970,299 @@ class I1ParseHandler:
                         created_at,
                     ),
                 )
-            for table in parsed.tables:
+            for record in table_records:
+                table = record["table"]
                 pages = [box.page for box in table.boxes]
+                bbox_json = canonical_json(
+                    [box.model_dump() for box in table.boxes]
+                )
                 connection.execute(
                     """
-                    INSERT INTO parsed_tables (
-                      table_id, parse_id, document_version_id, ordinal, page_start,
-                      page_end, bbox_json, caption, linearized_text, cells_json,
-                      extraction_status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?)
+                    INSERT INTO source_regions (
+                      source_region_id, parse_id, document_version_id,
+                      detector_component_id, region_kind, ordinal, page_start,
+                      page_end, bbox_json, coordinate_system, created_at
+                    ) VALUES (?, ?, ?, ?, 'table', ?, ?, ?, ?, ?, ?)
                     """,
                     (
-                        new_id("table"),
+                        record["source_region_id"],
                         parse_id,
                         claim.document_version_id,
+                        table_component_id,
                         table.ordinal,
                         min(pages),
                         max(pages),
-                        canonical_json([box.model_dump() for box in table.boxes]),
-                        table.caption,
-                        table.linearized_text,
-                        canonical_json(table.cells),
+                        bbox_json,
+                        COORDINATE_SYSTEM,
                         created_at,
                     ),
                 )
+                connection.execute(
+                    """
+                    INSERT INTO region_extractions (
+                      region_extraction_id, source_region_id, parse_id,
+                      document_version_id, parser_component_id, structured_json,
+                      display_text, content_sha256, confidence,
+                      extraction_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'structured', ?)
+                    """,
+                    (
+                        record["region_extraction_id"],
+                        record["source_region_id"],
+                        parse_id,
+                        claim.document_version_id,
+                        table_component_id,
+                        record["structured_json"],
+                        table.linearized_text,
+                        record["structure_sha256"],
+                        created_at,
+                    ),
+                )
+                if layout is None:
+                    connection.execute(
+                        """
+                        INSERT INTO parsed_tables (
+                          table_id, parse_id, document_version_id, ordinal, page_start,
+                          page_end, bbox_json, caption, linearized_text, cells_json,
+                          extraction_status, created_at, source_region_id,
+                          structure_sha256, reconciliation_status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?, ?, ?, 'unreviewed')
+                        """,
+                        (
+                            new_id("table"),
+                            parse_id,
+                            claim.document_version_id,
+                            table.ordinal,
+                            min(pages),
+                            max(pages),
+                            bbox_json,
+                            table.caption,
+                            table.linearized_text,
+                            record["cells_json"],
+                            created_at,
+                            record["source_region_id"],
+                            record["structure_sha256"],
+                        ),
+                    )
+            for record in grobid_formula_records:
+                formula = record["formula"]
+                pages = [box.page for box in formula.boxes]
+                bbox_json = canonical_json([box.model_dump() for box in formula.boxes])
+                content_sha256 = hashlib.sha256(
+                    record["structured_json"].encode()
+                ).hexdigest()
+                connection.execute(
+                    """
+                    INSERT INTO source_regions (
+                      source_region_id, parse_id, document_version_id,
+                      detector_component_id, region_kind, ordinal, page_start,
+                      page_end, bbox_json, coordinate_system, created_at
+                    ) VALUES (?, ?, ?, ?, 'formula', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["source_region_id"], parse_id, claim.document_version_id,
+                        structure_component_id, formula.ordinal, min(pages), max(pages),
+                        bbox_json, COORDINATE_SYSTEM, created_at,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO region_extractions (
+                      region_extraction_id, source_region_id, parse_id,
+                      document_version_id, parser_component_id, structured_json,
+                      display_text, content_sha256, confidence,
+                      extraction_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?)
+                    """,
+                    (
+                        record["region_extraction_id"], record["source_region_id"], parse_id,
+                        claim.document_version_id, structure_component_id,
+                        record["structured_json"], formula.latex or formula.mathml,
+                        content_sha256, formula.confidence, created_at,
+                    ),
+                )
+            for record in grobid_figure_records:
+                figure = record["figure"]
+                pages = [box.page for box in figure.boxes]
+                bbox_json = canonical_json([box.model_dump() for box in figure.boxes])
+                content_sha256 = hashlib.sha256(
+                    record["structured_json"].encode()
+                ).hexdigest()
+                connection.execute(
+                    """
+                    INSERT INTO source_regions (
+                      source_region_id, parse_id, document_version_id,
+                      detector_component_id, region_kind, ordinal, page_start,
+                      page_end, bbox_json, coordinate_system, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["source_region_id"], parse_id, claim.document_version_id,
+                        structure_component_id, figure.kind, figure.ordinal,
+                        min(pages), max(pages), bbox_json, COORDINATE_SYSTEM, created_at,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO region_extractions (
+                      region_extraction_id, source_region_id, parse_id,
+                      document_version_id, parser_component_id, structured_json,
+                      display_text, content_sha256, confidence,
+                      extraction_status, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'structured', ?)
+                    """,
+                    (
+                        record["region_extraction_id"], record["source_region_id"], parse_id,
+                        claim.document_version_id, structure_component_id,
+                        record["structured_json"], figure.caption, content_sha256, created_at,
+                    ),
+                )
+            if layout is not None:
+                layout_component_id = layout_components["layout"][0]
+                specialist_table_component_id = layout_components["table"][0]
+                formula_component_id = layout_components["formula"][0]
+                for record in layout_records:
+                    table = record["table"]
+                    pages = [box.page for box in table.boxes]
+                    bbox_json = canonical_json([box.model_dump() for box in table.boxes])
+                    connection.execute(
+                        """
+                        INSERT INTO source_regions (
+                          source_region_id, parse_id, document_version_id,
+                          detector_component_id, region_kind, ordinal, page_start,
+                          page_end, bbox_json, coordinate_system, created_at
+                        ) VALUES (?, ?, ?, ?, 'table', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            record["source_region_id"], parse_id, claim.document_version_id,
+                            layout_component_id, table.ordinal, min(pages), max(pages),
+                            bbox_json, COORDINATE_SYSTEM, created_at,
+                        ),
+                    )
+                    status = "failed" if record["verdict"] == "material_conflict" else "structured"
+                    connection.execute(
+                        """
+                        INSERT INTO region_extractions (
+                          region_extraction_id, source_region_id, parse_id,
+                          document_version_id, parser_component_id, structured_json,
+                          display_text, content_sha256, confidence,
+                          extraction_status, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                        """,
+                        (
+                            record["region_extraction_id"], record["source_region_id"], parse_id,
+                            claim.document_version_id, specialist_table_component_id,
+                            record["structured_json"], table.linearized_text,
+                            record["structure_sha256"], status, created_at,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO parsed_tables (
+                          table_id, parse_id, document_version_id, ordinal, page_start,
+                          page_end, bbox_json, caption, linearized_text, cells_json,
+                          extraction_status, created_at, source_region_id,
+                          structure_sha256, reconciliation_status
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            new_id("table"), parse_id, claim.document_version_id, table.ordinal,
+                            min(pages), max(pages), bbox_json, table.caption,
+                            table.linearized_text, record["cells_json"], status, created_at,
+                            record["source_region_id"], record["structure_sha256"], record["verdict"],
+                        ),
+                    )
+                for record in formula_records:
+                    formula = record["formula"]
+                    pages = [box.page for box in formula.boxes]
+                    bbox_json = canonical_json([box.model_dump() for box in formula.boxes])
+                    connection.execute(
+                        """
+                        INSERT INTO source_regions (
+                          source_region_id, parse_id, document_version_id,
+                          detector_component_id, region_kind, ordinal, page_start,
+                          page_end, bbox_json, coordinate_system, created_at
+                        ) VALUES (?, ?, ?, ?, 'formula', ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            record["source_region_id"], parse_id, claim.document_version_id,
+                            layout_component_id, formula.ordinal, min(pages), max(pages),
+                            bbox_json, COORDINATE_SYSTEM, created_at,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO region_extractions (
+                          region_extraction_id, source_region_id, parse_id,
+                          document_version_id, parser_component_id, structured_json,
+                          display_text, content_sha256, confidence,
+                          extraction_status, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?)
+                        """,
+                        (
+                            record["region_extraction_id"], record["source_region_id"], parse_id,
+                            claim.document_version_id, formula_component_id,
+                            record["structured_json"], formula.latex or formula.mathml,
+                            record["content_sha256"], formula.confidence, created_at,
+                        ),
+                    )
+                for record in figure_records:
+                    figure = record["figure"]
+                    pages = [box.page for box in figure.boxes]
+                    bbox_json = canonical_json([box.model_dump() for box in figure.boxes])
+                    connection.execute(
+                        """
+                        INSERT INTO source_regions (
+                          source_region_id, parse_id, document_version_id,
+                          detector_component_id, region_kind, ordinal, page_start,
+                          page_end, bbox_json, coordinate_system, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            record["source_region_id"], parse_id, claim.document_version_id,
+                            layout_component_id, figure.kind, figure.ordinal, min(pages),
+                            max(pages), bbox_json, COORDINATE_SYSTEM, created_at,
+                        ),
+                    )
+                    connection.execute(
+                        """
+                        INSERT INTO region_extractions (
+                          region_extraction_id, source_region_id, parse_id,
+                          document_version_id, parser_component_id, structured_json,
+                          display_text, content_sha256, confidence,
+                          extraction_status, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'structured', ?)
+                        """,
+                        (
+                            record["region_extraction_id"], record["source_region_id"], parse_id,
+                            claim.document_version_id, layout_component_id,
+                            record["structured_json"], figure.caption,
+                            record["content_sha256"], created_at,
+                        ),
+                    )
+                grobid_by_ordinal = {record["table"].ordinal: record for record in table_records}
+                layout_by_ordinal = {record["table"].ordinal: record for record in layout_records}
+                for decision in reconciliations:
+                    if decision.structure_ordinal is None:
+                        continue
+                    left = grobid_by_ordinal[decision.structure_ordinal]
+                    right = layout_by_ordinal[decision.specialist_ordinal]
+                    connection.execute(
+                        """
+                        INSERT INTO parser_reconciliations (
+                          reconciliation_id, parse_id, source_region_id,
+                          left_region_extraction_id, right_region_extraction_id,
+                          verdict, policy_version, details_json, decided_by, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'deterministic', ?)
+                        """,
+                        (
+                            new_id("reconciliation"), parse_id, right["source_region_id"],
+                            left["region_extraction_id"], right["region_extraction_id"],
+                            decision.verdict, "table-structure-v1",
+                            canonical_json({**decision.details, "bbox_iou": decision.overlap}),
+                            created_at,
+                        ),
+                    )
             for reference in parsed.references:
                 connection.execute(
                     """
@@ -536,6 +1313,16 @@ class I1ParseHandler:
                 "page_count": len(parsed.pages),
                 "chunk_count": len(parsed.chunks),
                 "table_count": len(parsed.tables),
+                "specialist_table_count": len(layout.tables) if layout is not None else 0,
+                "specialist_routed_pages": routing.pages,
+                "specialist_routing_reasons": routing.reasons,
+                "formula_count": len(layout.formulas) if layout is not None else 0,
+                "figure_count": len(layout.figures) if layout is not None else 0,
+                "table_conflict_count": sum(
+                    decision.verdict == "material_conflict" for decision in reconciliations
+                ),
+                "docling_path": relative_docling_path,
+                "machine_markdown_path": relative_markdown_path,
                 "reference_count": len(parsed.references),
             },
             persist=persist,

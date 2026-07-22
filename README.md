@@ -22,6 +22,23 @@ a durable ingestion run. The single worker then executes:
 4. `I6_activate`: checksum a rebuildable run index and atomically expose only
    the verified extraction in SQLite.
 
+Each parse is an immutable bundle of versioned parser components. GROBID provides
+scholarly structure, while the optional pinned Docling layout extra can provide
+specialist tables, formulas, and a hidden machine-facing Markdown projection.
+Every component region is normalized to PDF-page coordinates. Docling tables that
+materially disagree with an overlapping GROBID table are retained in the audit
+bundle but marked failed and excluded from claim extraction. The original PDF is
+always the human citation authority, and structured numeric values must occur in
+their exact supporting quotation before contextual model verification.
+
+Docling is routed rather than run blindly over every long paper. GROBID table,
+formula, figure, and chart regions are combined with caption/math text signals and
+sparse-body-page detection. Adjacent pages are included for continued tables and
+captions. Papers of six pages or fewer receive a conservative full scan; longer
+papers process only the selected contiguous page ranges. The immutable page map
+records every routed page and reason. Docling-detected pictures/charts are retained
+as inspectable regions, but plotted values are not treated as extracted data.
+
 Pending and staged papers are never queryable. Failed fields block activation
 until a changed extraction is retried or the field is explicitly excluded with
 an audit record. Fast lookup returns only current verified or qualified claims
@@ -58,6 +75,8 @@ latest aggregate result, never the hidden question text.
 
 ```powershell
 python -m pip install -e ".[dev]"
+# Optional local table/formula specialist:
+python -m pip install -e ".[dev,layout]"
 docker compose up -d grobid
 verified-rag init-db
 verified-rag serve
@@ -71,6 +90,38 @@ pytest
 
 Configuration uses `VRAG_` environment variables; see `.env.example`. Runtime
 state defaults to `./data` and is ignored by Git.
+
+### Parser A/B evaluation
+
+Use the isolated parser benchmark to compare GROBID alone with GROBID plus
+selectively routed Docling without registering papers or touching the active
+SQLite/LanceDB library:
+
+```powershell
+verified-rag parser-ab --pdf .\papers\table.pdf .\papers\formula.pdf
+```
+
+Each repetition performs one whole-document GROBID parse and gives that exact
+same immutable parse to both comparison arms. The report records routed pages,
+parser versions, timing, structural counts, table reconciliation verdicts,
+checksums, TEI, Docling JSON, and hidden Markdown under
+`data/evaluations/parser-ab/`. Use `--repetitions 2` for basic run-to-run timing
+variance or `--output-dir` for a dedicated evaluation location. Count increases
+are deliberately labelled as discoveries rather than accuracy: score useful,
+missed, distorted, or invented content against the original PDF before deciding
+whether the specialist path wins.
+
+Docling is deliberately disabled by default. After installing the `layout` extra,
+set `VRAG_DOCLING_ENABLED=true` and increase `VRAG_WORKER_LEASE_SECONDS` to more
+than the Docling timeout plus 15 seconds. The subprocess has a hard wall-clock
+limit, a memory/process limit, bounded output, no remote services, and no external
+plugins. Its JSON and Markdown artifacts remain private local processing outputs;
+they are never substituted for the raw-PDF evidence view.
+The 8 GB subprocess ceiling is a measured safe default for combined table/formula
+processing on the current Windows test machine; a 4 GB ceiling failed safely with
+an allocation error. This is a hard ceiling, not expected steady-state usage.
+`VRAG_DOCLING_MAX_ROUTED_PAGES`, `VRAG_DOCLING_NEIGHBOR_PAGES`, and
+`VRAG_DOCLING_SHORT_DOCUMENT_FULL_SCAN_PAGES` bound and tune selective processing.
 
 Open `http://127.0.0.1:8000/ask` for plain-language, one-paper grounded answers,
 including suggested questions and useful coverage guidance when no verified claim
@@ -96,7 +147,10 @@ unit is saved durably before the next model call, so retries reuse completed wor
 and cancellation stops at a safe section boundary. I3 performs deterministic
 existence and page-anchor checks first, then batches only the eligible contextual
 model judgments. `VRAG_EXTRACTION_UNIT_MAX_CHARS` and
-`VRAG_VERIFICATION_BATCH_SIZE` provide conservative laptop tuning controls.
+`VRAG_EXTRACTION_EVIDENCE_BATCH_SIZE` bound input and structured output inside
+each durable extraction unit; `VRAG_VERIFICATION_BATCH_SIZE` bounds contextual
+verification calls. These provide conservative laptop tuning controls without
+discarding source material.
 
 The Compose service pins the official `grobid/grobid:0.9.0-full` image. The
 full image is selected for extraction accuracy; Docker-host GPU support should

@@ -24,6 +24,7 @@ def make_pdf(page_count: int = 1, *, marker: str | None = None) -> bytes:
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
+        _env_file=None,
         data_dir=tmp_path / "data",
         health_corpus_dir=tmp_path / "health-corpus",
         max_upload_bytes=2 * 1024 * 1024,
