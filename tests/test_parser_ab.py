@@ -82,6 +82,11 @@ def _specialist(*, routed_pages: list[int] | None = None) -> DoclingParse:
         formulas=[ParsedFormula(ordinal=0, latex="p < 0.05", boxes=[BOX])],
         figures=[ParsedFigure(ordinal=0, kind="chart", caption="Figure 1", boxes=[BOX])],
         routed_pages=routed_pages or [1],
+        resource_usage={
+            "wall_seconds": 0.25,
+            "peak_job_memory_bytes": 4096,
+            "cpu_user_seconds": 0.1,
+        },
     )
 
 
@@ -144,6 +149,11 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
     }
     assert structure.calls == 2
     assert layout.calls == [[1], [1]]
+    assert report["compute_metrics"]["comparable_successful_pairs"] == 2
+    assert report["compute_metrics"]["routed_page_attempts"] == 2
+    assert report["compute_metrics"]["combined_to_grobid_time_multiplier"] > 1
+    assert report["compute_metrics"]["peak_isolated_job_memory_bytes"] == 4096
+    assert report["compute_metrics"]["isolated_cpu_user_seconds"] == 0.2
     attempt = report["cases"][0]["attempts"][0]
     assert attempt["baseline"]["counts"]["tables"] == 1
     assert attempt["specialist"]["counts"] == {
@@ -156,11 +166,111 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
     assert attempt["comparison"]["pair_valid"] is True
     assert attempt["comparison"]["requires_pdf_review"] is True
     assert attempt["comparison"]["material_table_conflicts"] == 0
+    assert attempt["comparison"]["specialist_formulas_unverified"] == 1
+    assert attempt["comparison"]["effective_selection_policy"] == (
+        "precision-preserving-fusion-v2"
+    )
+    assert attempt["comparison"]["effective_counts"] == {
+        "tables": 1,
+        "formulas": 1,
+        "figures_and_charts": 1,
+    }
+    assert attempt["specialist"]["effective_selection"] == {
+        "policy_version": "precision-preserving-fusion-v2",
+        "prose_source": "grobid",
+        "tables": {
+            "grobid_ordinals": [],
+            "specialist_ordinals": [0],
+            "grobid_payload_by_specialist": {},
+            "count": 1,
+            "cell_count": 4,
+        },
+        "formulas": {
+            "grobid_ordinals": [],
+            "specialist_ordinals": [0],
+            "grobid_payload_by_specialist": {},
+            "count": 1,
+        },
+        "figures_and_charts": {
+            "grobid_ordinals": [],
+            "specialist_ordinals": [0],
+            "grobid_payload_by_specialist": {},
+            "count": 1,
+        },
+        "withheld_specialist": {
+            "tables": 0,
+            "formulas": 0,
+            "figures_and_charts": 0,
+        },
+        "withheld_grobid": {
+            "tables": 1,
+            "formulas": 0,
+            "figures_and_charts": 0,
+        },
+    }
+    assert attempt["specialist"]["formula_reconciliation_verdicts"] == {
+        "insufficient": 1
+    }
+    assert attempt["comparison"]["compute_deltas"]["time_multiplier"] > 1
+    assert attempt["baseline"]["artifacts"]["tei_bytes"] > 0
+    assert attempt["specialist"]["artifacts"]["json_bytes"] > 0
+    assert attempt["specialist"]["artifacts"]["markdown_bytes"] > 0
+    assert Path(
+        attempt["specialist"]["artifacts"]["hybrid_selection_path"]
+    ).is_file()
+    assert attempt["specialist"]["artifacts"]["hybrid_selection_sha256"]
+    assert attempt["specialist"]["compute"]["isolated_process"] == {
+        "wall_seconds": 0.25,
+        "peak_job_memory_bytes": 4096,
+        "cpu_user_seconds": 0.1,
+    }
     report_path = Path(report["report_path"])
     assert json.loads(report_path.read_text(encoding="utf-8"))["evaluation_id"] == report[
         "evaluation_id"
     ]
     assert not list((tmp_path / "evaluations").rglob("app.db"))
+
+
+def test_parser_ab_reports_symbol_verified_formula_metrics(settings, tmp_path: Path) -> None:
+    document = _document().model_copy(
+        update={
+            "formulas": [
+                ParsedFormula(ordinal=0, latex="p < 0.05", boxes=[BOX])
+            ]
+        }
+    )
+
+    report = run_parser_ab(
+        settings,
+        [_pdf(tmp_path)],
+        output_root=tmp_path / "evaluations",
+        structure_client=_Structure(document),
+        layout_client=_Layout(_specialist()),
+        probe=_probe,
+    )
+
+    attempt = report["cases"][0]["attempts"][0]
+    assert attempt["specialist"]["formula_reconciliation_verdicts"] == {
+        "exact": 1
+    }
+    assert attempt["specialist"]["formula_reconciliation"] == {
+        "policy_version": "formula-symbol-v1",
+        "compared_count": 1,
+        "mean_symbol_precision": 1.0,
+        "mean_symbol_recall": 1.0,
+        "mean_symbol_f1": 1.0,
+        "mean_sequence_similarity": 1.0,
+    }
+    assert attempt["comparison"]["material_formula_conflicts"] == 0
+    assert attempt["comparison"]["specialist_formulas_symbol_verified"] == 1
+    assert attempt["comparison"]["specialist_formulas_unverified"] == 0
+    assert attempt["comparison"]["effective_counts"]["formulas"] == 1
+    assert attempt["specialist"]["effective_selection"]["formulas"] == {
+        "grobid_ordinals": [],
+        "specialist_ordinals": [0],
+        "grobid_payload_by_specialist": {},
+        "count": 1,
+    }
 
 
 def test_parser_ab_records_specialist_failure_without_discarding_baseline(
@@ -245,6 +355,19 @@ def test_parser_ab_rejects_invalid_invocation_and_cli_exposes_command(
     assert args.command == "parser-ab"
     assert args.pdf == [Path("one.pdf"), Path("two.pdf")]
     assert args.repetitions == 2
+
+    score_args = build_parser().parse_args(
+        [
+            "parser-ab-score",
+            "--report",
+            "report.json",
+            "--annotations",
+            "annotations.json",
+        ]
+    )
+    assert score_args.command == "parser-ab-score"
+    assert score_args.report == Path("report.json")
+    assert score_args.annotations == Path("annotations.json")
 
     summary = json.loads(
         parser_ab_cli_summary(

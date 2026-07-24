@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import re
 import tempfile
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
 
@@ -18,6 +21,7 @@ from verified_rag.parsing import (
     ParsedFormula,
     ParsedTable,
     ParsedTableCell,
+    SpecialistPageSelection,
     SourceAnchorFailure,
     SourceBox,
     _validate_box_within_surface,
@@ -26,6 +30,8 @@ from verified_rag.worker import PermanentStepFailure, RetryableStepFailure
 
 
 RECONCILIATION_POLICY = "table-structure-v1"
+FORMULA_RECONCILIATION_POLICY = "formula-symbol-v1"
+CONDITIONAL_SELECTION_POLICY = "precision-preserving-fusion-v2"
 
 
 class DoclingUnavailable(RetryableStepFailure):
@@ -80,6 +86,8 @@ class DoclingParse:
     formulas: list[ParsedFormula]
     figures: list[ParsedFigure]
     routed_pages: list[int]
+    resource_usage: dict[str, int | float | str] = field(default_factory=dict)
+    routing_filter: dict[str, int | str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -89,6 +97,269 @@ class TableReconciliation:
     verdict: Literal["exact", "normalized_equivalent", "material_conflict", "insufficient"]
     overlap: float
     details: dict[str, object]
+
+
+@dataclass(frozen=True)
+class FormulaReconciliation:
+    specialist_ordinal: int
+    structure_ordinal: int | None
+    verdict: Literal[
+        "exact", "normalized_equivalent", "material_conflict", "insufficient"
+    ]
+    overlap: float
+    details: dict[str, object]
+
+
+@dataclass(frozen=True)
+class ConditionalHybridSelection:
+    policy_version: str
+    grobid_table_ordinals: list[int]
+    specialist_table_ordinals: list[int]
+    grobid_formula_ordinals: list[int]
+    specialist_formula_ordinals: list[int]
+    grobid_figure_ordinals: list[int]
+    specialist_figure_ordinals: list[int]
+    table_grobid_payload_by_specialist: dict[int, int] = field(
+        default_factory=dict
+    )
+    formula_grobid_payload_by_specialist: dict[int, int] = field(
+        default_factory=dict
+    )
+    figure_grobid_payload_by_specialist: dict[int, int] = field(
+        default_factory=dict
+    )
+
+
+def select_conditional_hybrid(
+    *,
+    structure_tables: list[ParsedTable],
+    specialist_tables: list[ParsedTable],
+    table_reconciliations: list[TableReconciliation],
+    structure_formulas: list[ParsedFormula],
+    specialist_formulas: list[ParsedFormula],
+    formula_reconciliations: list[FormulaReconciliation],
+    structure_figures: list[ParsedFigure],
+    specialist_figures: list[ParsedFigure],
+) -> ConditionalHybridSelection:
+    """Fuse detector membership and payload quality without duplicating objects.
+
+    Docling is the primary detector for structured regions. Spatially or
+    semantically aligned GROBID regions can supply a safer payload, but do not
+    become a second canonical detection. Unmatched GROBID regions are admitted
+    only through conservative, type-specific fallback gates.
+    """
+    accepted_specialist_tables = [
+        table.ordinal
+        for table in specialist_tables
+        if not _caption_claims_other_kind(table.caption, expected="table")
+    ]
+    specialist_table_pages = {
+        box.page
+        for table in specialist_tables
+        if table.ordinal in accepted_specialist_tables
+        for box in table.boxes
+    }
+    accepted_grobid_tables = [
+        table.ordinal
+        for table in structure_tables
+        if not ({box.page for box in table.boxes} & specialist_table_pages)
+        and _is_meaningful_table(table)
+    ]
+    table_grobid_payload_by_specialist = {
+        item.specialist_ordinal: item.structure_ordinal
+        for item in table_reconciliations
+        if item.structure_ordinal is not None
+        and item.verdict == "material_conflict"
+        and item.specialist_ordinal in accepted_specialist_tables
+    }
+
+    formula_grobid_payload_by_specialist = {
+        item.specialist_ordinal: item.structure_ordinal
+        for item in formula_reconciliations
+        if item.structure_ordinal is not None
+        and item.verdict == "material_conflict"
+    }
+
+    (
+        accepted_specialist_figures,
+        accepted_grobid_figures,
+        figure_grobid_payload_by_specialist,
+    ) = _select_figures(structure_figures, specialist_figures)
+
+    return ConditionalHybridSelection(
+        policy_version=CONDITIONAL_SELECTION_POLICY,
+        grobid_table_ordinals=accepted_grobid_tables,
+        specialist_table_ordinals=accepted_specialist_tables,
+        grobid_formula_ordinals=[],
+        specialist_formula_ordinals=[
+            formula.ordinal for formula in specialist_formulas
+        ],
+        grobid_figure_ordinals=accepted_grobid_figures,
+        specialist_figure_ordinals=accepted_specialist_figures,
+        table_grobid_payload_by_specialist=table_grobid_payload_by_specialist,
+        formula_grobid_payload_by_specialist=(
+            formula_grobid_payload_by_specialist
+        ),
+        figure_grobid_payload_by_specialist=(
+            figure_grobid_payload_by_specialist
+        ),
+    )
+
+
+def _caption_claims_other_kind(
+    caption: str | None, *, expected: Literal["table", "figure"]
+) -> bool:
+    value = " ".join((caption or "").split())
+    if expected == "table":
+        return bool(re.match(r"^(?:figure|fig\.)\s*\d+", value, re.IGNORECASE))
+    return bool(re.match(r"^table\s*\d+", value, re.IGNORECASE))
+
+
+def _is_meaningful_table(table: ParsedTable) -> bool:
+    return (
+        not _caption_claims_other_kind(table.caption, expected="table")
+        and bool(table.cells)
+        and bool((table.caption or table.linearized_text or "").strip())
+    )
+
+
+def _select_figures(
+    structure_figures: list[ParsedFigure],
+    specialist_figures: list[ParsedFigure],
+) -> tuple[list[int], list[int], dict[int, int]]:
+    available_structure = {figure.ordinal for figure in structure_figures}
+    aligned: dict[int, int] = {}
+    accepted_specialist: list[int] = []
+
+    ordered_specialist = sorted(
+        specialist_figures,
+        key=lambda value: (not bool((value.caption or "").strip()), value.ordinal),
+    )
+    structure_by_ordinal = {
+        figure.ordinal: figure for figure in structure_figures
+    }
+    for specialist in ordered_specialist:
+        if _caption_claims_other_kind(specialist.caption, expected="figure"):
+            continue
+        match = _best_figure_match(
+            specialist,
+            [structure_by_ordinal[value] for value in available_structure],
+        )
+        has_caption = bool((specialist.caption or "").strip())
+        if has_caption:
+            accepted_specialist.append(specialist.ordinal)
+        elif match is not None and _has_numbered_figure_caption(match):
+            accepted_specialist.append(specialist.ordinal)
+        else:
+            continue
+        if match is not None:
+            aligned[specialist.ordinal] = match.ordinal
+            available_structure.remove(match.ordinal)
+
+    accepted_grobid = [
+        ordinal
+        for ordinal in sorted(available_structure)
+        if _has_numbered_figure_caption(structure_by_ordinal[ordinal])
+    ]
+    return sorted(accepted_specialist), accepted_grobid, aligned
+
+
+def _best_figure_match(
+    specialist: ParsedFigure, candidates: list[ParsedFigure]
+) -> ParsedFigure | None:
+    ranked: list[tuple[float, ParsedFigure]] = []
+    specialist_pages = {box.page for box in specialist.boxes}
+    specialist_caption = (specialist.caption or "").strip()
+    if not specialist_caption:
+        numbered_same_page = [
+            candidate
+            for candidate in candidates
+            if _has_numbered_figure_caption(candidate)
+            and bool(
+                specialist_pages & {box.page for box in candidate.boxes}
+            )
+        ]
+        if numbered_same_page:
+            candidates = numbered_same_page
+    for candidate in candidates:
+        candidate_pages = {box.page for box in candidate.boxes}
+        same_page = bool(specialist_pages & candidate_pages)
+        caption_similarity = _caption_similarity(
+            specialist_caption, candidate.caption or ""
+        )
+        spatial_overlap = _region_containment(specialist, candidate)
+        specialist_number = _caption_object_number(specialist_caption)
+        candidate_number = _caption_object_number(candidate.caption or "")
+        same_number = (
+            specialist_number is not None
+            and specialist_number == candidate_number
+        )
+        if not (
+            spatial_overlap >= 0.10
+            or caption_similarity >= 0.55
+            or (same_page and same_number)
+            or (
+                same_page
+                and not specialist_caption
+                and _has_numbered_figure_caption(candidate)
+            )
+        ):
+            continue
+        score = (
+            3.0 * caption_similarity
+            + 1.5 * spatial_overlap
+            + (1.0 if same_number else 0.0)
+            + (0.25 if same_page else 0.0)
+            + (0.25 if _has_numbered_figure_caption(candidate) else 0.0)
+        )
+        ranked.append((score, candidate))
+    if not ranked:
+        return None
+    return max(ranked, key=lambda value: (value[0], -value[1].ordinal))[1]
+
+
+def _has_numbered_figure_caption(figure: ParsedFigure) -> bool:
+    return bool(
+        re.match(
+            r"^(?:figure|fig\.)\s*\d+",
+            " ".join((figure.caption or "").split()),
+            re.IGNORECASE,
+        )
+    )
+
+
+def _caption_object_number(value: str) -> str | None:
+    match = re.match(
+        r"^(?:figure|fig\.|table)\s*(\d+)",
+        " ".join(value.split()),
+        re.IGNORECASE,
+    )
+    return match.group(1) if match else None
+
+
+def _caption_similarity(left: str, right: str) -> float:
+    def normalized(value: str) -> str:
+        return re.sub(r"[^a-z0-9]+", " ", value.casefold()).strip()
+
+    first, second = normalized(left), normalized(right)
+    if not first or not second:
+        return 0.0
+    return SequenceMatcher(None, first, second).ratio()
+
+
+def _region_containment(left: Any, right: Any) -> float:
+    best = 0.0
+    for a in left.boxes:
+        for b in right.boxes:
+            if a.page != b.page:
+                continue
+            x1, y1 = max(a.x, b.x), max(a.y, b.y)
+            x2 = min(a.x + a.width, b.x + b.width)
+            y2 = min(a.y + a.height, b.y + b.height)
+            intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+            smaller = min(a.width * a.height, b.width * b.height)
+            best = max(best, intersection / smaller if smaller else 0.0)
+    return best
 
 
 def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingParse:
@@ -136,6 +407,41 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
         formulas=formulas,
         figures=figures,
         routed_pages=sorted(routed_pages),
+    )
+
+
+def apply_specialist_region_routing(
+    parsed: DoclingParse, routing: SpecialistPageSelection
+) -> DoclingParse:
+    """Admit only Docling object kinds nominated by the immutable router."""
+    if not routing.allowed_kinds:
+        return parsed
+    allowed = {
+        page: set(kinds) for page, kinds in routing.allowed_kinds.items()
+    }
+
+    def admitted(value: Any, kind: str) -> bool:
+        return any(kind in allowed.get(box.page, set()) for box in value.boxes)
+
+    tables = [value for value in parsed.tables if admitted(value, "table")]
+    formulas = [value for value in parsed.formulas if admitted(value, "formula")]
+    figures = [
+        value for value in parsed.figures if admitted(value, value.kind)
+    ]
+    return replace(
+        parsed,
+        tables=tables,
+        formulas=formulas,
+        figures=figures,
+        routing_filter={
+            "policy_version": routing.policy_version,
+            "raw_tables": len(parsed.tables),
+            "admitted_tables": len(tables),
+            "raw_formulas": len(parsed.formulas),
+            "admitted_formulas": len(formulas),
+            "raw_figures_and_charts": len(parsed.figures),
+            "admitted_figures_and_charts": len(figures),
+        },
     )
 
 
@@ -399,16 +705,262 @@ def reconcile_tables(
 
 
 def _table_overlap(left: ParsedTable, right: ParsedTable) -> float:
+    return _region_containment(left, right)
+
+
+_UNICODE_SYMBOLS = str.maketrans(
+    {
+        "−": "-",
+        "–": "-",
+        "—": "-",
+        "×": "*",
+        "·": "*",
+        "⋅": "*",
+        "÷": "/",
+        "≤": "<=",
+        "≥": ">=",
+        "≠": "!=",
+        "→": "->",
+        "∞": "infinity",
+        "∑": "sum",
+        "√": "sqrt",
+        "α": "alpha",
+        "β": "beta",
+        "γ": "gamma",
+        "δ": "delta",
+        "ε": "epsilon",
+        "θ": "theta",
+        "λ": "lambda",
+        "μ": "mu",
+        "π": "pi",
+        "σ": "sigma",
+        "τ": "tau",
+        "φ": "phi",
+        "ψ": "psi",
+        "ω": "omega",
+        "Γ": "gamma",
+        "Δ": "delta",
+        "Θ": "theta",
+        "Λ": "lambda",
+        "Π": "pi",
+        "Σ": "sigma",
+        "Φ": "phi",
+        "Ψ": "psi",
+        "Ω": "omega",
+    }
+)
+_LATEX_SYMBOLS = {
+    "cdot": "*",
+    "times": "*",
+    "div": "/",
+    "le": "<=",
+    "leq": "<=",
+    "ge": ">=",
+    "geq": ">=",
+    "ne": "!=",
+    "neq": "!=",
+    "to": "->",
+    "rightarrow": "->",
+    "infty": "infinity",
+    "sum": "sum",
+    "sqrt": "sqrt",
+    "alpha": "alpha",
+    "beta": "beta",
+    "gamma": "gamma",
+    "delta": "delta",
+    "epsilon": "epsilon",
+    "varepsilon": "epsilon",
+    "theta": "theta",
+    "lambda": "lambda",
+    "mu": "mu",
+    "pi": "pi",
+    "sigma": "sigma",
+    "tau": "tau",
+    "phi": "phi",
+    "varphi": "phi",
+    "psi": "psi",
+    "omega": "omega",
+}
+_LATEX_FORMATTING = {
+    "begin",
+    "big",
+    "bigg",
+    "biggl",
+    "biggr",
+    "bigr",
+    "displaystyle",
+    "end",
+    "left",
+    "mathbb",
+    "mathbf",
+    "mathcal",
+    "mathrm",
+    "operatorname",
+    "quad",
+    "qquad",
+    "right",
+    "text",
+}
+_FORMULA_TOKEN = re.compile(
+    r"<=|>=|!=|:=|->|[A-Za-z]+(?:'[A-Za-z]+)?|"
+    r"\d+(?:\.\d+)?(?:e[+-]?\d+)?|[=+\-*/^_<>|!()\[\],:]",
+    re.IGNORECASE,
+)
+_OPERATORS = {"=", "+", "-", "*", "/", "^", "_", "<", ">", "<=", ">=", "!=", ":=", "->", "|", "!"}
+
+
+def formula_tokens(formula: ParsedFormula) -> list[str]:
+    """Return formatting-insensitive mathematical tokens for a formula."""
+    value = formula.latex or formula.mathml or ""
+    value = html.unescape(value)
+    value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(r"\\(?:begin|end)\s*\{[^{}]+\}", " ", value)
+    value = value.translate(_UNICODE_SYMBOLS)
+
+    def command(match: re.Match[str]) -> str:
+        name = match.group(1).casefold()
+        if name in _LATEX_FORMATTING:
+            return " "
+        return f" {_LATEX_SYMBOLS.get(name, name)} "
+
+    value = re.sub(r"\\([A-Za-z]+)", command, value)
+    value = value.replace("{", " ").replace("}", " ")
+    return [token.casefold() for token in _FORMULA_TOKEN.findall(value)]
+
+
+def reconcile_formulas(
+    structure_formulas: list[ParsedFormula],
+    specialist_formulas: list[ParsedFormula],
+) -> list[FormulaReconciliation]:
+    """Align formula regions and compare their mathematical symbol sequences."""
+    available = set(range(len(structure_formulas)))
+    results: list[FormulaReconciliation] = []
+    for specialist in specialist_formulas:
+        candidates = [
+            (index, _formula_overlap(structure_formulas[index], specialist))
+            for index in available
+        ]
+        candidates = [value for value in candidates if value[1] >= 0.10]
+        if not candidates:
+            results.append(
+                FormulaReconciliation(
+                    specialist.ordinal,
+                    None,
+                    "insufficient",
+                    0.0,
+                    {"reason": "no_overlapping_structure_formula"},
+                )
+            )
+            continue
+        structure_index, overlap = max(candidates, key=lambda value: value[1])
+        available.remove(structure_index)
+        structure = structure_formulas[structure_index]
+        left = formula_tokens(structure)
+        right = formula_tokens(specialist)
+        details = _symbol_comparison(left, right)
+        details.update(
+            {
+                "structure_sha256": _formula_sha256(structure),
+                "specialist_sha256": _formula_sha256(specialist),
+            }
+        )
+        if not left or not right:
+            verdict = "insufficient"
+            details["reason"] = "formula_has_no_comparable_symbols"
+        elif _formula_display(structure) == _formula_display(specialist):
+            verdict = "exact"
+        elif left == right or _symbols_are_consistent(details):
+            verdict = "normalized_equivalent"
+        else:
+            verdict = "material_conflict"
+        results.append(
+            FormulaReconciliation(
+                specialist.ordinal,
+                structure.ordinal,
+                verdict,
+                overlap,
+                details,
+            )
+        )
+    return results
+
+
+def _formula_display(formula: ParsedFormula) -> str:
+    return " ".join((formula.latex or formula.mathml or "").split()).casefold()
+
+
+def _formula_sha256(formula: ParsedFormula) -> str:
+    return hashlib.sha256(_formula_display(formula).encode()).hexdigest()
+
+
+def _symbol_comparison(left: list[str], right: list[str]) -> dict[str, object]:
+    symbols = _multiset_metrics(left, right)
+    operators = _multiset_metrics(
+        [token for token in left if token in _OPERATORS],
+        [token for token in right if token in _OPERATORS],
+    )
+    identifiers = _multiset_metrics(
+        [token for token in left if token[:1].isalpha()],
+        [token for token in right if token[:1].isalpha()],
+    )
+    numbers = _multiset_metrics(
+        [token for token in left if token[:1].isdigit()],
+        [token for token in right if token[:1].isdigit()],
+    )
+    scripts = _multiset_metrics(
+        [token for token in left if token in {"^", "_"}],
+        [token for token in right if token in {"^", "_"}],
+    )
+    return {
+        "structure_symbol_count": len(left),
+        "specialist_symbol_count": len(right),
+        "symbol_precision": symbols["precision"],
+        "symbol_recall": symbols["recall"],
+        "symbol_f1": symbols["f1"],
+        "sequence_similarity": round(SequenceMatcher(None, left, right).ratio(), 6),
+        "operator_f1": operators["f1"],
+        "identifier_f1": identifiers["f1"],
+        "number_f1": numbers["f1"],
+        "script_f1": scripts["f1"],
+    }
+
+
+def _multiset_metrics(left: list[str], right: list[str]) -> dict[str, float]:
+    if not left and not right:
+        return {"precision": 1.0, "recall": 1.0, "f1": 1.0}
+    intersection = sum((Counter(left) & Counter(right)).values())
+    precision = intersection / len(right) if right else 0.0
+    recall = intersection / len(left) if left else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return {
+        "precision": round(precision, 6),
+        "recall": round(recall, 6),
+        "f1": round(f1, 6),
+    }
+
+
+def _symbols_are_consistent(details: dict[str, object]) -> bool:
+    return (
+        float(details["symbol_f1"]) >= 0.90
+        and float(details["sequence_similarity"]) >= 0.82
+        and float(details["operator_f1"]) >= 0.90
+        and float(details["number_f1"]) >= 0.90
+        and float(details["script_f1"]) >= 0.75
+    )
+
+
+def _formula_overlap(left: ParsedFormula, right: ParsedFormula) -> float:
     best = 0.0
     for a in left.boxes:
         for b in right.boxes:
             if a.page != b.page:
                 continue
             x1, y1 = max(a.x, b.x), max(a.y, b.y)
-            x2, y2 = min(a.x + a.width, b.x + b.width), min(a.y + a.height, b.y + b.height)
+            x2 = min(a.x + a.width, b.x + b.width)
+            y2 = min(a.y + a.height, b.y + b.height)
             intersection = max(0.0, x2 - x1) * max(0.0, y2 - y1)
-            union = a.width * a.height + b.width * b.height - intersection
-            best = max(best, intersection / union if union else 0.0)
+            smaller = min(a.width * a.height, b.width * b.height)
+            best = max(best, intersection / smaller if smaller else 0.0)
     return best
 
 
@@ -455,4 +1007,7 @@ class DoclingClient:
             if not output.is_file() or output.stat().st_size > self.settings.docling_max_output_bytes:
                 raise DoclingRejected("Docling did not produce a bounded structured artifact")
             payload = output.read_bytes()
-        return parse_docling_envelope(payload, pages)
+        return replace(
+            parse_docling_envelope(payload, pages),
+            resource_usage=dict(result.resource_usage),
+        )

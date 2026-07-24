@@ -15,6 +15,7 @@ from verified_rag.parsing import (
     GrobidRejected,
     I1ParseHandler,
     PageSurface,
+    ParsedFigure,
     ParserOutputLimitExceeded,
     SourceBox,
     SpecialistRoutingFailure,
@@ -153,6 +154,46 @@ def test_specialist_router_combines_text_sparse_and_neighbor_signals() -> None:
             neighbor_pages=1,
             max_routed_pages=2,
         )
+
+
+def test_region_value_router_uses_object_kinds_without_blanket_neighbors() -> None:
+    parsed = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
+    page_two = PageSurface(page=2, width=612, height=792)
+    page_three = PageSurface(page=3, width=612, height=792)
+    ordinary = parsed.chunks[0].model_copy(
+        update={
+            "ordinal": 1,
+            "text": "Ordinary prose without a specialist signal.",
+            "boxes": [SourceBox(page=3, x=40, y=100, width=500, height=40)],
+        }
+    )
+    document = parsed.model_copy(
+        update={
+            "pages": [*parsed.pages, page_two, page_three],
+            "chunks": [ordinary],
+            "figures": [
+                ParsedFigure(
+                    ordinal=0,
+                    caption="Unnumbered image",
+                    boxes=[SourceBox(page=2, x=40, y=100, width=500, height=300)],
+                )
+            ],
+        }
+    )
+
+    routing = select_specialist_pages(
+        document,
+        page_count=3,
+        short_document_full_scan_pages=0,
+        neighbor_pages=1,
+        max_routed_pages=3,
+        policy_version="region-value-v2",
+    )
+
+    assert routing.policy_version == "region-value-v2"
+    assert routing.pages == [1]
+    assert routing.reasons == {1: ["grobid_table_region"]}
+    assert routing.allowed_kinds == {1: ["table"]}
 
 
 def test_source_anchor_validation_rejects_missing_coordinates() -> None:

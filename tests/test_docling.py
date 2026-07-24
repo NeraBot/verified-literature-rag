@@ -12,13 +12,27 @@ from verified_rag.db import Database
 from verified_rag.docling import (
     DoclingClient,
     DoclingRejected,
+    apply_specialist_region_routing,
+    formula_tokens,
     parse_docling_envelope,
+    reconcile_formulas,
     reconcile_tables,
+    select_conditional_hybrid,
 )
 from verified_rag.extraction import load_evidence_sources
 from verified_rag.isolated_process import IsolatedResult
 from verified_rag.docling_worker import _contiguous_ranges
-from verified_rag.parsing import GrobidClient, I1ParseHandler, PageSurface
+from verified_rag.parsing import (
+    GrobidClient,
+    I1ParseHandler,
+    PageSurface,
+    ParsedFigure,
+    ParsedFormula,
+    ParsedTable,
+    ParsedTableCell,
+    SourceBox,
+    SpecialistPageSelection,
+)
 from verified_rag.uploads import UploadService
 from verified_rag.worker import PipelineWorker, WorkerRepository
 
@@ -227,6 +241,198 @@ def test_table_reconciliation_detects_material_disagreement() -> None:
     assert unmatched[0].structure_ordinal is None
 
 
+def test_formula_reconciliation_normalizes_symbols_and_scripts() -> None:
+    box = SourceBox(page=1, x=50, y=200, width=200, height=30)
+    structure = ParsedFormula(
+        ordinal=0,
+        latex="α_t = β_1 · x^2",
+        boxes=[box],
+    )
+    specialist = ParsedFormula(
+        ordinal=0,
+        latex=r"\alpha_{t}=\beta_{1}\cdot x^{2}",
+        boxes=[box],
+    )
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert formula_tokens(structure) == formula_tokens(specialist)
+    assert decision.verdict == "normalized_equivalent"
+    assert decision.overlap == 1.0
+    assert decision.details["symbol_f1"] == 1.0
+    assert decision.details["operator_f1"] == 1.0
+    assert decision.details["script_f1"] == 1.0
+
+
+def test_formula_reconciliation_rejects_symbol_and_operator_changes() -> None:
+    box = SourceBox(page=1, x=50, y=200, width=200, height=30)
+    structure = ParsedFormula(ordinal=0, latex="x_i = y^2", boxes=[box])
+    specialist = ParsedFormula(ordinal=0, latex="x_i + y^3", boxes=[box])
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert decision.verdict == "material_conflict"
+    assert decision.details["operator_f1"] < 1.0
+    assert decision.details["number_f1"] < 1.0
+
+
+def test_formula_reconciliation_keeps_unmatched_specialist_formula_unverified() -> None:
+    structure = ParsedFormula(
+        ordinal=0,
+        latex="x = 1",
+        boxes=[SourceBox(page=1, x=10, y=10, width=50, height=20)],
+    )
+    specialist = ParsedFormula(
+        ordinal=0,
+        latex="y = 2",
+        boxes=[SourceBox(page=1, x=300, y=500, width=50, height=20)],
+    )
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert decision.verdict == "insufficient"
+    assert decision.structure_ordinal is None
+    assert decision.details == {"reason": "no_overlapping_structure_formula"}
+
+
+def test_conditional_selection_fuses_aligned_objects_without_duplicates() -> None:
+    pages = [PageSurface(page=1, width=612, height=792)]
+    left_payload = json.loads(_envelope())
+    right_payload = json.loads(_envelope(value="0.15"))
+    _add_picture(left_payload)
+    _add_picture(right_payload)
+    structure = parse_docling_envelope(json.dumps(left_payload).encode(), pages)
+    specialist = parse_docling_envelope(json.dumps(right_payload).encode(), pages)
+    table_decisions = reconcile_tables(structure.tables, specialist.tables)
+    formula_decisions = reconcile_formulas(structure.formulas, specialist.formulas)
+
+    selection = select_conditional_hybrid(
+        structure_tables=structure.tables,
+        specialist_tables=specialist.tables,
+        table_reconciliations=table_decisions,
+        structure_formulas=structure.formulas,
+        specialist_formulas=specialist.formulas,
+        formula_reconciliations=formula_decisions,
+        structure_figures=structure.figures,
+        specialist_figures=specialist.figures,
+    )
+
+    assert selection.policy_version == "precision-preserving-fusion-v2"
+    assert selection.grobid_table_ordinals == []
+    assert selection.specialist_table_ordinals == [0]
+    assert selection.grobid_formula_ordinals == []
+    assert selection.specialist_formula_ordinals == [0]
+    assert selection.grobid_figure_ordinals == []
+    assert selection.specialist_figure_ordinals == [0]
+    assert selection.table_grobid_payload_by_specialist == {0: 0}
+    assert selection.formula_grobid_payload_by_specialist == {}
+    assert selection.figure_grobid_payload_by_specialist == {0: 0}
+
+    discovered = select_conditional_hybrid(
+        structure_tables=[],
+        specialist_tables=specialist.tables,
+        table_reconciliations=reconcile_tables([], specialist.tables),
+        structure_formulas=[],
+        specialist_formulas=[],
+        formula_reconciliations=[],
+        structure_figures=[],
+        specialist_figures=[],
+    )
+    assert discovered.grobid_table_ordinals == []
+    assert discovered.specialist_table_ordinals == [0]
+
+
+def test_conditional_selection_rejects_cross_kind_regions_and_gates_fallbacks() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=100, height=50)
+    specialist_tables = [
+        ParsedTable(
+            ordinal=0,
+            caption="Figure 4. Training error",
+            linearized_text="not | a | table",
+            cells=[ParsedTableCell(row=0, column=0, text="not")],
+            boxes=[box],
+        )
+    ]
+    structure_tables = [
+        ParsedTable(
+            ordinal=0,
+            caption="Table 8. Held-out results",
+            linearized_text="model | score",
+            cells=[ParsedTableCell(row=0, column=0, text="model")],
+            boxes=[SourceBox(page=2, x=10, y=10, width=100, height=50)],
+        )
+    ]
+    structure_figures = [
+        ParsedFigure(
+            ordinal=0,
+            caption="Figure 1. Results",
+            boxes=[box],
+        )
+    ]
+    specialist_figures = [
+        ParsedFigure(
+            ordinal=0,
+            caption="Figure 1: Results",
+            boxes=[box],
+        ),
+        ParsedFigure(
+            ordinal=1,
+            caption="Table 1. Architectures",
+            boxes=[box],
+        ),
+    ]
+
+    selection = select_conditional_hybrid(
+        structure_tables=structure_tables,
+        specialist_tables=specialist_tables,
+        table_reconciliations=reconcile_tables(
+            structure_tables, specialist_tables
+        ),
+        structure_formulas=[],
+        specialist_formulas=[],
+        formula_reconciliations=[],
+        structure_figures=structure_figures,
+        specialist_figures=specialist_figures,
+    )
+
+    assert selection.specialist_table_ordinals == []
+    assert selection.grobid_table_ordinals == [0]
+    assert selection.specialist_figure_ordinals == [0]
+    assert selection.grobid_figure_ordinals == []
+    assert selection.table_grobid_payload_by_specialist == {}
+    assert selection.figure_grobid_payload_by_specialist == {0: 0}
+
+
+def test_region_routing_filter_withholds_unrequested_specialist_kinds() -> None:
+    payload = json.loads(_envelope())
+    _add_picture(payload)
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+    routing = SpecialistPageSelection(
+        policy_version="region-value-v2",
+        pages=[1],
+        reasons={1: ["grobid_table_region"]},
+        allowed_kinds={1: ["table"]},
+    )
+
+    filtered = apply_specialist_region_routing(parsed, routing)
+
+    assert len(filtered.tables) == 1
+    assert filtered.formulas == []
+    assert filtered.figures == []
+    assert filtered.routing_filter == {
+        "policy_version": "region-value-v2",
+        "raw_tables": 1,
+        "admitted_tables": 1,
+        "raw_formulas": 1,
+        "admitted_formulas": 0,
+        "raw_figures_and_charts": 1,
+        "admitted_figures_and_charts": 0,
+    }
+
+
 def test_docling_adapter_rejects_malformed_boundary_payloads() -> None:
     pages = [PageSurface(page=1, width=612, height=792)]
     with pytest.raises(DoclingRejected, match="invalid structured output"):
@@ -269,7 +475,7 @@ class _FakeDocling:
         return parse_docling_envelope(self.payload, pages)
 
 
-def test_i1_persists_specialist_outputs_and_excludes_conflicting_table(
+def test_i1_persists_specialist_outputs_and_falls_back_on_conflicting_table(
     database: Database, settings: Settings
 ) -> None:
     registration = UploadService(database, settings).register_pdf(
@@ -295,10 +501,17 @@ def test_i1_persists_specialist_outputs_and_excludes_conflicting_table(
             "SELECT parse_id FROM document_parses WHERE run_id = ?",
             (registration.run_id,),
         ).fetchone()[0]
-        table = connection.execute(
-            "SELECT extraction_status, reconciliation_status FROM parsed_tables WHERE parse_id = ?",
+        tables = connection.execute(
+            """
+            SELECT pc.parser_name, pt.extraction_status, pt.reconciliation_status
+            FROM parsed_tables pt
+            JOIN source_regions sr ON sr.source_region_id = pt.source_region_id
+            JOIN parser_components pc
+              ON pc.parser_component_id = sr.detector_component_id
+            WHERE pt.parse_id = ? ORDER BY pc.parser_name
+            """,
             (parse_id,),
-        ).fetchone()
+        ).fetchall()
         components = connection.execute(
             "SELECT parser_name, component_role FROM parser_components WHERE parse_id = ?",
             (parse_id,),
@@ -317,7 +530,9 @@ def test_i1_persists_specialist_outputs_and_excludes_conflicting_table(
         ).fetchall()
         sources = load_evidence_sources(connection, parse_id)
 
-    assert tuple(table) == ("failed", "material_conflict")
+    assert [tuple(row) for row in tables] == [
+        ("grobid", "structured", "material_conflict"),
+    ]
     assert ("docling", "layout") in [tuple(row) for row in components]
     assert ("docling", "markdown") in [tuple(row) for row in components]
     assert [tuple(row) for row in region_kinds] == [("formula", 1), ("table", 2)]
@@ -327,7 +542,7 @@ def test_i1_persists_specialist_outputs_and_excludes_conflicting_table(
         "docling_json",
         "machine_markdown",
     }
-    assert all(source.source_kind != "table" for source in sources.values())
+    assert sum(source.source_kind == "table" for source in sources.values()) == 1
 
 
 def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
@@ -346,6 +561,15 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
     )
     payload = json.loads(_envelope())
     _add_picture(payload)
+    formula = _document(payload)["texts"][1]
+    formula["text"] = r"E = mc^{2}"
+    formula["prov"][0]["bbox"] = {
+        "l": 60,
+        "t": 442,
+        "r": 240,
+        "b": 418,
+        "coord_origin": "BOTTOMLEFT",
+    }
     registration = UploadService(database, settings).register_pdf(
         BytesIO(make_pdf(marker="combined specialist parse")),
         filename="combined.pdf",
@@ -381,6 +605,40 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
             """,
             (registration.run_id,),
         ).fetchall()
+        formula_status = connection.execute(
+            """
+            SELECT re.extraction_status
+            FROM region_extractions re
+            JOIN parser_components pc
+              ON pc.parser_component_id = re.parser_component_id
+            JOIN document_parses dp ON dp.parse_id = re.parse_id
+            WHERE dp.run_id = ? AND pc.parser_name = 'docling'
+              AND pc.component_role = 'formula'
+            """,
+            (registration.run_id,),
+        ).fetchone()[0]
+        formula_reconciliation = connection.execute(
+            """
+            SELECT verdict, policy_version
+            FROM parser_reconciliations pr
+            JOIN document_parses dp ON dp.parse_id = pr.parse_id
+            WHERE dp.run_id = ? AND policy_version = 'formula-symbol-v1'
+            """,
+            (registration.run_id,),
+        ).fetchone()
+        figure_status = connection.execute(
+            """
+            SELECT re.extraction_status
+            FROM region_extractions re
+            JOIN parser_components pc
+              ON pc.parser_component_id = re.parser_component_id
+            JOIN document_parses dp ON dp.parse_id = re.parse_id
+            WHERE dp.run_id = ? AND pc.parser_name = 'docling'
+              AND pc.component_role = 'layout'
+              AND json_extract(re.structured_json, '$.kind') = 'chart'
+            """,
+            (registration.run_id,),
+        ).fetchone()[0]
 
     assert [tuple(row) for row in regions] == [
         ("docling", "chart", 1),
@@ -390,6 +648,12 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
         ("grobid", "formula", 1),
         ("grobid", "table", 1),
     ]
+    assert formula_status == "structured"
+    assert figure_status == "partial"
+    assert tuple(formula_reconciliation) == (
+        "normalized_equivalent",
+        "formula-symbol-v1",
+    )
 
 
 def test_docling_enablement_requires_a_long_enough_worker_lease(tmp_path) -> None:
@@ -402,6 +666,17 @@ def test_docling_enablement_requires_a_long_enough_worker_lease(tmp_path) -> Non
         docling_timeout_seconds=600,
     )
     assert settings.docling_enabled is False
+
+    two_hour = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        grobid_timeout_seconds=20,
+        worker_lease_seconds=7500,
+        docling_enabled=True,
+        docling_timeout_seconds=7260,
+        docling_document_timeout_seconds=7200,
+    )
+    assert two_hour.docling_document_timeout_seconds == 7200
 
     with pytest.raises(ValueError, match="worker_lease_seconds must exceed docling"):
         Settings(

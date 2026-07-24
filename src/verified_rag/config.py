@@ -16,6 +16,7 @@ ReviewerPolicy = Literal[
     "review_optional",
 ]
 ProviderLocation = Literal["local", "remote"]
+DoclingRoutingPolicy = Literal["page-recall-v1", "region-value-v2"]
 
 
 class Settings(BaseSettings):
@@ -49,8 +50,8 @@ class Settings(BaseSettings):
     grobid_timeout_seconds: float = Field(default=180.0, gt=0)
     parser_max_output_bytes: int = Field(default=128 * 1024 * 1024, ge=1024 * 1024)
     docling_enabled: bool = False
-    docling_timeout_seconds: float = Field(default=600.0, gt=0, le=3600)
-    docling_document_timeout_seconds: float = Field(default=540.0, gt=0, le=3540)
+    docling_timeout_seconds: float = Field(default=600.0, gt=0, le=7260)
+    docling_document_timeout_seconds: float = Field(default=540.0, gt=0, le=7200)
     docling_memory_mb: int = Field(default=8192, ge=1024, le=32768)
     docling_max_output_bytes: int = Field(
         default=256 * 1024 * 1024, ge=1024 * 1024
@@ -58,6 +59,7 @@ class Settings(BaseSettings):
     docling_short_document_full_scan_pages: int = Field(default=6, ge=0, le=50)
     docling_neighbor_pages: int = Field(default=1, ge=0, le=2)
     docling_max_routed_pages: int = Field(default=100, ge=1, le=1000)
+    docling_routing_policy: DoclingRoutingPolicy = "region-value-v2"
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     remote_processing_enabled: bool = False
     extraction_provider_location: ProviderLocation = "local"

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import os
 import socket
 import time
@@ -13,6 +15,15 @@ from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.parsing import I1ParseHandler
 from verified_rag.parser_ab import parser_ab_cli_summary, run_parser_ab
+from verified_rag.parser_gold import (
+    load_parser_gold,
+    validate_parser_gold_sources,
+)
+from verified_rag.parser_scoring import (
+    ParserScoringAnnotations,
+    score_parser_ab,
+    select_evaluation_cases,
+)
 from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
 from verified_rag.verification import (
     I3VerifyHandler,
@@ -108,6 +119,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluation root (default: DATA_DIR/evaluations/parser-ab)",
     )
     parser_ab.add_argument("--repetitions", type=int, default=1)
+    parser_score = subparsers.add_parser(
+        "parser-ab-score",
+        help="Score parser A/B artifacts against human-reviewed annotations",
+    )
+    parser_score.add_argument("--report", type=Path, required=True)
+    parser_score.add_argument("--annotations", type=Path, required=True)
+    parser_score.add_argument(
+        "--case-id",
+        action="append",
+        default=[],
+        help=(
+            "Score only the selected case ID; repeat for a fixed benchmark subset"
+        ),
+    )
+    parser_score.add_argument(
+        "--label",
+        default=None,
+        help="Stable experiment label recorded in the score manifest",
+    )
+    parser_score.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Score output (default: score.json next to the parser report)",
+    )
+    parser_gold_validate = subparsers.add_parser(
+        "parser-gold-validate",
+        help="Validate a promoted parser gold set and its immutable source PDFs",
+    )
+    parser_gold_validate.add_argument("--gold", type=Path, required=True)
+    parser_gold_validate.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="PDF directory (default: the gold file's parent directory)",
+    )
     return parser
 
 
@@ -255,6 +302,58 @@ def main(argv: list[str] | None = None) -> None:
             repetitions=args.repetitions,
         )
         print(parser_ab_cli_summary(report))
+        return
+    if args.command == "parser-gold-validate":
+        gold = load_parser_gold(args.gold)
+        source_root = args.source_root or args.gold.parent
+        result = validate_parser_gold_sources(gold, source_root)
+        result["gold_path"] = str(args.gold.resolve())
+        result["gold_sha256"] = _file_sha256(args.gold)
+        print(canonical_json(result))
+        return
+    if args.command == "parser-ab-score":
+        report = json.loads(args.report.read_text(encoding="utf-8"))
+        annotations = ParserScoringAnnotations.model_validate_json(
+            args.annotations.read_text(encoding="utf-8")
+        )
+        if args.case_id:
+            report, annotations = select_evaluation_cases(
+                report, annotations, args.case_id
+            )
+        score = score_parser_ab(report, annotations)
+        score["inputs"] = {
+            "report_path": str(args.report.resolve()),
+            "report_sha256": _file_sha256(args.report),
+            "annotations_path": str(args.annotations.resolve()),
+            "annotations_sha256": _file_sha256(args.annotations),
+        }
+        score["experiment"] = {
+            "label": args.label,
+            "selected_case_ids": score["case_ids"],
+            "case_count": len(score["case_ids"]),
+            "gold_object_count": score["gold_object_count"],
+            "source_sha256": {
+                case["case_id"]: case["source"]["sha256"]
+                for case in report["cases"]
+            },
+            "parser_config": report.get("config", {}),
+            "environment": report.get("environment", {}),
+        }
+        output = args.output or args.report.with_name("score.json")
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(
+            json.dumps(score, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        print(canonical_json({"score_path": str(output.resolve()), **score["aggregate"]}))
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        while chunk := source.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 if __name__ == "__main__":

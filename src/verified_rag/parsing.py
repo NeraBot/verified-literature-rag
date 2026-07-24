@@ -160,8 +160,14 @@ class ParsedFigure(StrictParseModel):
 
 
 class SpecialistPageSelection(StrictParseModel):
+    policy_version: Literal["page-recall-v1", "region-value-v2"] = (
+        "page-recall-v1"
+    )
     pages: list[int]
     reasons: dict[int, list[str]]
+    allowed_kinds: dict[
+        int, list[Literal["table", "formula", "figure", "chart"]]
+    ] = Field(default_factory=dict)
 
     @model_validator(mode="after")
     def pages_and_reasons_match(self) -> "SpecialistPageSelection":
@@ -169,6 +175,13 @@ class SpecialistPageSelection(StrictParseModel):
             raise ValueError("specialist pages must be sorted and unique")
         if set(self.pages) != set(self.reasons):
             raise ValueError("every specialist page requires routing reasons")
+        if self.allowed_kinds and set(self.pages) != set(self.allowed_kinds):
+            raise ValueError("every specialist page requires allowed region kinds")
+        if any(
+            values != sorted(set(values)) or not values
+            for values in self.allowed_kinds.values()
+        ):
+            raise ValueError("allowed specialist region kinds must be sorted and unique")
         return self
 
 
@@ -424,8 +437,19 @@ def select_specialist_pages(
     short_document_full_scan_pages: int,
     neighbor_pages: int,
     max_routed_pages: int,
+    policy_version: Literal[
+        "page-recall-v1", "region-value-v2"
+    ] = "page-recall-v1",
 ) -> SpecialistPageSelection:
-    """Conservatively route likely specialist pages without trusting one detector."""
+    """Route specialist work with an auditable page and region-kind policy."""
+    if policy_version == "region-value-v2":
+        return _select_region_value_pages(
+            document,
+            page_count=page_count,
+            short_document_full_scan_pages=short_document_full_scan_pages,
+            max_routed_pages=max_routed_pages,
+        )
+
     reasons: dict[int, set[str]] = {}
 
     def add(page: int, reason: str) -> None:
@@ -474,8 +498,98 @@ def select_specialist_pages(
             f"limit of {max_routed_pages}; increase the limit or inspect the PDF layout"
         )
     return SpecialistPageSelection(
+        policy_version="page-recall-v1",
         pages=pages,
         reasons={page: sorted(reasons[page]) for page in pages},
+        allowed_kinds={
+            page: ["chart", "figure", "formula", "table"] for page in pages
+        },
+    )
+
+
+def _select_region_value_pages(
+    document: ParsedDocument,
+    *,
+    page_count: int,
+    short_document_full_scan_pages: int,
+    max_routed_pages: int,
+) -> SpecialistPageSelection:
+    """Route only pages and object kinds where Docling can add information.
+
+    GROBID tables and formulas remain direct targets. Figure regions already
+    have a precision-preserving GROBID fallback, so Docling is invoked for them
+    only when independent caption text nominates the page. Sparse prose and
+    blanket neighboring pages are not sufficient specialist evidence.
+    """
+    reasons: dict[int, set[str]] = {}
+    allowed: dict[int, set[str]] = {}
+    surfaces = {surface.page: surface for surface in document.pages}
+
+    def add(page: int, reason: str, *kinds: str) -> None:
+        if not 1 <= page <= page_count:
+            return
+        reasons.setdefault(page, set()).add(reason)
+        allowed.setdefault(page, set()).update(kinds)
+
+    for table in document.tables:
+        for box in table.boxes:
+            add(box.page, "grobid_table_region", "table")
+            surface = surfaces.get(box.page)
+            if surface is None:
+                continue
+            margin = min(72.0, surface.height * 0.10)
+            if box.y <= margin:
+                add(box.page - 1, "table_region_crosses_upper_margin", "table")
+            if box.y + box.height >= surface.height - margin:
+                add(box.page + 1, "table_region_crosses_lower_margin", "table")
+    for formula in document.formulas:
+        for box in formula.boxes:
+            add(box.page, "grobid_formula_region", "formula")
+
+    for chunk in document.chunks:
+        chunk_pages = {box.page for box in chunk.boxes}
+        for page in chunk_pages:
+            for match in _SPECIALIST_CAPTION.finditer(chunk.text):
+                label = match.group(0).casefold()
+                if label.startswith("table"):
+                    add(page, "table_caption_text_region", "table")
+                elif label.startswith(("equation", "eq")):
+                    add(page, "equation_caption_text_region", "formula")
+                else:
+                    add(
+                        page,
+                        "figure_caption_text_region",
+                        "chart",
+                        "figure",
+                    )
+            if _MATH_SIGNAL.search(chunk.text):
+                add(page, "mathematical_text_region", "formula")
+
+    if page_count <= short_document_full_scan_pages:
+        for page in range(1, page_count + 1):
+            add(
+                page,
+                "short_document_recall_scan",
+                "chart",
+                "figure",
+                "formula",
+                "table",
+            )
+
+    pages = sorted(reasons)
+    if len(pages) > max_routed_pages:
+        raise SpecialistRoutingFailure(
+            f"Specialist routing selected {len(pages)} pages, exceeding the configured "
+            f"limit of {max_routed_pages}; increase the limit or inspect the PDF layout"
+        )
+    return SpecialistPageSelection(
+        policy_version="region-value-v2",
+        pages=pages,
+        reasons={page: sorted(reasons[page]) for page in pages},
+        allowed_kinds={
+            page: sorted(allowed[page])
+            for page in pages
+        },
     )
 
 
@@ -650,6 +764,7 @@ class I1ParseHandler:
                 if self.layout_client is not None
                 else row["page_count"]
             ),
+            policy_version=self.settings.docling_routing_policy,
         )
         layout = (
             self.layout_client.parse_pdf(pdf_path, parsed.pages, routing.pages)
@@ -660,6 +775,10 @@ class I1ParseHandler:
             raise SourceAnchorFailure(
                 "Docling output page ranges do not match the immutable routing decision"
             )
+        if layout is not None:
+            from verified_rag.docling import apply_specialist_region_routing
+
+            layout = apply_specialist_region_routing(layout, routing)
         parse_id = new_id("parse")
         run_directory = self.settings.staged_run_dir / claim.run_id
         run_directory.mkdir(parents=True, exist_ok=True)
@@ -716,13 +835,28 @@ class I1ParseHandler:
         formula_records: list[dict[str, object]] = []
         figure_records: list[dict[str, object]] = []
         layout_components: dict[str, tuple[str, str]] = {}
-        reconciliations: list[Any] = []
+        table_reconciliations: list[Any] = []
+        formula_reconciliations: list[Any] = []
+        conditional_selection: Any | None = None
+        table_reconciliation_by_structure: dict[int, Any] = {}
+        canonical_grobid_table_ordinals: dict[int, int] = {}
+        canonical_specialist_table_ordinals: dict[int, int] = {}
+        canonical_grobid_formula_payload_ordinals: set[int] = set()
+        canonical_specialist_formula_ordinals: set[int] = set()
+        canonical_grobid_figure_payload_ordinals: set[int] = set()
+        canonical_specialist_figure_ordinals: set[int] = set()
         docling_json_path: Path | None = None
         markdown_path: Path | None = None
         relative_docling_path: str | None = None
         relative_markdown_path: str | None = None
         if layout is not None:
-            from verified_rag.docling import reconcile_tables, table_structure
+            from verified_rag.docling import (
+                formula_tokens,
+                reconcile_formulas,
+                reconcile_tables,
+                select_conditional_hybrid,
+                table_structure,
+            )
 
             docling_json_path = run_directory / "document.docling.json"
             markdown_path = run_directory / "document.machine.md"
@@ -730,12 +864,105 @@ class I1ParseHandler:
             markdown_path.write_text(layout.markdown, encoding="utf-8")
             relative_docling_path = docling_json_path.relative_to(data_root).as_posix()
             relative_markdown_path = markdown_path.relative_to(data_root).as_posix()
-            reconciliations = reconcile_tables(parsed.tables, layout.tables)
-            verdicts = {item.specialist_ordinal: item for item in reconciliations}
+            table_reconciliations = reconcile_tables(parsed.tables, layout.tables)
+            table_verdicts = {
+                item.specialist_ordinal: item for item in table_reconciliations
+            }
+            formula_reconciliations = reconcile_formulas(
+                parsed.formulas, layout.formulas
+            )
+            formula_verdicts = {
+                item.specialist_ordinal: item for item in formula_reconciliations
+            }
+            conditional_selection = select_conditional_hybrid(
+                structure_tables=parsed.tables,
+                specialist_tables=layout.tables,
+                table_reconciliations=table_reconciliations,
+                structure_formulas=parsed.formulas,
+                specialist_formulas=layout.formulas,
+                formula_reconciliations=formula_reconciliations,
+                structure_figures=parsed.figures,
+                specialist_figures=layout.figures,
+            )
+            canonical_grobid_formula_payload_ordinals = set(
+                conditional_selection.grobid_formula_ordinals
+            ) | set(
+                conditional_selection.formula_grobid_payload_by_specialist.values()
+            )
+            canonical_specialist_formula_ordinals = set(
+                conditional_selection.specialist_formula_ordinals
+            )
+            canonical_grobid_figure_payload_ordinals = set(
+                conditional_selection.grobid_figure_ordinals
+            ) | set(
+                conditional_selection.figure_grobid_payload_by_specialist.values()
+            )
+            canonical_specialist_figure_ordinals = set(
+                conditional_selection.specialist_figure_ordinals
+            )
+            table_reconciliation_by_structure = {
+                item.structure_ordinal: item
+                for item in table_reconciliations
+                if item.structure_ordinal is not None
+            }
+            replacement_by_structure = {
+                item.structure_ordinal: item.specialist_ordinal
+                for item in table_reconciliations
+                if item.structure_ordinal is not None
+                and item.verdict in {"exact", "normalized_equivalent"}
+            }
+            canonical_table_sources: list[tuple[str, int]] = []
+            selected_grobid = set(conditional_selection.grobid_table_ordinals)
+            selected_specialist = set(
+                conditional_selection.specialist_table_ordinals
+            )
+            grobid_table_payload_ordinals = set(
+                conditional_selection.table_grobid_payload_by_specialist.values()
+            )
+            payload_overridden_specialist_tables = set(
+                conditional_selection.table_grobid_payload_by_specialist
+            )
+            for table in parsed.tables:
+                if (
+                    table.ordinal in selected_grobid
+                    or table.ordinal in grobid_table_payload_ordinals
+                ):
+                    canonical_table_sources.append(("grobid", table.ordinal))
+                elif table.ordinal in replacement_by_structure:
+                    canonical_table_sources.append(
+                        ("specialist", replacement_by_structure[table.ordinal])
+                    )
+            already_selected = {
+                ordinal
+                for parser_name, ordinal in canonical_table_sources
+                if parser_name == "specialist"
+            }
+            canonical_table_sources.extend(
+                ("specialist", ordinal)
+                for ordinal in sorted(
+                    selected_specialist
+                    - already_selected
+                    - payload_overridden_specialist_tables
+                )
+            )
+            canonical_grobid_table_ordinals = {
+                source_ordinal: canonical_ordinal
+                for canonical_ordinal, (parser_name, source_ordinal) in enumerate(
+                    canonical_table_sources
+                )
+                if parser_name == "grobid"
+            }
+            canonical_specialist_table_ordinals = {
+                source_ordinal: canonical_ordinal
+                for canonical_ordinal, (parser_name, source_ordinal) in enumerate(
+                    canonical_table_sources
+                )
+                if parser_name == "specialist"
+            }
             for table in layout.tables:
                 cells = [cell.model_dump() for cell in table.cells]
                 structured_json = table_structure(table)
-                verdict = verdicts[table.ordinal]
+                verdict = table_verdicts[table.ordinal]
                 layout_records.append(
                     {
                         "table": table,
@@ -749,6 +976,7 @@ class I1ParseHandler:
                 )
             for formula in layout.formulas:
                 structured_json = canonical_json(formula.model_dump())
+                verdict = formula_verdicts[formula.ordinal]
                 formula_records.append(
                     {
                         "formula": formula,
@@ -756,6 +984,8 @@ class I1ParseHandler:
                         "content_sha256": hashlib.sha256(structured_json.encode()).hexdigest(),
                         "source_region_id": new_id("source_region"),
                         "region_extraction_id": new_id("region_extraction"),
+                        "symbol_tokens": formula_tokens(formula),
+                        "verdict": verdict.verdict,
                     }
                 )
             for figure in layout.figures:
@@ -1018,7 +1248,20 @@ class I1ParseHandler:
                         created_at,
                     ),
                 )
-                if layout is None:
+                selected_grobid_tables = (
+                    set(conditional_selection.grobid_table_ordinals)
+                    | set(
+                        conditional_selection.table_grobid_payload_by_specialist.values()
+                    )
+                    if conditional_selection is not None
+                    else set()
+                )
+                if layout is None or table.ordinal in selected_grobid_tables:
+                    reconciliation_status = "unreviewed"
+                    if table.ordinal in table_reconciliation_by_structure:
+                        reconciliation_status = table_reconciliation_by_structure[
+                            table.ordinal
+                        ].verdict
                     connection.execute(
                         """
                         INSERT INTO parsed_tables (
@@ -1026,13 +1269,15 @@ class I1ParseHandler:
                           page_end, bbox_json, caption, linearized_text, cells_json,
                           extraction_status, created_at, source_region_id,
                           structure_sha256, reconciliation_status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?, ?, ?, 'unreviewed')
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?, ?, ?, ?)
                         """,
                         (
                             new_id("table"),
                             parse_id,
                             claim.document_version_id,
-                            table.ordinal,
+                            canonical_grobid_table_ordinals.get(
+                                table.ordinal, table.ordinal
+                            ),
                             min(pages),
                             max(pages),
                             bbox_json,
@@ -1042,6 +1287,7 @@ class I1ParseHandler:
                             created_at,
                             record["source_region_id"],
                             record["structure_sha256"],
+                            reconciliation_status,
                         ),
                     )
             for record in grobid_formula_records:
@@ -1051,6 +1297,13 @@ class I1ParseHandler:
                 content_sha256 = hashlib.sha256(
                     record["structured_json"].encode()
                 ).hexdigest()
+                extraction_status = (
+                    "structured"
+                    if layout is None
+                    or formula.ordinal
+                    in canonical_grobid_formula_payload_ordinals
+                    else "partial"
+                )
                 connection.execute(
                     """
                     INSERT INTO source_regions (
@@ -1072,13 +1325,14 @@ class I1ParseHandler:
                       document_version_id, parser_component_id, structured_json,
                       display_text, content_sha256, confidence,
                       extraction_status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record["region_extraction_id"], record["source_region_id"], parse_id,
                         claim.document_version_id, structure_component_id,
                         record["structured_json"], formula.latex or formula.mathml,
-                        content_sha256, formula.confidence, created_at,
+                        content_sha256, formula.confidence, extraction_status,
+                        created_at,
                     ),
                 )
             for record in grobid_figure_records:
@@ -1088,6 +1342,13 @@ class I1ParseHandler:
                 content_sha256 = hashlib.sha256(
                     record["structured_json"].encode()
                 ).hexdigest()
+                extraction_status = (
+                    "structured"
+                    if layout is None
+                    or figure.ordinal
+                    in canonical_grobid_figure_payload_ordinals
+                    else "partial"
+                )
                 connection.execute(
                     """
                     INSERT INTO source_regions (
@@ -1109,12 +1370,13 @@ class I1ParseHandler:
                       document_version_id, parser_component_id, structured_json,
                       display_text, content_sha256, confidence,
                       extraction_status, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'structured', ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                     """,
                     (
                         record["region_extraction_id"], record["source_region_id"], parse_id,
                         claim.document_version_id, structure_component_id,
-                        record["structured_json"], figure.caption, content_sha256, created_at,
+                        record["structured_json"], figure.caption, content_sha256,
+                        extraction_status, created_at,
                     ),
                 )
             if layout is not None:
@@ -1139,7 +1401,11 @@ class I1ParseHandler:
                             bbox_json, COORDINATE_SYSTEM, created_at,
                         ),
                     )
-                    status = "failed" if record["verdict"] == "material_conflict" else "structured"
+                    extraction_status = (
+                        "partial"
+                        if record["verdict"] == "material_conflict"
+                        else "structured"
+                    )
                     connection.execute(
                         """
                         INSERT INTO region_extractions (
@@ -1153,29 +1419,53 @@ class I1ParseHandler:
                             record["region_extraction_id"], record["source_region_id"], parse_id,
                             claim.document_version_id, specialist_table_component_id,
                             record["structured_json"], table.linearized_text,
-                            record["structure_sha256"], status, created_at,
+                            record["structure_sha256"], extraction_status,
+                            created_at,
                         ),
                     )
-                    connection.execute(
-                        """
-                        INSERT INTO parsed_tables (
-                          table_id, parse_id, document_version_id, ordinal, page_start,
-                          page_end, bbox_json, caption, linearized_text, cells_json,
-                          extraction_status, created_at, source_region_id,
-                          structure_sha256, reconciliation_status
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            new_id("table"), parse_id, claim.document_version_id, table.ordinal,
-                            min(pages), max(pages), bbox_json, table.caption,
-                            table.linearized_text, record["cells_json"], status, created_at,
-                            record["source_region_id"], record["structure_sha256"], record["verdict"],
-                        ),
-                    )
+                    if table.ordinal in canonical_specialist_table_ordinals:
+                        connection.execute(
+                            """
+                            INSERT INTO parsed_tables (
+                              table_id, parse_id, document_version_id, ordinal,
+                              page_start, page_end, bbox_json, caption,
+                              linearized_text, cells_json, extraction_status,
+                              created_at, source_region_id, structure_sha256,
+                              reconciliation_status
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                new_id("table"), parse_id,
+                                claim.document_version_id,
+                                canonical_specialist_table_ordinals[table.ordinal],
+                                min(pages), max(pages), bbox_json, table.caption,
+                                table.linearized_text, record["cells_json"],
+                                (
+                                    "failed"
+                                    if record["verdict"] == "material_conflict"
+                                    else "structured"
+                                ),
+                                created_at, record["source_region_id"],
+                                record["structure_sha256"], record["verdict"],
+                            ),
+                        )
                 for record in formula_records:
                     formula = record["formula"]
                     pages = [box.page for box in formula.boxes]
                     bbox_json = canonical_json([box.model_dump() for box in formula.boxes])
+                    extraction_status = {
+                        "exact": "structured",
+                        "normalized_equivalent": "structured",
+                        "material_conflict": "partial",
+                        "insufficient": "partial",
+                    }[record["verdict"]]
+                    if formula.ordinal not in canonical_specialist_formula_ordinals:
+                        extraction_status = "partial"
+                    if (
+                        formula.ordinal
+                        in conditional_selection.formula_grobid_payload_by_specialist
+                    ):
+                        extraction_status = "partial"
                     connection.execute(
                         """
                         INSERT INTO source_regions (
@@ -1197,19 +1487,27 @@ class I1ParseHandler:
                           document_version_id, parser_component_id, structured_json,
                           display_text, content_sha256, confidence,
                           extraction_status, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'structured', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             record["region_extraction_id"], record["source_region_id"], parse_id,
                             claim.document_version_id, formula_component_id,
                             record["structured_json"], formula.latex or formula.mathml,
-                            record["content_sha256"], formula.confidence, created_at,
+                            record["content_sha256"], formula.confidence,
+                            extraction_status, created_at,
                         ),
                     )
                 for record in figure_records:
                     figure = record["figure"]
                     pages = [box.page for box in figure.boxes]
                     bbox_json = canonical_json([box.model_dump() for box in figure.boxes])
+                    extraction_status = (
+                        "structured"
+                        if figure.ordinal in canonical_specialist_figure_ordinals
+                        and figure.ordinal
+                        not in conditional_selection.figure_grobid_payload_by_specialist
+                        else "partial"
+                    )
                     connection.execute(
                         """
                         INSERT INTO source_regions (
@@ -1231,18 +1529,19 @@ class I1ParseHandler:
                           document_version_id, parser_component_id, structured_json,
                           display_text, content_sha256, confidence,
                           extraction_status, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 'structured', ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                         """,
                         (
                             record["region_extraction_id"], record["source_region_id"], parse_id,
                             claim.document_version_id, layout_component_id,
                             record["structured_json"], figure.caption,
-                            record["content_sha256"], created_at,
+                            record["content_sha256"], extraction_status,
+                            created_at,
                         ),
                     )
                 grobid_by_ordinal = {record["table"].ordinal: record for record in table_records}
                 layout_by_ordinal = {record["table"].ordinal: record for record in layout_records}
-                for decision in reconciliations:
+                for decision in table_reconciliations:
                     if decision.structure_ordinal is None:
                         continue
                     left = grobid_by_ordinal[decision.structure_ordinal]
@@ -1260,6 +1559,37 @@ class I1ParseHandler:
                             left["region_extraction_id"], right["region_extraction_id"],
                             decision.verdict, "table-structure-v1",
                             canonical_json({**decision.details, "bbox_iou": decision.overlap}),
+                            created_at,
+                        ),
+                    )
+                grobid_formulas_by_ordinal = {
+                    record["formula"].ordinal: record
+                    for record in grobid_formula_records
+                }
+                layout_formulas_by_ordinal = {
+                    record["formula"].ordinal: record for record in formula_records
+                }
+                for decision in formula_reconciliations:
+                    if decision.structure_ordinal is None:
+                        continue
+                    left = grobid_formulas_by_ordinal[decision.structure_ordinal]
+                    right = layout_formulas_by_ordinal[decision.specialist_ordinal]
+                    connection.execute(
+                        """
+                        INSERT INTO parser_reconciliations (
+                          reconciliation_id, parse_id, source_region_id,
+                          left_region_extraction_id, right_region_extraction_id,
+                          verdict, policy_version, details_json, decided_by, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'deterministic', ?)
+                        """,
+                        (
+                            new_id("reconciliation"), parse_id,
+                            right["source_region_id"], left["region_extraction_id"],
+                            right["region_extraction_id"], decision.verdict,
+                            "formula-symbol-v1",
+                            canonical_json(
+                                {**decision.details, "bbox_overlap": decision.overlap}
+                            ),
                             created_at,
                         ),
                     )
@@ -1315,11 +1645,52 @@ class I1ParseHandler:
                 "table_count": len(parsed.tables),
                 "specialist_table_count": len(layout.tables) if layout is not None else 0,
                 "specialist_routed_pages": routing.pages,
+                "specialist_routing_policy": routing.policy_version,
                 "specialist_routing_reasons": routing.reasons,
+                "specialist_routing_allowed_kinds": routing.allowed_kinds,
+                "specialist_routing_filter": (
+                    layout.routing_filter if layout is not None else {}
+                ),
+                "conditional_selection_policy": (
+                    conditional_selection.policy_version
+                    if conditional_selection is not None
+                    else None
+                ),
+                "effective_table_count": (
+                    len(conditional_selection.grobid_table_ordinals)
+                    + len(conditional_selection.specialist_table_ordinals)
+                    if conditional_selection is not None
+                    else len(parsed.tables)
+                ),
+                "effective_formula_count": (
+                    len(conditional_selection.grobid_formula_ordinals)
+                    + len(conditional_selection.specialist_formula_ordinals)
+                    if conditional_selection is not None
+                    else len(parsed.formulas)
+                ),
+                "effective_figure_count": (
+                    len(conditional_selection.grobid_figure_ordinals)
+                    + len(conditional_selection.specialist_figure_ordinals)
+                    if conditional_selection is not None
+                    else len(parsed.figures)
+                ),
                 "formula_count": len(layout.formulas) if layout is not None else 0,
                 "figure_count": len(layout.figures) if layout is not None else 0,
                 "table_conflict_count": sum(
-                    decision.verdict == "material_conflict" for decision in reconciliations
+                    decision.verdict == "material_conflict"
+                    for decision in table_reconciliations
+                ),
+                "formula_symbol_verified_count": sum(
+                    decision.verdict in {"exact", "normalized_equivalent"}
+                    for decision in formula_reconciliations
+                ),
+                "formula_conflict_count": sum(
+                    decision.verdict == "material_conflict"
+                    for decision in formula_reconciliations
+                ),
+                "formula_unverified_count": sum(
+                    decision.verdict == "insufficient"
+                    for decision in formula_reconciliations
                 ),
                 "docling_path": relative_docling_path,
                 "machine_markdown_path": relative_markdown_path,

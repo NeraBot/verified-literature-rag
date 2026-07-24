@@ -4,8 +4,9 @@ import ctypes
 import os
 import signal
 import subprocess
+import time
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -23,6 +24,7 @@ class IsolatedResult:
     returncode: int
     stdout: bytes
     stderr: bytes
+    resource_usage: dict[str, int | float | str] = field(default_factory=dict)
 
 
 def run_isolated_python(
@@ -33,6 +35,7 @@ def run_isolated_python(
     memory_bytes: int,
     max_output_bytes: int,
 ) -> IsolatedResult:
+    started = time.perf_counter()
     command = [os.fspath(Path(os.sys.executable).resolve()), os.fspath(script), *arguments]
     preexec_fn = None
     start_new_session = os.name != "nt"
@@ -62,7 +65,13 @@ def run_isolated_python(
             ) from exc
         if len(stdout) + len(stderr) > max_output_bytes:
             raise IsolationError("Isolated PDF inspection exceeded its output limit")
-        return IsolatedResult(process.returncode, stdout, stderr)
+        usage: dict[str, int | float | str] = {
+            "wall_seconds": round(time.perf_counter() - started, 6),
+            "measurement_platform": os.name,
+        }
+        if os.name == "nt" and job_handle is not None:
+            usage.update(_windows_job_usage(job_handle))
+        return IsolatedResult(process.returncode, stdout, stderr, usage)
     finally:
         if job_handle is not None:
             ctypes.windll.kernel32.CloseHandle(job_handle)
@@ -155,3 +164,97 @@ def _assign_windows_job(process: subprocess.Popen[bytes], memory_bytes: int) -> 
         kernel32.CloseHandle(handle)
         raise IsolationError("Windows could not constrain the PDF inspection process")
     return int(handle)
+
+
+def _windows_job_usage(job_handle: int) -> dict[str, int | float]:
+    """Read final Windows Job Object accounting before its handle is closed."""
+
+    class IO_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_longlong),
+            ("PerJobUserTimeLimit", ctypes.c_longlong),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
+            ("IoInfo", IO_COUNTERS),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    class JOBOBJECT_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_longlong),
+            ("TotalKernelTime", ctypes.c_longlong),
+            ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+            ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+            ("TotalPageFaultCount", wintypes.DWORD),
+            ("TotalProcesses", wintypes.DWORD),
+            ("ActiveProcesses", wintypes.DWORD),
+            ("TotalTerminatedProcesses", wintypes.DWORD),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    extended = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION()
+    extended_ok = kernel32.QueryInformationJobObject(
+        wintypes.HANDLE(job_handle),
+        9,
+        ctypes.byref(extended),
+        ctypes.sizeof(extended),
+        None,
+    )
+    accounting_ok = kernel32.QueryInformationJobObject(
+        wintypes.HANDLE(job_handle),
+        1,
+        ctypes.byref(accounting),
+        ctypes.sizeof(accounting),
+        None,
+    )
+    usage: dict[str, int | float] = {}
+    if extended_ok:
+        usage.update(
+            {
+                "peak_process_memory_bytes": int(extended.PeakProcessMemoryUsed),
+                "peak_job_memory_bytes": int(extended.PeakJobMemoryUsed),
+                "read_bytes": int(extended.IoInfo.ReadTransferCount),
+                "write_bytes": int(extended.IoInfo.WriteTransferCount),
+            }
+        )
+    if accounting_ok:
+        usage.update(
+            {
+                "cpu_user_seconds": round(accounting.TotalUserTime / 10_000_000, 6),
+                "cpu_kernel_seconds": round(accounting.TotalKernelTime / 10_000_000, 6),
+                "process_count": int(accounting.TotalProcesses),
+                "page_fault_count": int(accounting.TotalPageFaultCount),
+            }
+        )
+    return usage

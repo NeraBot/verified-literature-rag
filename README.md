@@ -31,13 +31,23 @@ bundle but marked failed and excluded from claim extraction. The original PDF is
 always the human citation authority, and structured numeric values must occur in
 their exact supporting quotation before contextual model verification.
 
-Docling is routed rather than run blindly over every long paper. GROBID table,
-formula, figure, and chart regions are combined with caption/math text signals and
-sparse-body-page detection. Adjacent pages are included for continued tables and
-captions. Papers of six pages or fewer receive a conservative full scan; longer
-papers process only the selected contiguous page ranges. The immutable page map
-records every routed page and reason. Docling-detected pictures/charts are retained
-as inspectable regions, but plotted values are not treated as extracted data.
+Overlapping GROBID and Docling formulas are also reconciled deterministically.
+The `formula-symbol-v1` policy removes LaTeX-only formatting differences and
+compares normalized symbols, sequence order, operators, identifiers, numbers,
+and superscript/subscript markers. Exact and symbolically equivalent specialist
+formulas remain structured; material conflicts are marked failed; unmatched
+specialist formulas remain partial and require later verification.
+
+Docling is routed rather than run blindly over every long paper. The default
+`region-value-v2` policy sends GROBID table/formula regions and independent
+caption/math text signals to the specialist, records allowed object kinds per
+page, and filters unrelated specialist objects before fusion. Existing GROBID
+figures remain precision-preserving fallbacks unless independent caption text
+nominates Docling; blank sparse pages and blanket neighbors are not sufficient.
+Tables touching a page margin can still nominate the adjacent page. Papers of six
+pages or fewer receive a conservative full scan. The immutable page map records
+the routing policy, pages, reasons, and allowed kinds. The prior
+`page-recall-v1` policy remains available for controlled comparisons.
 
 Pending and staged papers are never queryable. Failed fields block activation
 until a changed extraction is retried or the field is explicitly excluded with
@@ -103,7 +113,7 @@ verified-rag parser-ab --pdf .\papers\table.pdf .\papers\formula.pdf
 
 Each repetition performs one whole-document GROBID parse and gives that exact
 same immutable parse to both comparison arms. The report records routed pages,
-parser versions, timing, structural counts, table reconciliation verdicts,
+parser versions, timing, structural counts, table and formula reconciliation verdicts,
 checksums, TEI, Docling JSON, and hidden Markdown under
 `data/evaluations/parser-ab/`. Use `--repetitions 2` for basic run-to-run timing
 variance or `--output-dir` for a dedicated evaluation location. Count increases
@@ -111,17 +121,111 @@ are deliberately labelled as discoveries rather than accuracy: score useful,
 missed, distorted, or invented content against the original PDF before deciding
 whether the specialist path wins.
 
+Future runs also record isolated Docling CPU time, peak committed memory, I/O,
+wall time, artifact sizes, and the combined-to-GROBID time multiplier where the
+operating system exposes those values. GROBID container CPU and memory remain an
+external-service measurement and are labelled separately from client request
+wall time.
+
+Score a completed report against human-reviewed, checksum-bound annotations:
+
+```powershell
+verified-rag parser-ab-score `
+  --report .\data\evaluations\parser-ab\<evaluation-id>\report.json `
+  --annotations .\annotations.json
+```
+
+Validate the promoted five-paper human gold and all five immutable source PDFs:
+
+```powershell
+verified-rag parser-gold-validate `
+  --gold .\data\evaluations\source-papers\five-paper\human-gold-v2.json
+```
+
+The promoted gold preserves the frozen Codex v1 and independent Claude
+annotations as provenance. Human adjudication resolves the crosswalk, adopts
+approved object splits and additions, and gives captioned pseudocode floats
+their own `algorithm` kind.
+
+The annotation protocol records each expected table, formula, algorithm,
+figure, chart, or prose item; its original-PDF pages; both parser-arm
+judgements; named quality checks; and explicit false positives. For every kind
+and arm, the score keeps:
+
+- object precision, recall, and F1 with TP/FP/FN counts;
+- page-presence accuracy with a finite TP/FP/FN/TN page universe;
+- exact-content and coordinate accuracy, where a missed gold item is incorrect;
+- independently named checks such as table grid/header/span/numeric accuracy or
+  formula symbol/operator/superscript accuracy;
+- per-paper, micro-average, and macro-average results.
+
+Object extraction does not have a defensible unbounded true-negative universe,
+so the scorer never reports conventional object accuracy by inventing background
+regions. Its top-level `accuracy` is explicitly page-level presence/absence:
+`(TP + TN) / (TP + TN + FP + FN)`. The raw PDF remains the scoring authority.
+
+Minimal annotation shape:
+
+```json
+{
+  "protocol": "parser_ab_annotations_v1",
+  "evaluation_id": "er-example",
+  "cases": [{
+    "case_id": "case-01-example-<checksum-prefix>",
+    "source_sha256": "<64 lowercase hex characters>",
+    "page_count": 10,
+    "gold_items": [{
+      "item_id": "table-1",
+      "kind": "table",
+      "pages": [3],
+      "required_checks": ["grid_structure", "header_roles", "numeric_exact"],
+      "judgements": {
+        "grobid_only": {
+          "detected": true,
+          "predicted_pages": [3],
+          "content_exact": false,
+          "coordinates_correct": true,
+          "checks": {
+            "grid_structure": false,
+            "header_roles": false,
+            "numeric_exact": true
+          }
+        },
+        "grobid_plus_selective_docling": {
+          "detected": true,
+          "predicted_pages": [3],
+          "content_exact": true,
+          "coordinates_correct": true,
+          "checks": {
+            "grid_structure": true,
+            "header_roles": true,
+            "numeric_exact": true
+          }
+        }
+      }
+    }],
+    "false_positives": []
+  }]
+}
+```
+
 Docling is deliberately disabled by default. After installing the `layout` extra,
 set `VRAG_DOCLING_ENABLED=true` and increase `VRAG_WORKER_LEASE_SECONDS` to more
 than the Docling timeout plus 15 seconds. The subprocess has a hard wall-clock
 limit, a memory/process limit, bounded output, no remote services, and no external
 plugins. Its JSON and Markdown artifacts remain private local processing outputs;
 they are never substituted for the raw-PDF evidence view.
-The 8 GB subprocess ceiling is a measured safe default for combined table/formula
-processing on the current Windows test machine; a 4 GB ceiling failed safely with
-an allocation error. This is a hard ceiling, not expected steady-state usage.
-`VRAG_DOCLING_MAX_ROUTED_PAGES`, `VRAG_DOCLING_NEIGHBOR_PAGES`, and
+The 8 GB subprocess ceiling is the low-memory target and passes short-document
+smokes, but the representative formula-heavy benchmark exceeded it when all
+routed pages were converted in one process. Until fresh-process page-window
+chunking is implemented, larger unchunked evaluations require an explicit local
+override. The limit is a hard allocation ceiling, not expected resident usage.
+`VRAG_DOCLING_ROUTING_POLICY`, `VRAG_DOCLING_MAX_ROUTED_PAGES`,
+`VRAG_DOCLING_NEIGHBOR_PAGES`, and
 `VRAG_DOCLING_SHORT_DOCUMENT_FULL_SCAN_PAGES` bound and tune selective processing.
+The configured outer timeout may be raised to 7,260 seconds so a document can
+receive a full two-hour Docling window while retaining one minute for isolated
+worker shutdown and artifact validation.
 
 Open `http://127.0.0.1:8000/ask` for plain-language, one-paper grounded answers,
 including suggested questions and useful coverage guidance when no verified claim

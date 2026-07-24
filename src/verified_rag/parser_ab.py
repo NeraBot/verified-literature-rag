@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import platform
 import re
+import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -11,7 +14,15 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from verified_rag.config import Settings, canonical_json
-from verified_rag.docling import DoclingClient, DoclingParse, reconcile_tables
+from verified_rag.docling import (
+    ConditionalHybridSelection,
+    DoclingClient,
+    DoclingParse,
+    apply_specialist_region_routing,
+    reconcile_formulas,
+    reconcile_tables,
+    select_conditional_hybrid,
+)
 from verified_rag.ids import new_id
 from verified_rag.isolated_process import IsolationError, run_isolated_python
 from verified_rag.parsing import (
@@ -24,7 +35,7 @@ from verified_rag.parsing import (
 from verified_rag.worker import StepFailure
 
 
-PARSER_AB_PROTOCOL = "parser_ab_v1"
+PARSER_AB_PROTOCOL = "parser_ab_v2"
 
 
 class StructureClient(Protocol):
@@ -98,6 +109,7 @@ def run_parser_ab(
             attempts.append(attempt)
 
     metrics = _aggregate(cases)
+    compute_metrics = _aggregate_compute(cases)
     report: dict[str, object] = {
         "evaluation_id": evaluation_id,
         "evaluation_kind": PARSER_AB_PROTOCOL,
@@ -114,11 +126,17 @@ def run_parser_ab(
             "specialist": "the same GROBID parse plus selectively routed Docling",
             "authority": "the raw PDF remains the scoring authority",
             "scope": "parser-level structural comparison; counts are not accuracy scores",
+            "formula_verification": (
+                "spatially aligned GROBID and Docling formulas are compared with "
+                "formatting-insensitive symbol, operator, number, and script metrics"
+            ),
             "database_isolation": "no application SQLite or LanceDB access",
             "repetitions": repetitions,
         },
         "config": _public_config(settings),
+        "environment": _runtime_environment(),
         "metrics": metrics,
+        "compute_metrics": compute_metrics,
         "cases": cases,
     }
     (run_directory / "report.json").write_text(
@@ -196,6 +214,7 @@ def _run_pair(
             short_document_full_scan_pages=settings.docling_short_document_full_scan_pages,
             neighbor_pages=settings.docling_neighbor_pages,
             max_routed_pages=settings.docling_max_routed_pages,
+            policy_version=settings.docling_routing_policy,
         )
         tei_path = attempt_directory / "document.grobid.tei.xml"
         tei_path.write_bytes(parsed.tei_xml)
@@ -234,11 +253,33 @@ def _run_pair(
         layout_seconds = time.perf_counter() - layout_started
         if specialist.routed_pages != routing.pages:
             raise ValueError("Docling output pages differ from the routing decision")
+        specialist = apply_specialist_region_routing(specialist, routing)
         specialist_json = attempt_directory / "document.docling.json"
         specialist_markdown = attempt_directory / "document.machine.md"
         specialist_json.write_bytes(specialist.raw_json)
         specialist_markdown.write_text(specialist.markdown, encoding="utf-8")
         reconciliations = reconcile_tables(parsed.tables, specialist.tables)
+        formula_reconciliations = reconcile_formulas(
+            parsed.formulas, specialist.formulas
+        )
+        selection = select_conditional_hybrid(
+            structure_tables=parsed.tables,
+            specialist_tables=specialist.tables,
+            table_reconciliations=reconciliations,
+            structure_formulas=parsed.formulas,
+            specialist_formulas=specialist.formulas,
+            formula_reconciliations=formula_reconciliations,
+            structure_figures=parsed.figures,
+            specialist_figures=specialist.figures,
+        )
+        selection_path = attempt_directory / "document.hybrid-selection.json"
+        selection_payload = _conditional_selection_summary(
+            parsed, specialist, selection
+        )
+        selection_path.write_text(
+            json.dumps(selection_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
         specialist_summary = _specialist_summary(
             specialist,
             layout_seconds,
@@ -246,8 +287,24 @@ def _run_pair(
             specialist_json,
             specialist_markdown,
             reconciliations,
+            formula_reconciliations,
         )
-        comparison = _comparison(parsed, specialist, reconciliations)
+        specialist_summary["effective_selection"] = selection_payload
+        specialist_summary["artifacts"]["hybrid_selection_path"] = str(
+            selection_path.resolve()
+        )
+        specialist_summary["artifacts"]["hybrid_selection_sha256"] = _sha256(
+            selection_path
+        )
+        comparison = _comparison(
+            parsed,
+            specialist,
+            reconciliations,
+            formula_reconciliations,
+            selection,
+            structure_seconds=structure_seconds,
+            layout_seconds=layout_seconds,
+        )
         status = "completed"
     except Exception as exc:  # retain the successful baseline when Docling fails
         specialist_summary = _failure(exc)
@@ -279,6 +336,11 @@ def _baseline_summary(
         "arm": "grobid_only",
         "parser_version": parsed.parser_version,
         "duration_seconds": round(seconds, 6),
+        "compute": {
+            "wall_seconds": round(seconds, 6),
+            "resource_scope": "client_request_wall_time",
+            "note": "GROBID container CPU and memory require external service sampling.",
+        },
         "counts": {
             "pages": len(parsed.pages),
             "chunks": len(parsed.chunks),
@@ -290,10 +352,13 @@ def _baseline_summary(
             "references": len(parsed.references),
         },
         "candidate_specialist_pages": routing.pages,
+        "specialist_routing_policy": routing.policy_version,
         "routing_reasons": routing.reasons,
+        "routing_allowed_kinds": routing.allowed_kinds,
         "artifacts": {
             "tei_path": str(tei_path.resolve()),
             "tei_sha256": _sha256(tei_path),
+            "tei_bytes": tei_path.stat().st_size,
         },
     }
 
@@ -305,15 +370,23 @@ def _specialist_summary(
     json_path: Path,
     markdown_path: Path,
     reconciliations: Sequence[Any],
+    formula_reconciliations: Sequence[Any],
 ) -> dict[str, object]:
     verdicts = Counter(item.verdict for item in reconciliations)
+    formula_verdicts = Counter(item.verdict for item in formula_reconciliations)
     return {
         "status": "completed",
         "arm": "grobid_plus_selective_docling",
         "parser_version": specialist.parser_version,
         "incremental_duration_seconds": round(layout_seconds, 6),
         "total_duration_seconds": round(structure_seconds + layout_seconds, 6),
+        "compute": {
+            "incremental_wall_seconds": round(layout_seconds, 6),
+            "combined_wall_seconds": round(structure_seconds + layout_seconds, 6),
+            "isolated_process": dict(specialist.resource_usage),
+        },
         "routed_pages": specialist.routed_pages,
+        "routing_filter": specialist.routing_filter,
         "counts": {
             "tables": len(specialist.tables),
             "table_cells": sum(len(table.cells) for table in specialist.tables),
@@ -322,11 +395,17 @@ def _specialist_summary(
             "charts": sum(figure.kind == "chart" for figure in specialist.figures),
         },
         "table_reconciliation_verdicts": dict(sorted(verdicts.items())),
+        "formula_reconciliation": _formula_reconciliation_summary(
+            formula_reconciliations
+        ),
+        "formula_reconciliation_verdicts": dict(sorted(formula_verdicts.items())),
         "artifacts": {
             "json_path": str(json_path.resolve()),
             "json_sha256": _sha256(json_path),
+            "json_bytes": json_path.stat().st_size,
             "markdown_path": str(markdown_path.resolve()),
             "markdown_sha256": _sha256(markdown_path),
+            "markdown_bytes": markdown_path.stat().st_size,
         },
     }
 
@@ -335,13 +414,28 @@ def _comparison(
     parsed: ParsedDocument,
     specialist: DoclingParse,
     reconciliations: Sequence[Any],
+    formula_reconciliations: Sequence[Any],
+    selection: ConditionalHybridSelection,
+    *,
+    structure_seconds: float,
+    layout_seconds: float,
 ) -> dict[str, object]:
     verdicts = Counter(item.verdict for item in reconciliations)
+    formula_verdicts = Counter(item.verdict for item in formula_reconciliations)
     return {
         "pair_valid": True,
         "specialist_invoked": True,
         "requires_pdf_review": True,
         "warning": "Positive count deltas are discoveries, not proof of accuracy.",
+        "compute_deltas": {
+            "incremental_seconds": round(layout_seconds, 6),
+            "combined_seconds": round(structure_seconds + layout_seconds, 6),
+            "time_multiplier": round(
+                (structure_seconds + layout_seconds) / structure_seconds, 6
+            )
+            if structure_seconds > 0
+            else None,
+        },
         "count_deltas": {
             "tables": len(specialist.tables) - len(parsed.tables),
             "table_cells": sum(len(table.cells) for table in specialist.tables)
@@ -355,6 +449,123 @@ def _comparison(
         "material_table_conflicts": verdicts["material_conflict"],
         "specialist_tables_eligible_for_claim_extraction": len(specialist.tables)
         - verdicts["material_conflict"],
+        "material_formula_conflicts": formula_verdicts["material_conflict"],
+        "specialist_formulas_symbol_verified": (
+            formula_verdicts["exact"] + formula_verdicts["normalized_equivalent"]
+        ),
+        "specialist_formulas_unverified": formula_verdicts["insufficient"],
+        "effective_selection_policy": selection.policy_version,
+        "effective_counts": {
+            "tables": len(selection.grobid_table_ordinals)
+            + len(selection.specialist_table_ordinals),
+            "formulas": len(selection.grobid_formula_ordinals)
+            + len(selection.specialist_formula_ordinals),
+            "figures_and_charts": len(selection.grobid_figure_ordinals)
+            + len(selection.specialist_figure_ordinals),
+        },
+    }
+
+
+def _conditional_selection_summary(
+    parsed: ParsedDocument,
+    specialist: DoclingParse,
+    selection: ConditionalHybridSelection,
+) -> dict[str, object]:
+    specialist_tables = {
+        table.ordinal: table for table in specialist.tables
+    }
+    grobid_tables = {table.ordinal: table for table in parsed.tables}
+    return {
+        "policy_version": selection.policy_version,
+        "prose_source": "grobid",
+        "tables": {
+            "grobid_ordinals": selection.grobid_table_ordinals,
+            "specialist_ordinals": selection.specialist_table_ordinals,
+            "grobid_payload_by_specialist": {
+                str(specialist_ordinal): grobid_ordinal
+                for specialist_ordinal, grobid_ordinal in sorted(
+                    selection.table_grobid_payload_by_specialist.items()
+                )
+            },
+            "count": len(selection.grobid_table_ordinals)
+            + len(selection.specialist_table_ordinals),
+            "cell_count": sum(
+                len(grobid_tables[ordinal].cells)
+                for ordinal in selection.grobid_table_ordinals
+            )
+            + sum(
+                len(specialist_tables[ordinal].cells)
+                for ordinal in selection.specialist_table_ordinals
+            ),
+        },
+        "formulas": {
+            "grobid_ordinals": selection.grobid_formula_ordinals,
+            "specialist_ordinals": selection.specialist_formula_ordinals,
+            "grobid_payload_by_specialist": {
+                str(specialist_ordinal): grobid_ordinal
+                for specialist_ordinal, grobid_ordinal in sorted(
+                    selection.formula_grobid_payload_by_specialist.items()
+                )
+            },
+            "count": len(selection.grobid_formula_ordinals)
+            + len(selection.specialist_formula_ordinals),
+        },
+        "figures_and_charts": {
+            "grobid_ordinals": selection.grobid_figure_ordinals,
+            "specialist_ordinals": selection.specialist_figure_ordinals,
+            "grobid_payload_by_specialist": {
+                str(specialist_ordinal): grobid_ordinal
+                for specialist_ordinal, grobid_ordinal in sorted(
+                    selection.figure_grobid_payload_by_specialist.items()
+                )
+            },
+            "count": len(selection.grobid_figure_ordinals)
+            + len(selection.specialist_figure_ordinals),
+        },
+        "withheld_specialist": {
+            "tables": len(specialist.tables)
+            - len(selection.specialist_table_ordinals),
+            "formulas": len(specialist.formulas)
+            - len(selection.specialist_formula_ordinals),
+            "figures_and_charts": len(specialist.figures)
+            - len(selection.specialist_figure_ordinals),
+        },
+        "withheld_grobid": {
+            "tables": len(parsed.tables) - len(selection.grobid_table_ordinals),
+            "formulas": len(parsed.formulas)
+            - len(selection.grobid_formula_ordinals),
+            "figures_and_charts": len(parsed.figures)
+            - len(selection.grobid_figure_ordinals),
+        },
+    }
+
+
+def _formula_reconciliation_summary(
+    reconciliations: Sequence[Any],
+) -> dict[str, object]:
+    compared = [item for item in reconciliations if "symbol_f1" in item.details]
+    if not compared:
+        return {
+            "policy_version": "formula-symbol-v1",
+            "compared_count": 0,
+            "mean_symbol_precision": None,
+            "mean_symbol_recall": None,
+            "mean_symbol_f1": None,
+            "mean_sequence_similarity": None,
+        }
+
+    def mean(name: str) -> float:
+        return round(
+            sum(float(item.details[name]) for item in compared) / len(compared), 6
+        )
+
+    return {
+        "policy_version": "formula-symbol-v1",
+        "compared_count": len(compared),
+        "mean_symbol_precision": mean("symbol_precision"),
+        "mean_symbol_recall": mean("symbol_recall"),
+        "mean_symbol_f1": mean("symbol_f1"),
+        "mean_sequence_similarity": mean("sequence_similarity"),
     }
 
 
@@ -384,6 +595,90 @@ def _aggregate(cases: Sequence[dict[str, object]]) -> dict[str, int]:
         "failed_pairs": len(attempts) - successful_pairs,
         "preflight_failures": preflight_failures,
     }
+
+
+def _aggregate_compute(cases: Sequence[dict[str, object]]) -> dict[str, object]:
+    attempts = [
+        attempt
+        for case in cases
+        for attempt in case.get("attempts", [])
+        if isinstance(attempt, dict)
+        and attempt.get("baseline", {}).get("status") == "completed"
+    ]
+    completed = [
+        attempt
+        for attempt in attempts
+        if attempt.get("specialist", {}).get("status") == "completed"
+    ]
+    grobid_seconds = sum(
+        float(attempt["baseline"]["duration_seconds"]) for attempt in attempts
+    )
+    docling_seconds = sum(
+        float(attempt["specialist"]["incremental_duration_seconds"])
+        for attempt in completed
+    )
+    comparable_grobid_seconds = sum(
+        float(attempt["baseline"]["duration_seconds"]) for attempt in completed
+    )
+    routed_pages = sum(
+        len(attempt["specialist"].get("routed_pages", [])) for attempt in completed
+    )
+    isolated = [
+        attempt["specialist"].get("compute", {}).get("isolated_process", {})
+        for attempt in completed
+    ]
+    tei_bytes = sum(
+        int(attempt["baseline"].get("artifacts", {}).get("tei_bytes", 0))
+        for attempt in attempts
+    )
+    specialist_bytes = sum(
+        int(attempt["specialist"].get("artifacts", {}).get("json_bytes", 0))
+        + int(attempt["specialist"].get("artifacts", {}).get("markdown_bytes", 0))
+        for attempt in completed
+    )
+    combined_seconds = comparable_grobid_seconds + docling_seconds
+    return {
+        "baseline_attempts": len(attempts),
+        "comparable_successful_pairs": len(completed),
+        "grobid_wall_seconds_all_attempts": round(grobid_seconds, 6),
+        "grobid_wall_seconds_comparable_pairs": round(comparable_grobid_seconds, 6),
+        "docling_incremental_wall_seconds": round(docling_seconds, 6),
+        "combined_wall_seconds": round(combined_seconds, 6),
+        "combined_to_grobid_time_multiplier": (
+            round(combined_seconds / comparable_grobid_seconds, 6)
+            if comparable_grobid_seconds > 0
+            else None
+        ),
+        "routed_page_attempts": routed_pages,
+        "docling_seconds_per_routed_page": (
+            round(docling_seconds / routed_pages, 6) if routed_pages else None
+        ),
+        "isolated_cpu_user_seconds": _sum_usage(isolated, "cpu_user_seconds"),
+        "isolated_cpu_kernel_seconds": _sum_usage(isolated, "cpu_kernel_seconds"),
+        "peak_isolated_process_memory_bytes": _max_usage(
+            isolated, "peak_process_memory_bytes"
+        ),
+        "peak_isolated_job_memory_bytes": _max_usage(
+            isolated, "peak_job_memory_bytes"
+        ),
+        "isolated_read_bytes": _sum_usage(isolated, "read_bytes"),
+        "isolated_write_bytes": _sum_usage(isolated, "write_bytes"),
+        "grobid_tei_bytes": tei_bytes,
+        "docling_artifact_bytes": specialist_bytes,
+    }
+
+
+def _sum_usage(values: Sequence[dict[str, object]], key: str) -> float | int | None:
+    present = [value[key] for value in values if isinstance(value.get(key), (int, float))]
+    if not present:
+        return None
+    total = sum(present)
+    return round(total, 6) if any(isinstance(value, float) for value in present) else total
+
+
+def _max_usage(values: Sequence[dict[str, object]], key: str) -> float | int | None:
+    present = [value[key] for value in values if isinstance(value.get(key), (int, float))]
+    return max(present) if present else None
 
 
 def _probe_pdf(path: Path, settings: Settings) -> int:
@@ -419,6 +714,7 @@ def _public_config(settings: Settings) -> dict[str, object]:
         "docling_short_document_full_scan_pages": settings.docling_short_document_full_scan_pages,
         "docling_neighbor_pages": settings.docling_neighbor_pages,
         "docling_max_routed_pages": settings.docling_max_routed_pages,
+        "docling_routing_policy": settings.docling_routing_policy,
     }
 
 
@@ -436,6 +732,14 @@ def _slug(value: str) -> str:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds")
+
+
+def _runtime_environment() -> dict[str, object]:
+    return {
+        "platform": platform.platform(),
+        "python": sys.version.split()[0],
+        "logical_cpu_count": os.cpu_count(),
+    }
 
 
 def parser_ab_cli_summary(report: dict[str, object]) -> str:
