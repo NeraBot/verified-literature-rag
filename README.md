@@ -36,11 +36,20 @@ values must occur in their exact supporting quotation before contextual model
 verification.
 
 Overlapping GROBID and Docling formulas are also reconciled deterministically.
-The `formula-symbol-v1` policy removes LaTeX-only formatting differences and
-compares normalized symbols, sequence order, operators, identifiers, numbers,
-and superscript/subscript markers. Exact and symbolically equivalent specialist
+The `formula-symbol-v2` policy renders available MathML structure, removes
+LaTeX-only formatting differences, and compares normalized symbols, sequence
+order, operators, identifiers, numbers, signed numbers, delimiters, and
+superscript/subscript markers. Exact and symbolically equivalent specialist
 formulas remain structured; material conflicts are marked failed; unmatched
 specialist formulas remain partial and require later verification.
+
+The `tei-prose-fidelity-v1` adapter preserves more of the GROBID response instead
+of flattening it: front-matter metadata, sentence boundaries and coordinates,
+nested section paths, TEI identifiers, citation targets, notes, table spans,
+MathML/equation labels, and internal figure labels. Raw GROBID prose remains the
+immutable parser projection. A separate normalized projection repairs only
+Unicode, soft-hyphen, whitespace, and line-break hyphenation noise; it does not
+silently rewrite evidence or make an inexact transcription exact.
 
 Docling is routed rather than run blindly over every long paper. The default
 `region-value-v2` policy sends GROBID table/formula regions and independent
@@ -138,6 +147,19 @@ operating system exposes those values. GROBID container CPU and memory remain an
 external-service measurement and are labelled separately from client request
 wall time.
 
+For deterministic adapter and fusion development, replay an existing acquisition
+without invoking either parser again:
+
+```powershell
+verified-rag parser-ab-replay `
+  --source-report .\data\evaluations\parser-ab\<evaluation-id>\report.json `
+  --output-dir .\data\evaluations\parser-ab-replay
+```
+
+Replay verifies the recorded TEI and Docling JSON checksums, records its source
+report, and labels compute as adapter/fusion-only. It cannot satisfy the clean
+end-to-end run required for promotion.
+
 Score a completed report against human-reviewed, checksum-bound annotations:
 
 ```powershell
@@ -170,6 +192,8 @@ and arm, the score keeps:
 - object precision, recall, and F1 with TP/FP/FN counts;
 - page-presence accuracy with a finite TP/FP/FN/TN page universe;
 - exact-content and coordinate accuracy, where a missed gold item is incorrect;
+- optional raw/normalized exact, token precision/recall/F1, and character
+  similarity diagnostics when gold and predicted transcriptions are supplied;
 - independently named checks such as table grid/header/span/numeric accuracy or
   formula symbol/operator/superscript accuracy;
 - per-paper, micro-average, and macro-average results.

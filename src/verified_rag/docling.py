@@ -6,6 +6,7 @@ import json
 import re
 import tempfile
 import unicodedata
+import xml.etree.ElementTree as ET
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -17,8 +18,10 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from verified_rag.config import Settings, canonical_json
 from verified_rag.isolated_process import IsolationError, IsolationTimeout, run_isolated_python
 from verified_rag.parsing import (
+    FIGURE_CONTENT_POLICY,
     PageSurface,
     ParsedFigure,
+    ParsedFigureLabel,
     ParsedFormula,
     ParsedTable,
     ParsedTableCell,
@@ -31,7 +34,7 @@ from verified_rag.worker import PermanentStepFailure, RetryableStepFailure
 
 
 RECONCILIATION_POLICY = "table-cell-v2"
-FORMULA_RECONCILIATION_POLICY = "formula-symbol-v1"
+FORMULA_RECONCILIATION_POLICY = "formula-symbol-v2"
 CONDITIONAL_SELECTION_POLICY = "cell-aware-fusion-v3"
 
 
@@ -389,6 +392,7 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
             raise DoclingRejected("Docling segment page range is reversed")
         routed_pages.update(range(segment.page_start, segment.page_end + 1))
         references = _text_references(segment.document)
+        document_items = _document_items_by_ref(segment.document)
         table_captions = _table_caption_candidates(segment.document, surfaces)
         for item in _required_list(segment.document, "tables"):
             table = _adapt_table(
@@ -407,7 +411,13 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
             _validate_segment_boxes(formula.boxes, segment)
             formulas.append(formula)
         for item in _required_list(segment.document, "pictures"):
-            figure = _adapt_picture(item, len(figures), surfaces, references)
+            figure = _adapt_picture(
+                item,
+                len(figures),
+                surfaces,
+                references,
+                document_items,
+            )
             _validate_segment_boxes(figure.boxes, segment)
             figures.append(figure)
         markdown_parts.append(
@@ -483,6 +493,18 @@ def _text_references(document: dict[str, Any]) -> dict[str, str]:
             text = item.get("text")
             if isinstance(ref, str) and isinstance(text, str):
                 values[ref] = text.strip()
+    return values
+
+
+def _document_items_by_ref(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    values: dict[str, dict[str, Any]] = {}
+    for collection in ("texts", "groups", "pictures", "tables"):
+        for item in _required_list(document, collection):
+            if not isinstance(item, dict):
+                raise DoclingRejected(f"Docling {collection} contains a non-object item")
+            ref = item.get("self_ref")
+            if isinstance(ref, str):
+                values[ref] = item
     return values
 
 
@@ -640,6 +662,7 @@ def _adapt_picture(
     ordinal: int,
     surfaces: dict[int, PageSurface],
     references: dict[str, str],
+    document_items: dict[str, dict[str, Any]],
 ) -> ParsedFigure:
     if not isinstance(item, dict):
         raise DoclingRejected("Docling picture must be an object")
@@ -650,12 +673,80 @@ def _adapt_picture(
         if re.search(r"\b(chart|graph|plot)\b", f"{label} {caption}", re.IGNORECASE)
         else "figure"
     )
+    labels = _picture_labels(item, surfaces, document_items)
     return ParsedFigure(
         ordinal=ordinal,
         kind=kind,
         caption=caption or None,
         boxes=_boxes(item.get("prov"), surfaces, label=f"picture {ordinal}"),
+        labels=labels,
+        content_text="\n".join(label.text for label in labels) or None,
+        content_policy=FIGURE_CONTENT_POLICY,
     )
+
+
+def _picture_labels(
+    picture: dict[str, Any],
+    surfaces: dict[int, PageSurface],
+    document_items: dict[str, dict[str, Any]],
+) -> list[ParsedFigureLabel]:
+    picture_ref = picture.get("self_ref")
+    caption_refs = {
+        value.get("$ref")
+        for value in picture.get("captions", [])
+        if isinstance(value, dict) and isinstance(value.get("$ref"), str)
+    }
+    refs: list[str] = []
+    seen: set[str] = set()
+
+    def add_ref(ref: str) -> None:
+        if ref in seen or ref in caption_refs:
+            return
+        seen.add(ref)
+        target = document_items.get(ref)
+        if target is None:
+            return
+        text = target.get("text")
+        if isinstance(text, str) and text.strip():
+            refs.append(ref)
+        for child in target.get("children", []):
+            if isinstance(child, dict) and isinstance(child.get("$ref"), str):
+                add_ref(child["$ref"])
+
+    for child in picture.get("children", []):
+        if isinstance(child, dict) and isinstance(child.get("$ref"), str):
+            add_ref(child["$ref"])
+    if isinstance(picture_ref, str):
+        for ref, candidate in document_items.items():
+            parent = candidate.get("parent")
+            if (
+                isinstance(parent, dict)
+                and parent.get("$ref") == picture_ref
+            ):
+                add_ref(ref)
+
+    labels: list[ParsedFigureLabel] = []
+    label_keys: set[tuple[str, str | None]] = set()
+    for ref in refs:
+        target = document_items[ref]
+        text = str(target["text"]).strip()
+        role = str(target.get("label") or "text")
+        key = (text, role)
+        if key in label_keys:
+            continue
+        label_keys.add(key)
+        boxes: list[SourceBox] = []
+        if target.get("prov"):
+            try:
+                boxes = _boxes(
+                    target["prov"],
+                    surfaces,
+                    label=f"picture label {ref}",
+                )
+            except DoclingRejected:
+                boxes = []
+        labels.append(ParsedFigureLabel(text=text, role=role, boxes=boxes))
+    return labels
 
 
 def _boxes(
@@ -1271,11 +1362,18 @@ _OPERATORS = {"=", "+", "-", "*", "/", "^", "_", "<", ">", "<=", ">=", "!=", ":=
 
 
 def formula_tokens(formula: ParsedFormula) -> list[str]:
-    """Return formatting-insensitive mathematical tokens for a formula."""
-    value = formula.latex or formula.mathml or ""
+    """Return order- and script-aware mathematical tokens for a formula."""
+    value = (
+        _mathml_formula_text(formula.mathml)
+        if formula.mathml
+        else formula.latex or ""
+    )
+    value = unicodedata.normalize("NFKC", value)
     value = html.unescape(value)
     value = re.sub(r"<[^>]+>", " ", value)
     value = re.sub(r"\\(?:begin|end)\s*\{[^{}]+\}", " ", value)
+    value = re.sub(r"([_^])\s*\{([^{}]+)\}", r"\1 ( \2 )", value)
+    value = re.sub(r"([_^])\s*([A-Za-z0-9]+)", r"\1 ( \2 )", value)
     value = value.translate(_UNICODE_SYMBOLS)
 
     def command(match: re.Match[str]) -> str:
@@ -1287,6 +1385,49 @@ def formula_tokens(formula: ParsedFormula) -> list[str]:
     value = re.sub(r"\\([A-Za-z]+)", command, value)
     value = value.replace("{", " ").replace("}", " ")
     return [token.casefold() for token in _FORMULA_TOKEN.findall(value)]
+
+
+def _mathml_formula_text(value: str) -> str:
+    try:
+        root = ET.fromstring(value)
+    except ET.ParseError:
+        return value
+
+    def local(node: ET.Element) -> str:
+        return node.tag.rsplit("}", 1)[-1].casefold()
+
+    def render(node: ET.Element) -> str:
+        name = local(node)
+        children = list(node)
+        if name in {"mi", "mn", "mo", "mtext", "ms"}:
+            return " ".join("".join(node.itertext()).split())
+        if name == "msub" and len(children) >= 2:
+            return f"{render(children[0])} _ ( {render(children[1])} )"
+        if name == "msup" and len(children) >= 2:
+            return f"{render(children[0])} ^ ( {render(children[1])} )"
+        if name == "msubsup" and len(children) >= 3:
+            return (
+                f"{render(children[0])} _ ( {render(children[1])} ) "
+                f"^ ( {render(children[2])} )"
+            )
+        if name == "mfrac" and len(children) >= 2:
+            return f"( {render(children[0])} ) / ( {render(children[1])} )"
+        if name == "msqrt":
+            return f"sqrt ( {' '.join(render(child) for child in children)} )"
+        if name == "mroot" and len(children) >= 2:
+            return f"root ( {render(children[0])} , {render(children[1])} )"
+        parts = []
+        if node.text and node.text.strip():
+            parts.append(node.text.strip())
+        for child in children:
+            rendered = render(child)
+            if rendered:
+                parts.append(rendered)
+            if child.tail and child.tail.strip():
+                parts.append(child.tail.strip())
+        return " ".join(parts)
+
+    return render(root)
 
 
 def reconcile_formulas(
@@ -1309,7 +1450,10 @@ def reconcile_formulas(
                     None,
                     "insufficient",
                     0.0,
-                    {"reason": "no_overlapping_structure_formula"},
+                    {
+                        "policy_version": FORMULA_RECONCILIATION_POLICY,
+                        "reason": "no_overlapping_structure_formula",
+                    },
                 )
             )
             continue
@@ -1321,6 +1465,7 @@ def reconcile_formulas(
         details = _symbol_comparison(left, right)
         details.update(
             {
+                "policy_version": FORMULA_RECONCILIATION_POLICY,
                 "structure_sha256": _formula_sha256(structure),
                 "specialist_sha256": _formula_sha256(specialist),
             }
@@ -1372,6 +1517,14 @@ def _symbol_comparison(left: list[str], right: list[str]) -> dict[str, object]:
         [token for token in left if token in {"^", "_"}],
         [token for token in right if token in {"^", "_"}],
     )
+    delimiters = _multiset_metrics(
+        [token for token in left if token in {"(", ")", "[", "]"}],
+        [token for token in right if token in {"(", ")", "[", "]"}],
+    )
+    signed_numbers = _multiset_metrics(
+        _signed_numbers(left),
+        _signed_numbers(right),
+    )
     return {
         "structure_symbol_count": len(left),
         "specialist_symbol_count": len(right),
@@ -1383,6 +1536,8 @@ def _symbol_comparison(left: list[str], right: list[str]) -> dict[str, object]:
         "identifier_f1": identifiers["f1"],
         "number_f1": numbers["f1"],
         "script_f1": scripts["f1"],
+        "delimiter_f1": delimiters["f1"],
+        "signed_number_f1": signed_numbers["f1"],
     }
 
 
@@ -1403,11 +1558,26 @@ def _multiset_metrics(left: list[str], right: list[str]) -> dict[str, float]:
 def _symbols_are_consistent(details: dict[str, object]) -> bool:
     return (
         float(details["symbol_f1"]) >= 0.90
-        and float(details["sequence_similarity"]) >= 0.82
-        and float(details["operator_f1"]) >= 0.90
+        and float(details["sequence_similarity"]) >= 0.90
+        and float(details["operator_f1"]) >= 0.95
         and float(details["number_f1"]) >= 0.90
         and float(details["script_f1"]) >= 0.75
+        and float(details["delimiter_f1"]) >= 0.90
+        and float(details["signed_number_f1"]) >= 0.999
     )
+
+
+def _signed_numbers(tokens: list[str]) -> list[str]:
+    result: list[str] = []
+    for index, token in enumerate(tokens):
+        if not token[:1].isdigit():
+            continue
+        sign = ""
+        if index > 0 and tokens[index - 1] in {"+", "-"}:
+            if index == 1 or tokens[index - 2] in _OPERATORS | {"(", "[", ","}:
+                sign = tokens[index - 1]
+        result.append(f"{sign}{token}")
+    return result
 
 
 def _formula_overlap(left: ParsedFormula, right: ParsedFormula) -> float:

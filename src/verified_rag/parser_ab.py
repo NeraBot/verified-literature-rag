@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -9,17 +10,20 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.docling import (
+    FORMULA_RECONCILIATION_POLICY,
     RECONCILIATION_POLICY,
     ConditionalHybridSelection,
     DoclingClient,
     DoclingParse,
     apply_specialist_region_routing,
+    parse_docling_envelope,
     reconcile_formulas,
     reconcile_tables,
     select_conditional_hybrid,
@@ -30,6 +34,7 @@ from verified_rag.parsing import (
     GrobidClient,
     ParsedDocument,
     SpecialistPageSelection,
+    parse_grobid_tei,
     select_specialist_pages,
     validate_source_anchors,
 )
@@ -37,6 +42,7 @@ from verified_rag.worker import StepFailure
 
 
 PARSER_AB_PROTOCOL = "parser_ab_v2"
+PARSER_AB_REPLAY_PROTOCOL = "parser_ab_replay_v1"
 
 
 class StructureClient(Protocol):
@@ -145,6 +151,244 @@ def run_parser_ab(
         encoding="utf-8",
     )
     return report
+
+
+def replay_parser_ab(
+    settings: Settings,
+    source_report_path: Path,
+    *,
+    output_root: Path,
+) -> dict[str, object]:
+    """Replay immutable parser acquisitions through the current adapters.
+
+    Replay is for deterministic development isolation. It never replaces the
+    clean end-to-end acquisition required by a promotion decision.
+    """
+    source_report_path = source_report_path.resolve()
+    source_report = json.loads(source_report_path.read_text(encoding="utf-8"))
+    evaluation_id = new_id("evaluation")
+    run_directory = output_root.resolve() / evaluation_id
+    run_directory.mkdir(parents=True, exist_ok=False)
+    started_at = _utc_now()
+    cases: list[dict[str, object]] = []
+    for source_case in source_report.get("cases", []):
+        case = {
+            "case_id": source_case["case_id"],
+            "status": source_case["status"],
+            "source": copy.deepcopy(source_case["source"]),
+            "attempts": [],
+        }
+        cases.append(case)
+        source_attempts = source_case.get("attempts", [])
+        if case["status"] != "ready" or not source_attempts:
+            case["status"] = "replay_source_unavailable"
+            continue
+        case_directory = run_directory / str(case["case_id"])
+        case_directory.mkdir(parents=True)
+        attempt_directory = case_directory / "repeat-1"
+        attempt_directory.mkdir()
+        case["attempts"].append(
+            _replay_pair(
+                source_attempts[0],
+                expected_page_count=int(case["source"]["page_count"]),
+                settings=settings,
+                attempt_directory=attempt_directory,
+            )
+        )
+
+    metrics = _aggregate(cases)
+    compute_metrics = _aggregate_compute(cases)
+    report: dict[str, object] = {
+        "evaluation_id": evaluation_id,
+        "evaluation_kind": PARSER_AB_REPLAY_PROTOCOL,
+        "status": (
+            "completed"
+            if metrics["failed_pairs"] == 0 and metrics["preflight_failures"] == 0
+            else "completed_with_failures"
+        ),
+        "started_at": started_at,
+        "completed_at": _utc_now(),
+        "report_path": str((run_directory / "report.json").resolve()),
+        "source_report": {
+            "path": str(source_report_path),
+            "sha256": _sha256(source_report_path),
+            "evaluation_id": source_report.get("evaluation_id"),
+        },
+        "protocol": {
+            "acquisition": "checksum-verified immutable artifact replay",
+            "structure_adapter": "current parse_grobid_tei",
+            "specialist_adapter": "current parse_docling_envelope",
+            "authority": "the raw PDF remains the scoring authority",
+            "promotion_limit": (
+                "replay isolates deterministic adapter and fusion changes; "
+                "a clean acquisition is still required before promotion"
+            ),
+            "database_isolation": "no application SQLite or LanceDB access",
+            "repetitions": 1,
+        },
+        "config": _public_config(settings),
+        "environment": _runtime_environment(),
+        "metrics": metrics,
+        "compute_metrics": {
+            **compute_metrics,
+            "scope": "adapter_and_fusion_replay_only",
+            "parser_inference_reused": True,
+        },
+        "cases": cases,
+    }
+    (run_directory / "report.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    return report
+
+
+def _replay_pair(
+    source_attempt: dict[str, object],
+    *,
+    expected_page_count: int,
+    settings: Settings,
+    attempt_directory: Path,
+) -> dict[str, object]:
+    started = time.perf_counter()
+    try:
+        baseline_source = source_attempt["baseline"]
+        specialist_source = source_attempt["specialist"]
+        tei_source = Path(baseline_source["artifacts"]["tei_path"]).resolve()
+        json_source = Path(specialist_source["artifacts"]["json_path"]).resolve()
+        _verify_replay_artifact(
+            tei_source,
+            str(baseline_source["artifacts"]["tei_sha256"]),
+        )
+        _verify_replay_artifact(
+            json_source,
+            str(specialist_source["artifacts"]["json_sha256"]),
+        )
+
+        structure_started = time.perf_counter()
+        parsed = parse_grobid_tei(
+            tei_source.read_bytes(),
+            parser_version=str(baseline_source["parser_version"]),
+            max_bytes=settings.parser_max_output_bytes,
+        )
+        structure_seconds = time.perf_counter() - structure_started
+        validate_source_anchors(parsed, expected_page_count=expected_page_count)
+        routing = select_specialist_pages(
+            parsed,
+            page_count=expected_page_count,
+            short_document_full_scan_pages=(
+                settings.docling_short_document_full_scan_pages
+            ),
+            neighbor_pages=settings.docling_neighbor_pages,
+            max_routed_pages=settings.docling_max_routed_pages,
+            policy_version=settings.docling_routing_policy,
+        )
+        tei_path = attempt_directory / "document.grobid.tei.xml"
+        tei_path.write_bytes(parsed.tei_xml)
+        baseline = _baseline_summary(
+            parsed,
+            structure_seconds,
+            routing,
+            tei_path,
+        )
+
+        layout_started = time.perf_counter()
+        raw_json = json_source.read_bytes()
+        specialist = parse_docling_envelope(raw_json, parsed.pages)
+        if not set(routing.pages).issubset(specialist.routed_pages):
+            raise ValueError(
+                "Replay acquisition does not cover every page selected by the "
+                "current routing policy"
+            )
+        specialist = apply_specialist_region_routing(specialist, routing)
+        specialist = replace(specialist, routed_pages=routing.pages)
+        layout_seconds = time.perf_counter() - layout_started
+        specialist_json = attempt_directory / "document.docling.json"
+        specialist_markdown = attempt_directory / "document.machine.md"
+        specialist_json.write_bytes(raw_json)
+        specialist_markdown.write_text(specialist.markdown, encoding="utf-8")
+        reconciliations = reconcile_tables(parsed.tables, specialist.tables)
+        formula_reconciliations = reconcile_formulas(
+            parsed.formulas,
+            specialist.formulas,
+        )
+        selection = select_conditional_hybrid(
+            structure_tables=parsed.tables,
+            specialist_tables=specialist.tables,
+            table_reconciliations=reconciliations,
+            structure_formulas=parsed.formulas,
+            specialist_formulas=specialist.formulas,
+            formula_reconciliations=formula_reconciliations,
+            structure_figures=parsed.figures,
+            specialist_figures=specialist.figures,
+        )
+        selection_payload = _conditional_selection_summary(
+            parsed,
+            specialist,
+            selection,
+            reconciliations,
+        )
+        selection_path = attempt_directory / "document.hybrid-selection.json"
+        selection_path.write_text(
+            json.dumps(selection_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        specialist_summary = _specialist_summary(
+            specialist,
+            layout_seconds,
+            structure_seconds,
+            specialist_json,
+            specialist_markdown,
+            reconciliations,
+            formula_reconciliations,
+        )
+        specialist_summary["effective_selection"] = selection_payload
+        specialist_summary["artifacts"]["hybrid_selection_path"] = str(
+            selection_path.resolve()
+        )
+        specialist_summary["artifacts"]["hybrid_selection_sha256"] = _sha256(
+            selection_path
+        )
+        comparison = _comparison(
+            parsed,
+            specialist,
+            reconciliations,
+            formula_reconciliations,
+            selection,
+            structure_seconds=structure_seconds,
+            layout_seconds=layout_seconds,
+        )
+        comparison["replay_only"] = True
+        return {
+            "repetition": 1,
+            "status": "completed",
+            "duration_seconds": round(time.perf_counter() - started, 6),
+            "replay": {
+                "source_attempt_repetition": source_attempt.get("repetition"),
+                "tei_source_sha256": _sha256(tei_source),
+                "docling_source_sha256": _sha256(json_source),
+            },
+            "baseline": baseline,
+            "specialist": specialist_summary,
+            "comparison": comparison,
+        }
+    except Exception as exc:
+        return {
+            "repetition": 1,
+            "status": "failed",
+            "duration_seconds": round(time.perf_counter() - started, 6),
+            "baseline": _failure(exc),
+            "specialist": {"status": "not_run", "reason": "replay_failed"},
+            "comparison": {"pair_valid": False, "reason": "replay_failed"},
+        }
+
+
+def _verify_replay_artifact(path: Path, expected_sha256: str) -> None:
+    if not path.is_file():
+        raise ValueError(f"Replay artifact is missing: {path}")
+    actual = _sha256(path)
+    if actual.casefold() != expected_sha256.casefold():
+        raise ValueError(f"Replay artifact checksum mismatch: {path}")
 
 
 def _prepare_case(
@@ -354,7 +598,13 @@ def _baseline_summary(
             "figures": sum(figure.kind == "figure" for figure in parsed.figures),
             "charts": sum(figure.kind == "chart" for figure in parsed.figures),
             "references": len(parsed.references),
+            "notes": len(parsed.notes),
+            "figure_labels": sum(
+                len(figure.labels) for figure in parsed.figures
+            ),
         },
+        "tei_feature_audit": parsed.tei_feature_audit,
+        "metadata": parsed.metadata.model_dump(),
         "candidate_specialist_pages": routing.pages,
         "specialist_routing_policy": routing.policy_version,
         "routing_reasons": routing.reasons,
@@ -397,6 +647,9 @@ def _specialist_summary(
             "formulas": len(specialist.formulas),
             "figures": sum(figure.kind == "figure" for figure in specialist.figures),
             "charts": sum(figure.kind == "chart" for figure in specialist.figures),
+            "figure_labels": sum(
+                len(figure.labels) for figure in specialist.figures
+            ),
         },
         "table_reconciliation_verdicts": dict(sorted(verdicts.items())),
         "table_reconciliation": _table_reconciliation_summary(
@@ -627,7 +880,7 @@ def _formula_reconciliation_summary(
     compared = [item for item in reconciliations if "symbol_f1" in item.details]
     if not compared:
         return {
-            "policy_version": "formula-symbol-v1",
+            "policy_version": FORMULA_RECONCILIATION_POLICY,
             "compared_count": 0,
             "mean_symbol_precision": None,
             "mean_symbol_recall": None,
@@ -641,7 +894,7 @@ def _formula_reconciliation_summary(
         )
 
     return {
-        "policy_version": "formula-symbol-v1",
+        "policy_version": FORMULA_RECONCILIATION_POLICY,
         "compared_count": len(compared),
         "mean_symbol_precision": mean("symbol_precision"),
         "mean_symbol_recall": mean("symbol_recall"),

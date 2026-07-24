@@ -173,6 +173,35 @@ def test_scoring_rejects_incomplete_or_mismatched_audit_inputs() -> None:
         )
 
 
+def test_scoring_reports_normalized_and_graded_content_without_weakening_exact() -> None:
+    annotations = _annotations()
+    table = annotations.cases[0].gold_items[0]
+    table.gold_content = "Bidirec-\ntional model: accuracy 95%."
+    table.judgements["grobid_only"].predicted_content = (
+        "Bidirectional model: accuracy 94%."
+    )
+    table.judgements[
+        "grobid_plus_selective_docling"
+    ].predicted_content = "Bidirectional model: accuracy 95%."
+
+    score = score_parser_ab(_report(), annotations)
+    grobid = score["aggregate"]["micro"]["grobid_only"]["table"]
+    combined = score["aggregate"]["micro"][
+        "grobid_plus_selective_docling"
+    ]["table"]
+
+    assert grobid["content_accuracy"]["accuracy"] == 0.0
+    assert grobid["content_similarity"]["raw_exact"]["accuracy"] == 0.0
+    assert grobid["content_similarity"]["normalized_exact"]["accuracy"] == 0.0
+    assert 0.8 < grobid["content_similarity"]["mean_token_f1"] < 1.0
+    assert 0.8 < grobid["content_similarity"]["mean_character_accuracy"] < 1.0
+    assert combined["content_accuracy"]["accuracy"] == 1.0
+    assert combined["content_similarity"]["raw_exact"]["accuracy"] == 0.0
+    assert combined["content_similarity"]["normalized_exact"]["accuracy"] == 1.0
+    assert combined["content_similarity"]["mean_token_f1"] == 1.0
+    assert combined["content_similarity"]["mean_character_accuracy"] == 1.0
+
+
 def test_undetected_items_cannot_claim_quality_success() -> None:
     with pytest.raises(ValueError, match="undetected item"):
         ItemJudgement(

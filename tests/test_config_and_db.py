@@ -46,6 +46,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (7, "0007_extraction_unit_checkpoints.sql"),
         (8, "0008_verification_batch_checkpoints.sql"),
         (9, "0009_immutable_parser_components.sql"),
+        (10, "0010_tei_fidelity.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -77,6 +78,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "region_extractions",
         "parser_reconciliations",
         "evidence_equivalence_decisions",
+        "document_notes",
     }.issubset(tables)
 
 

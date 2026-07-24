@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
 from typing import Literal
@@ -34,6 +36,7 @@ class ItemJudgement(StrictScoringModel):
     content_exact: bool | None = None
     coordinates_correct: bool | None = None
     checks: dict[str, bool] = Field(default_factory=dict)
+    predicted_content: str | None = None
 
     @model_validator(mode="after")
     def detection_controls_details(self) -> ItemJudgement:
@@ -51,6 +54,7 @@ class ItemJudgement(StrictScoringModel):
             or self.content_exact is not None
             or self.coordinates_correct is not None
             or self.checks
+            or self.predicted_content is not None
         ):
             raise ValueError("an undetected item cannot contain prediction judgements")
         return self
@@ -62,6 +66,7 @@ class GoldItem(StrictScoringModel):
     pages: list[int] = Field(min_length=1)
     description: str | None = None
     required_checks: list[str] = Field(default_factory=list)
+    gold_content: str | None = None
     judgements: dict[ArmName, ItemJudgement]
 
     @model_validator(mode="after")
@@ -165,6 +170,11 @@ def score_parser_ab(
             "coordinate_accuracy": (
                 "Gold objects with correct original-PDF coordinates divided by all gold objects; "
                 "a miss is incorrect."
+            ),
+            "content_similarity": (
+                "Optional diagnostic metrics over supplied gold and predicted content. "
+                "Strict exact-content accuracy remains authoritative; normalization "
+                "does not convert an inexact object into an exact one."
             ),
         },
         "cases": case_scores,
@@ -298,6 +308,7 @@ def _score_kind(
         "page_presence": page_presence,
         "content_accuracy": _accuracy_count(content_correct, len(gold)),
         "coordinate_accuracy": _accuracy_count(coordinates_correct, len(gold)),
+        "content_similarity": _content_similarity(gold, arm),
         "checks": checks,
     }
 
@@ -329,6 +340,115 @@ def _classification_metrics(
 
 def _accuracy_count(correct: int, total: int) -> dict[str, int | float | None]:
     return {"correct": correct, "total": total, "accuracy": _ratio(correct, total)}
+
+
+def _content_similarity(
+    gold: list[GoldItem], arm: ArmName
+) -> dict[str, object]:
+    eligible = [item for item in gold if item.gold_content is not None]
+    raw_exact = 0
+    normalized_exact = 0
+    token_precision = 0.0
+    token_recall = 0.0
+    token_f1 = 0.0
+    character_accuracy = 0.0
+    for item in eligible:
+        expected = item.gold_content or ""
+        judgement = item.judgements[arm]
+        predicted = (
+            judgement.predicted_content
+            if judgement.detected and judgement.predicted_content is not None
+            else ""
+        )
+        raw_exact += predicted == expected
+        normalized_expected = _normalize_diagnostic_text(expected)
+        normalized_predicted = _normalize_diagnostic_text(predicted)
+        normalized_exact += normalized_predicted == normalized_expected
+        token_metrics = _diagnostic_token_metrics(
+            normalized_expected,
+            normalized_predicted,
+        )
+        token_precision += token_metrics["precision"]
+        token_recall += token_metrics["recall"]
+        token_f1 += token_metrics["f1"]
+        character_accuracy += _character_accuracy(
+            normalized_expected,
+            normalized_predicted,
+        )
+    total = len(eligible)
+    return {
+        "policy_version": "content-diagnostics-v1",
+        "evaluated": total,
+        "misses_score_zero": True,
+        "raw_exact": _accuracy_count(raw_exact, total),
+        "normalized_exact": _accuracy_count(normalized_exact, total),
+        "mean_token_precision": _ratio(token_precision, total),
+        "mean_token_recall": _ratio(token_recall, total),
+        "mean_token_f1": _ratio(token_f1, total),
+        "mean_character_accuracy": _ratio(character_accuracy, total),
+    }
+
+
+def _normalize_diagnostic_text(value: str) -> str:
+    value = unicodedata.normalize("NFKC", value).replace("\u00ad", "")
+    value = re.sub(
+        r"(?<=[a-z])-\s*(?:\r?\n)+\s*(?=[a-z])",
+        "",
+        value,
+    )
+    return " ".join(value.split())
+
+
+def _diagnostic_tokens(value: str) -> list[str]:
+    return [
+        token.casefold()
+        for token in re.findall(r"\w+(?:['’]\w+)?|[^\w\s]", value)
+    ]
+
+
+def _diagnostic_token_metrics(
+    expected: str,
+    predicted: str,
+) -> dict[str, float]:
+    from collections import Counter
+
+    left = _diagnostic_tokens(expected)
+    right = _diagnostic_tokens(predicted)
+    intersection = sum((Counter(left) & Counter(right)).values())
+    precision = intersection / len(right) if right else (1.0 if not left else 0.0)
+    recall = intersection / len(left) if left else (1.0 if not right else 0.0)
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if precision + recall
+        else 0.0
+    )
+    return {"precision": precision, "recall": recall, "f1": f1}
+
+
+def _character_accuracy(expected: str, predicted: str) -> float:
+    denominator = max(len(expected), len(predicted))
+    if denominator == 0:
+        return 1.0
+    return max(0.0, 1.0 - _levenshtein(expected, predicted) / denominator)
+
+
+def _levenshtein(left: str, right: str) -> int:
+    if len(left) < len(right):
+        left, right = right, left
+    previous = list(range(len(right) + 1))
+    for left_index, left_character in enumerate(left, start=1):
+        current = [left_index]
+        for right_index, right_character in enumerate(right, start=1):
+            current.append(
+                min(
+                    current[-1] + 1,
+                    previous[right_index] + 1,
+                    previous[right_index - 1]
+                    + (left_character != right_character),
+                )
+            )
+        previous = current
+    return previous[-1]
 
 
 def _ratio(numerator: float, denominator: float) -> float | None:
@@ -365,6 +485,7 @@ def _micro_average(case_scores: list[dict[str, object]]) -> dict[str, object]:
                 "coordinate_accuracy": _accuracy_count(
                     coordinates["correct"], coordinates["total"]
                 ),
+                "content_similarity": _aggregate_content_similarity(values),
                 "checks": _micro_checks(values),
             }
         result[arm] = arm_scores
@@ -387,6 +508,20 @@ def _macro_average(case_scores: list[dict[str, object]]) -> dict[str, object]:
             arm_scores[kind]["coordinate_accuracy"] = _mean(
                 [value["coordinate_accuracy"]["accuracy"] for value in values]
             )
+            arm_scores[kind]["content_similarity"] = {
+                name: _mean(
+                    [
+                        value["content_similarity"][name]
+                        for value in values
+                    ]
+                )
+                for name in (
+                    "mean_token_precision",
+                    "mean_token_recall",
+                    "mean_token_f1",
+                    "mean_character_accuracy",
+                )
+            }
         result[arm] = arm_scores
     return result
 
@@ -425,6 +560,7 @@ def _overall_micro(micro_scores: dict[str, object]) -> dict[str, object]:
             "coordinate_accuracy": _accuracy_count(
                 coordinates["correct"], coordinates["total"]
             ),
+            "content_similarity": _aggregate_content_similarity(values),
             "checks": _micro_checks(values),
         }
     return result
@@ -499,6 +635,39 @@ def _sum_counts(
 ) -> dict[str, int]:
     return {
         field: sum(int(value[key][field]) for value in values) for field in fields
+    }
+
+
+def _aggregate_content_similarity(
+    values: list[dict[str, object]],
+) -> dict[str, object]:
+    diagnostics = [value["content_similarity"] for value in values]
+    evaluated = sum(int(value["evaluated"]) for value in diagnostics)
+    raw_correct = sum(
+        int(value["raw_exact"]["correct"]) for value in diagnostics
+    )
+    normalized_correct = sum(
+        int(value["normalized_exact"]["correct"]) for value in diagnostics
+    )
+
+    def weighted(name: str) -> float | None:
+        total = sum(
+            float(value[name]) * int(value["evaluated"])
+            for value in diagnostics
+            if value[name] is not None
+        )
+        return _ratio(total, evaluated)
+
+    return {
+        "policy_version": "content-diagnostics-v1",
+        "evaluated": evaluated,
+        "misses_score_zero": True,
+        "raw_exact": _accuracy_count(raw_correct, evaluated),
+        "normalized_exact": _accuracy_count(normalized_correct, evaluated),
+        "mean_token_precision": weighted("mean_token_precision"),
+        "mean_token_recall": weighted("mean_token_recall"),
+        "mean_token_f1": weighted("mean_token_f1"),
+        "mean_character_accuracy": weighted("mean_character_accuracy"),
     }
 
 

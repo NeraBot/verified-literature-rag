@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import sqlite3
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +22,7 @@ from verified_rag.parsing import (
     SpecialistRoutingFailure,
     SourceAnchorFailure,
     normalize_pixel_box,
+    normalize_prose_text,
     parse_grobid_tei,
     select_specialist_pages,
     validate_source_anchors,
@@ -90,6 +92,99 @@ def test_parse_grobid_tei_preserves_structure_and_coordinates() -> None:
     assert parsed.references[0].title == "Prior Work"
     assert parsed.references[0].doi == "10.1000/xyz"
     assert parsed.references[0].year == 2024
+
+
+def test_grobid_tei_preserves_metadata_sentences_refs_notes_and_feature_audit() -> None:
+    enriched = b"""<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0"
+     xmlns:mml="http://www.w3.org/1998/Math/MathML">
+  <teiHeader>
+    <fileDesc>
+      <titleStmt>
+        <title coords="1,40,20,400,20">Structured Paper</title>
+        <author>Ada Lovelace</author>
+        <affiliation>Analytical Engine Lab</affiliation>
+      </titleStmt>
+    </fileDesc>
+    <profileDesc>
+      <abstract><p coords="1,40,50,500,30">Line-
+wrapped abstract.</p></abstract>
+      <textClass><keywords><term>verification</term></keywords></textClass>
+      <langUsage><language ident="en">English</language></langUsage>
+    </profileDesc>
+  </teiHeader>
+  <facsimile>
+    <surface n="1" ulx="0" uly="0" lrx="612" lry="792"/>
+  </facsimile>
+  <text>
+    <body>
+      <div>
+        <head>Methods</head>
+        <div>
+          <head>Training</head>
+          <p xml:id="p1" coords="1,40,110,500,40">
+            <s xml:id="s1" coords="1,40,110,240,20">We used <ref target="#b1">prior work</ref>.</s>
+            <s xml:id="s2" coords="1,280,110,260,20">Accuracy was 95%.</s>
+          </p>
+          <formula n="(1)" coords="1,60,180,180,24">
+            <mml:math><mml:msub><mml:mi>x</mml:mi><mml:mi>i</mml:mi></mml:msub></mml:math>
+          </formula>
+          <figure coords="1,70,230,300,180">
+            <figDesc>Figure 1. Model flow</figDesc>
+            <label coords="1,90,260,80,12">Input</label>
+            <label coords="1,250,260,80,12">Output</label>
+          </figure>
+          <note type="footnote" xml:id="n1" coords="1,40,740,500,20">
+            Supplementary detail.
+          </note>
+        </div>
+      </div>
+    </body>
+    <back>
+      <listBibl>
+        <biblStruct xml:id="b1" coords="1,40,600,500,25">
+          <analytic><title level="a">Prior Work</title></analytic>
+        </biblStruct>
+      </listBibl>
+    </back>
+  </text>
+</TEI>"""
+
+    parsed = parse_grobid_tei(enriched, parser_version="0.9.0")
+
+    assert parsed.metadata.model_dump() == {
+        "title": "Structured Paper",
+        "authors": ["Ada Lovelace"],
+        "affiliations": ["Analytical Engine Lab"],
+        "abstract": "Linewrapped abstract.",
+        "keywords": ["verification"],
+        "language": "en",
+    }
+    assert parsed.chunks[0].block_kind == "metadata"
+    assert parsed.chunks[1].block_kind == "abstract"
+    assert parsed.chunks[1].text == "Line- wrapped abstract."
+    assert parsed.chunks[1].normalized_text == "Linewrapped abstract."
+    body = parsed.chunks[2]
+    assert body.section_path == ["Methods", "Training"]
+    assert body.tei_id == "p1"
+    assert body.ref_targets == ["#b1"]
+    assert [sentence.tei_id for sentence in body.sentences] == ["s1", "s2"]
+    assert parsed.notes[0].note_kind == "footnote"
+    assert parsed.formulas[0].equation_label == "(1)"
+    assert parsed.formulas[0].mathml is not None
+    assert [label.text for label in parsed.figures[0].labels] == [
+        "Input",
+        "Output",
+    ]
+    assert parsed.tei_feature_audit["consumed"]["sentences"] == 2
+    assert parsed.tei_feature_audit["consumed"]["reference_targets"] == 1
+
+
+def test_prose_normalization_only_repairs_layout_noise() -> None:
+    assert normalize_prose_text("represen-\ntation  uses \u00adsoft hyphens") == (
+        "representation uses soft hyphens"
+    )
+    assert normalize_prose_text("evidence-based result") == "evidence-based result"
 
 
 def test_grobid_flags_formula_and_chart_regions_for_specialist_routing() -> None:
@@ -335,6 +430,33 @@ def test_i1_worker_persists_staged_parse_and_requeues_i2(
     assert not Path(parse["tei_path"]).is_absolute()
     assert (settings.data_dir.resolve() / parse["tei_path"]).read_bytes() == VALID_TEI
     assert chunk["text_content"] == "We tested the system."
+    assert chunk["normalized_text"] == "We tested the system."
+    assert json.loads(chunk["structure_json"]) == {
+        "block_kind": "paragraph",
+        "policy_version": "tei-prose-fidelity-v1",
+        "ref_targets": [],
+        "section_path": ["Methods"],
+        "sentences": [
+            {
+                "boxes": [
+                    {
+                        "height": 20.0,
+                        "page": 1,
+                        "width": 500.0,
+                        "x": 40.0,
+                        "y": 110.0,
+                    }
+                ],
+                "normalized_text": "We tested the system.",
+                "ordinal": 0,
+                "ref_targets": [],
+                "tei_id": None,
+                "text": "We tested the system.",
+            }
+        ],
+        "tei_id": None,
+    }
+    assert json.loads(parse["metadata_json"])["title"] == "Example"
     assert chunk["page_start"] == 1
     assert table_count == 1
     assert [tuple(component) for component in components] == [

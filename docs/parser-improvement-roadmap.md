@@ -11,7 +11,7 @@ papers are rerun against the fixed parser-independent human gold.
 | M1 | Precision-preserving GROBID/Docling fusion | Complete |
 | M2 | Region-value specialist routing | Complete |
 | M3 | Cell-aware table reconciliation and validation | Complete; benchmarked |
-| **M3.5** | **Existing-process utilization and GROBID TEI fidelity** | **Planned** |
+| **M3.5** | **Existing-process utilization and GROBID TEI fidelity** | **Core recommendations 1-5 implemented; clean benchmark pending** |
 | M4 | Symbol- and notation-aware formula extraction improvements | Planned |
 
 ## M3 benchmark result
@@ -59,6 +59,45 @@ M3.5 packages the full utilization audit: use more of the artifacts, structure,
 measurements, checkpoints, and human feedback the system already produces
 before adding another expensive parser or model. It is divided into independently
 testable sub-stages so that a regression can be attributed to one change.
+
+### Implemented core recommendations 1-5
+
+The first M3.5 implementation slice addresses the five fidelity causes identified
+from the M3 exact-content error diagnosis:
+
+1. **Richer GROBID TEI use (`tei-prose-fidelity-v1`).** Parse front matter,
+   sentence boundaries, nested section paths, TEI identifiers, reference targets,
+   notes, table spans/cell coordinates, equation labels/MathML, and figure labels.
+   Persist document metadata, typed notes, chunk structure, and a per-document
+   feature audit. Unanchored metadata remains non-evidentiary.
+2. **Prose-preserving normalization.** Keep GROBID text as the immutable,
+   authoritative parser projection and store NFKC, soft-hyphen, whitespace, and
+   line-break dehyphenation repairs in a separate `normalized_text` field. A
+   normalization match is diagnostic and can never change strict exact-content
+   correctness.
+3. **Formula fidelity (`formula-symbol-v2`).** Preserve source text, MathML, and
+   equation labels; render MathML scripts, fractions, and roots into ordered
+   comparison tokens; and compare delimiter structure and signed numbers in
+   addition to symbols, operators, numbers, and superscript/subscript markers.
+   Unmatched formulas remain unverified.
+4. **Figure-content extraction (`figure-content-v1`).** Preserve GROBID and
+   Docling internal figure/chart text labels, roles, and available coordinates
+   separately from captions. These labels are inspectable content, not
+   automatically verified numeric claims.
+5. **Graded content diagnostics (`content-diagnostics-v1`).** In addition to
+   strict exact-content accuracy, the scorer can report raw exact, normalized
+   exact, token precision/recall/F1, and character accuracy when annotations
+   provide gold and predicted transcriptions. Missed objects score zero and the
+   graded measurements never replace strict correctness.
+
+Development replay is now a first-class `parser-ab-replay` command. It verifies
+the source TEI and Docling JSON checksums before passing those immutable
+acquisitions through the current adapters and fusion policies. The first B4 M3.5
+replay completed all four pairs with unchanged routed-page counts and unchanged
+canonical table, formula, and figure membership. Replay timing covers only
+adapter/fusion work and is never represented as end-to-end parser compute. A
+clean acquisition and human-gold scoring remain required before this slice can
+be promoted.
 
 ### M3.5a — Artifact replay and stage isolation
 

@@ -190,6 +190,71 @@ def test_docling_adapter_preserves_figures_and_noncontiguous_source_ranges() -> 
     assert _contiguous_ranges([1, 2, 4, 7, 8]) == [(1, 2), (4, 4), (7, 8)]
 
 
+def test_docling_adapter_preserves_internal_figure_labels_and_coordinates() -> None:
+    payload = json.loads(_envelope())
+    _add_picture(payload)
+    picture = _document(payload)["pictures"][0]
+    picture["children"] = [
+        {"$ref": "#/texts/2"},
+        {"$ref": "#/texts/3"},
+    ]
+    _document(payload)["texts"].extend(
+        [
+            {
+                "self_ref": "#/texts/2",
+                "parent": {"$ref": "#/pictures/0"},
+                "label": "text",
+                "text": "MNLI Dev Accuracy",
+                "prov": [
+                    {
+                        "page_no": 1,
+                        "bbox": {
+                            "l": 50,
+                            "t": 400,
+                            "r": 180,
+                            "b": 420,
+                            "coord_origin": "TOPLEFT",
+                        },
+                    }
+                ],
+            },
+            {
+                "self_ref": "#/texts/3",
+                "parent": {"$ref": "#/pictures/0"},
+                "label": "text",
+                "text": "Pre-training Steps",
+                "prov": [
+                    {
+                        "page_no": 1,
+                        "bbox": {
+                            "l": 180,
+                            "t": 620,
+                            "r": 320,
+                            "b": 640,
+                            "coord_origin": "TOPLEFT",
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.figures[0].content_policy == "figure-content-v1"
+    assert parsed.figures[0].content_text == (
+        "MNLI Dev Accuracy\nPre-training Steps"
+    )
+    assert [label.text for label in parsed.figures[0].labels] == [
+        "MNLI Dev Accuracy",
+        "Pre-training Steps",
+    ]
+    assert parsed.figures[0].labels[0].boxes[0].page == 1
+
+
 def test_docling_adapter_rejects_output_outside_routed_pages() -> None:
     payload = json.loads(_envelope())
     payload["segments"][0]["page_start"] = 2
@@ -440,6 +505,32 @@ def test_formula_reconciliation_normalizes_symbols_and_scripts() -> None:
     assert decision.details["script_f1"] == 1.0
 
 
+def test_formula_reconciliation_preserves_mathml_script_structure_and_signs() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=200, height=30)
+    structure = ParsedFormula(
+        ordinal=0,
+        mathml=(
+            '<math xmlns="http://www.w3.org/1998/Math/MathML">'
+            "<msub><mi>x</mi><mi>i</mi></msub><mo>=</mo><mn>-1</mn>"
+            "</math>"
+        ),
+        boxes=[box],
+    )
+    specialist = ParsedFormula(
+        ordinal=0,
+        latex=r"x_{i} = -1",
+        boxes=[box],
+    )
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert decision.verdict == "normalized_equivalent"
+    assert decision.details["policy_version"] == "formula-symbol-v2"
+    assert decision.details["script_f1"] == 1.0
+    assert decision.details["delimiter_f1"] == 1.0
+    assert decision.details["signed_number_f1"] == 1.0
+
+
 def test_formula_reconciliation_rejects_symbol_and_operator_changes() -> None:
     box = SourceBox(page=1, x=50, y=200, width=200, height=30)
     structure = ParsedFormula(ordinal=0, latex="x_i = y^2", boxes=[box])
@@ -468,7 +559,10 @@ def test_formula_reconciliation_keeps_unmatched_specialist_formula_unverified() 
 
     assert decision.verdict == "insufficient"
     assert decision.structure_ordinal is None
-    assert decision.details == {"reason": "no_overlapping_structure_formula"}
+    assert decision.details == {
+        "policy_version": "formula-symbol-v2",
+        "reason": "no_overlapping_structure_formula",
+    }
 
 
 def test_conditional_selection_fuses_aligned_objects_without_duplicates() -> None:
@@ -798,7 +892,7 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
             SELECT verdict, policy_version
             FROM parser_reconciliations pr
             JOIN document_parses dp ON dp.parse_id = pr.parse_id
-            WHERE dp.run_id = ? AND policy_version = 'formula-symbol-v1'
+                WHERE dp.run_id = ? AND policy_version = 'formula-symbol-v2'
             """,
             (registration.run_id,),
         ).fetchone()
@@ -828,7 +922,7 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
     assert figure_status == "partial"
     assert tuple(formula_reconciliation) == (
         "normalized_equivalent",
-        "formula-symbol-v1",
+        "formula-symbol-v2",
     )
 
 

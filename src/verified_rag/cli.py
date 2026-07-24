@@ -14,7 +14,11 @@ from verified_rag.api import create_app
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.parsing import I1ParseHandler
-from verified_rag.parser_ab import parser_ab_cli_summary, run_parser_ab
+from verified_rag.parser_ab import (
+    parser_ab_cli_summary,
+    replay_parser_ab,
+    run_parser_ab,
+)
 from verified_rag.parser_gold import (
     load_parser_gold,
     validate_parser_gold_sources,
@@ -119,6 +123,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Evaluation root (default: DATA_DIR/evaluations/parser-ab)",
     )
     parser_ab.add_argument("--repetitions", type=int, default=1)
+    parser_replay = subparsers.add_parser(
+        "parser-ab-replay",
+        help=(
+            "Replay checksum-verified parser artifacts through the current "
+            "adapters and fusion policies"
+        ),
+    )
+    parser_replay.add_argument("--source-report", type=Path, required=True)
+    parser_replay.add_argument(
+        "--output-dir",
+        type=Path,
+        default=None,
+        help="Evaluation root (default: DATA_DIR/evaluations/parser-ab-replay)",
+    )
     parser_score = subparsers.add_parser(
         "parser-ab-score",
         help="Score parser A/B artifacts against human-reviewed annotations",
@@ -300,6 +318,17 @@ def main(argv: list[str] | None = None) -> None:
             args.pdf,
             output_root=output_root,
             repetitions=args.repetitions,
+        )
+        print(parser_ab_cli_summary(report))
+        return
+    if args.command == "parser-ab-replay":
+        output_root = args.output_dir or (
+            settings.data_dir / "evaluations" / "parser-ab-replay"
+        )
+        report = replay_parser_ab(
+            settings,
+            args.source_report,
+            output_root=output_root,
         )
         print(parser_ab_cli_summary(report))
         return

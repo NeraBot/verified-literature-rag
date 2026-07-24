@@ -516,3 +516,37 @@ observed parser failure modes while remaining deterministic and auditable.
 tables can extend the validation record under a new policy version. Any learned
 repair or confidence model must preserve both raw candidates, emit an inspectable
 decision, and be evaluated against parser-independent human gold before promotion.
+
+## ADR-029 — Parser fidelity projections remain separate from source text
+
+**Decision:** The `tei-prose-fidelity-v1` adapter retains GROBID's raw prose as
+the immutable parser projection and stores normalization as a separate,
+versioned field. The normalized projection may apply Unicode normalization,
+soft-hyphen removal, whitespace repair, and dehyphenation only when a word is
+split across an actual line break. It cannot replace evidence text or turn a
+strict content mismatch into a match.
+
+The adapter also retains available sentence boundaries and coordinates, nested
+section paths, TEI identifiers, citation targets, notes, metadata, table spans,
+MathML/equation labels, and internal figure text. `formula-symbol-v2` compares
+ordered MathML/LaTeX tokens including scripts, delimiters, and signed numbers.
+`figure-content-v1` retains internal labels as inspectable candidates but does
+not treat chart text or values as verified claims.
+
+Development may use `parser_ab_replay_v1` to pass checksum-verified TEI and
+Docling JSON through current deterministic adapters and fusion. Replay reports
+adapter/fusion compute separately and cannot substitute for the clean
+end-to-end parser acquisition required by a promotion decision.
+
+**Why:** M3 recovered table objects and grids, but most remaining exact-content
+errors were transcription and representation differences. Preserving both raw
+and normalized projections lets us measure those differences without weakening
+the original-PDF evidence boundary. Reusing immutable parser acquisitions makes
+small deterministic changes cheap to isolate while preserving a clear
+provenance chain.
+
+**Later compatibility:** A learned text repair, OCR projection, plot reader, or
+formula model must be stored as another versioned component. Strict
+exact-content accuracy remains independently reported beside graded diagnostic
+similarity. Any new canonical content still requires original-page anchoring and
+human-gold evaluation on a clean run.

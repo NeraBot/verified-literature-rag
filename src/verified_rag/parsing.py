@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
@@ -36,6 +37,8 @@ COORDINATE_ELEMENTS = (
 )
 COORDINATE_SYSTEM = "pdf_units_top_left"
 DEFAULT_MAX_TEI_BYTES = 128 * 1024 * 1024
+PROSE_FIDELITY_POLICY = "tei-prose-fidelity-v1"
+FIGURE_CONTENT_POLICY = "figure-content-v1"
 
 
 class StrictParseModel(BaseModel):
@@ -108,6 +111,47 @@ class ParsedChunk(StrictParseModel):
     text: str = Field(min_length=1)
     boxes: list[SourceBox]
     source_kind: Literal["text", "ocr"] = "text"
+    normalized_text: str | None = None
+    block_kind: Literal[
+        "paragraph",
+        "heading",
+        "list_item",
+        "abstract",
+        "metadata",
+        "note",
+    ] = "paragraph"
+    section_path: list[str] = Field(default_factory=list)
+    tei_id: str | None = None
+    ref_targets: list[str] = Field(default_factory=list)
+    sentences: list["ParsedSentence"] = Field(default_factory=list)
+
+
+class ParsedSentence(StrictParseModel):
+    ordinal: int = Field(ge=0)
+    text: str = Field(min_length=1)
+    normalized_text: str = Field(min_length=1)
+    boxes: list[SourceBox] = Field(default_factory=list)
+    tei_id: str | None = None
+    ref_targets: list[str] = Field(default_factory=list)
+
+
+class ParsedMetadata(StrictParseModel):
+    title: str | None = None
+    authors: list[str] = Field(default_factory=list)
+    affiliations: list[str] = Field(default_factory=list)
+    abstract: str | None = None
+    keywords: list[str] = Field(default_factory=list)
+    language: str | None = None
+
+
+class ParsedNote(StrictParseModel):
+    ordinal: int = Field(ge=0)
+    note_kind: Literal["footnote", "note"] = "note"
+    text: str = Field(min_length=1)
+    normalized_text: str = Field(min_length=1)
+    boxes: list[SourceBox] = Field(default_factory=list)
+    tei_id: str | None = None
+    ref_targets: list[str] = Field(default_factory=list)
 
 
 class ParsedTableCell(StrictParseModel):
@@ -144,6 +188,8 @@ class ParsedFormula(StrictParseModel):
     nearby_text: str | None = None
     boxes: list[SourceBox]
     confidence: float | None = Field(default=None, ge=0, le=1)
+    equation_label: str | None = None
+    source_text: str | None = None
 
     @model_validator(mode="after")
     def has_symbol_preserving_representation(self) -> "ParsedFormula":
@@ -152,11 +198,20 @@ class ParsedFormula(StrictParseModel):
         return self
 
 
+class ParsedFigureLabel(StrictParseModel):
+    text: str = Field(min_length=1)
+    role: str | None = None
+    boxes: list[SourceBox] = Field(default_factory=list)
+
+
 class ParsedFigure(StrictParseModel):
     ordinal: int = Field(ge=0)
     kind: Literal["figure", "chart"] = "figure"
     caption: str | None = None
     boxes: list[SourceBox]
+    labels: list[ParsedFigureLabel] = Field(default_factory=list)
+    content_text: str | None = None
+    content_policy: str | None = None
 
 
 class SpecialistPageSelection(StrictParseModel):
@@ -205,6 +260,9 @@ class ParsedDocument(StrictParseModel):
     formulas: list[ParsedFormula] = Field(default_factory=list)
     figures: list[ParsedFigure] = Field(default_factory=list)
     references: list[ParsedReference] = Field(default_factory=list)
+    metadata: ParsedMetadata = Field(default_factory=ParsedMetadata)
+    notes: list[ParsedNote] = Field(default_factory=list)
+    tei_feature_audit: dict[str, dict[str, int]] = Field(default_factory=dict)
 
 
 class SourceAnchorFailure(PermanentStepFailure):
@@ -235,6 +293,45 @@ def _text(element: ET.Element | None) -> str:
     if element is None:
         return ""
     return " ".join("".join(element.itertext()).split())
+
+
+def normalize_prose_text(value: str) -> str:
+    """Normalize parser noise without changing meaningful prose symbols."""
+    value = unicodedata.normalize("NFKC", value).replace("\u00ad", "")
+    value = re.sub(
+        r"(?<=[a-z])-\s*(?:\r?\n)+\s*(?=[a-z])",
+        "",
+        value,
+    )
+    value = re.sub(r"[ \t\f\v]+", " ", value)
+    value = re.sub(r" *\r?\n *", "\n", value)
+    return value.strip()
+
+
+def _prose_text(element: ET.Element | None) -> str:
+    if element is None:
+        return ""
+    return _text(element)
+
+
+def _normalized_element_text(element: ET.Element | None) -> str:
+    if element is None:
+        return ""
+    return normalize_prose_text("".join(element.itertext()))
+
+
+def _xml_id(element: ET.Element) -> str | None:
+    return element.attrib.get("{http://www.w3.org/XML/1998/namespace}id")
+
+
+def _ref_targets(element: ET.Element) -> list[str]:
+    targets = {
+        token
+        for ref in element.findall(".//tei:ref", NS)
+        for token in (ref.attrib.get("target") or "").split()
+        if token
+    }
+    return sorted(targets)
 
 
 def _parse_boxes(value: str | None) -> list[SourceBox]:
@@ -276,6 +373,182 @@ def _element_boxes(element: ET.Element) -> list[SourceBox]:
     return boxes
 
 
+def _positive_span(element: ET.Element, attribute: str) -> int:
+    try:
+        return max(1, int(element.attrib.get(attribute, "1")))
+    except ValueError:
+        return 1
+
+
+def _parse_metadata(root: ET.Element) -> ParsedMetadata:
+    header = root.find("./tei:teiHeader", NS)
+    if header is None:
+        return ParsedMetadata()
+    title = _text(header.find(".//tei:titleStmt/tei:title", NS)) or None
+    authors = _unique_text(
+        header.findall(".//tei:titleStmt/tei:author", NS)
+    )
+    affiliations = _unique_text(
+        header.findall(".//tei:titleStmt//tei:affiliation", NS)
+    )
+    abstract_node = header.find(".//tei:profileDesc/tei:abstract", NS)
+    abstract = _normalized_element_text(abstract_node) or None
+    keywords = _unique_text(
+        header.findall(".//tei:profileDesc//tei:keywords/tei:term", NS)
+    )
+    language_node = header.find(".//tei:profileDesc//tei:language", NS)
+    language = None
+    if language_node is not None:
+        language = (
+            language_node.attrib.get("ident")
+            or _text(language_node)
+            or None
+        )
+    return ParsedMetadata(
+        title=title,
+        authors=authors,
+        affiliations=affiliations,
+        abstract=abstract,
+        keywords=keywords,
+        language=language,
+    )
+
+
+def _unique_text(elements: Iterable[ET.Element]) -> list[str]:
+    return list(dict.fromkeys(value for item in elements if (value := _text(item))))
+
+
+def _collect_front_chunks(root: ET.Element, chunks: list[ParsedChunk]) -> None:
+    title = root.find(".//tei:teiHeader//tei:titleStmt/tei:title", NS)
+    if title is not None and _text(title) and _element_boxes(title):
+        content = _prose_text(title)
+        chunks.append(
+            ParsedChunk(
+                ordinal=len(chunks),
+                section="Document metadata",
+                text=content,
+                normalized_text=_normalized_element_text(title),
+                boxes=_element_boxes(title),
+                block_kind="metadata",
+                section_path=["Document metadata"],
+                tei_id=_xml_id(title),
+                ref_targets=_ref_targets(title),
+            )
+        )
+    abstract = root.find(".//tei:teiHeader//tei:profileDesc/tei:abstract", NS)
+    if abstract is None:
+        return
+    paragraphs = abstract.findall(".//tei:p", NS) or [abstract]
+    for paragraph in paragraphs:
+        content = _prose_text(paragraph)
+        boxes = _element_boxes(paragraph)
+        if not content or not boxes:
+            continue
+        chunks.append(
+            _parsed_chunk(
+                paragraph,
+                ordinal=len(chunks),
+                text=content,
+                block_kind="abstract",
+                section_path=["Abstract"],
+                boxes=boxes,
+            )
+        )
+
+
+def _grobid_figure_labels(figure: ET.Element) -> list[ParsedFigureLabel]:
+    labels: list[ParsedFigureLabel] = []
+    for node in figure.iter():
+        name = _local_name(node)
+        if name not in {"label", "ab", "seg"}:
+            continue
+        text = _text(node)
+        if not text:
+            continue
+        labels.append(
+            ParsedFigureLabel(
+                text=text,
+                role=node.attrib.get("type") or name,
+                boxes=_element_boxes(node),
+            )
+        )
+    return _deduplicate_figure_labels(labels)
+
+
+def _deduplicate_figure_labels(
+    labels: list[ParsedFigureLabel],
+) -> list[ParsedFigureLabel]:
+    result: list[ParsedFigureLabel] = []
+    seen: set[tuple[str, str | None]] = set()
+    for label in labels:
+        key = (label.text, label.role)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(label)
+    return result
+
+
+def _join_unique(values: Iterable[str]) -> str | None:
+    joined = "\n".join(dict.fromkeys(value for value in values if value))
+    return joined or None
+
+
+def _tei_feature_audit(
+    root: ET.Element,
+    *,
+    chunks: list[ParsedChunk],
+    notes: list[ParsedNote],
+    references: list[ParsedReference],
+    tables: list[ParsedTable],
+    formulas: list[ParsedFormula],
+    figures: list[ParsedFigure],
+) -> dict[str, dict[str, int]]:
+    present = {
+        "titles": len(root.findall(".//tei:title", NS)),
+        "authors": len(root.findall(".//tei:author", NS)),
+        "affiliations": len(root.findall(".//tei:affiliation", NS)),
+        "abstracts": len(root.findall(".//tei:abstract", NS)),
+        "headings": len(root.findall(".//tei:head", NS)),
+        "paragraphs": len(root.findall(".//tei:p", NS)),
+        "sentences": len(root.findall(".//tei:s", NS)),
+        "references": len(root.findall(".//tei:ref", NS)),
+        "bibliography_entries": len(root.findall(".//tei:biblStruct", NS)),
+        "notes": len(root.findall(".//tei:note", NS)),
+        "tables": len(root.findall(".//tei:figure[@type='table']", NS)),
+        "formulas": len(root.findall(".//tei:formula", NS)),
+        "figures": len(
+            [
+                node
+                for node in root.findall(".//tei:figure", NS)
+                if node.attrib.get("type") != "table"
+            ]
+        ),
+    }
+    consumed = {
+        "chunks": len(chunks),
+        "sentences": sum(len(chunk.sentences) for chunk in chunks),
+        "reference_targets": sum(len(chunk.ref_targets) for chunk in chunks),
+        "bibliography_entries": len(references),
+        "notes": len(notes),
+        "tables": len(tables),
+        "formulas": len(formulas),
+        "figures": len(figures),
+        "figure_labels": sum(len(figure.labels) for figure in figures),
+    }
+    omitted = {
+        "unanchored_notes": sum(not note.boxes for note in notes),
+        "unanchored_bibliography_entries": sum(
+            not reference.boxes for reference in references
+        ),
+    }
+    return {
+        "present": dict(sorted(present.items())),
+        "consumed": dict(sorted(consumed.items())),
+        "omitted": dict(sorted(omitted.items())),
+    }
+
+
 def parse_grobid_tei(
     tei_xml: bytes,
     *,
@@ -304,10 +577,34 @@ def parse_grobid_tei(
         except (KeyError, ValueError) as exc:
             raise SourceAnchorFailure("GROBID facsimile contains an invalid page surface") from exc
 
+    metadata = _parse_metadata(root)
     chunks: list[ParsedChunk] = []
+    _collect_front_chunks(root, chunks)
     body = root.find(".//tei:text/tei:body", NS)
     if body is not None:
-        _collect_chunks(body, None, chunks)
+        _collect_chunks(body, [], chunks)
+
+    notes: list[ParsedNote] = []
+    for note in root.findall(".//tei:text//tei:note", NS):
+        content = _prose_text(note)
+        if not content:
+            continue
+        note_type = (note.attrib.get("type") or "").casefold()
+        notes.append(
+            ParsedNote(
+                ordinal=len(notes),
+                note_kind=(
+                    "footnote"
+                    if note_type in {"foot", "footnote"} or note.attrib.get("place") == "foot"
+                    else "note"
+                ),
+                text=content,
+                normalized_text=_normalized_element_text(note),
+                boxes=_element_boxes(note),
+                tei_id=_xml_id(note),
+                ref_targets=_ref_targets(note),
+            )
+        )
 
     tables: list[ParsedTable] = []
     for figure in root.findall(".//tei:figure[@type='table']", NS):
@@ -327,6 +624,8 @@ def parse_grobid_tei(
                                 column=column_index,
                                 text=value,
                                 role=cell.attrib.get("role"),
+                                row_span=_positive_span(cell, "rows"),
+                                column_span=_positive_span(cell, "cols"),
                                 coords=_element_boxes(cell),
                             )
                         )
@@ -346,13 +645,33 @@ def parse_grobid_tei(
     formulas: list[ParsedFormula] = []
     for formula in root.findall(".//tei:formula", NS):
         symbolic_text = _text(formula)
+        math_node = next(
+            (
+                descendant
+                for descendant in formula.iter()
+                if _local_name(descendant) == "math"
+            ),
+            None,
+        )
+        mathml = (
+            ET.tostring(math_node, encoding="unicode")
+            if math_node is not None
+            else None
+        )
         boxes = _element_boxes(formula)
-        if symbolic_text and boxes:
+        if (symbolic_text or mathml) and boxes:
             formulas.append(
                 ParsedFormula(
                     ordinal=len(formulas),
-                    latex=symbolic_text,
+                    latex=symbolic_text or None,
+                    mathml=mathml,
                     boxes=boxes,
+                    equation_label=(
+                        formula.attrib.get("n")
+                        or _text(formula.find("./tei:label", NS))
+                        or None
+                    ),
+                    source_text=symbolic_text or None,
                 )
             )
 
@@ -373,12 +692,16 @@ def parse_grobid_tei(
             or re.search(r"\b(chart|graph|plot)\b", caption, re.IGNORECASE)
             else "figure"
         )
+        labels = _grobid_figure_labels(figure)
         figures.append(
             ParsedFigure(
                 ordinal=len(figures),
                 kind=kind,
                 caption=caption or None,
                 boxes=boxes,
+                labels=labels,
+                content_text=_join_unique(label.text for label in labels),
+                content_policy=FIGURE_CONTENT_POLICY,
             )
         )
 
@@ -420,6 +743,17 @@ def parse_grobid_tei(
         formulas=formulas,
         figures=figures,
         references=references,
+        metadata=metadata,
+        notes=notes,
+        tei_feature_audit=_tei_feature_audit(
+            root,
+            chunks=chunks,
+            notes=notes,
+            references=references,
+            tables=tables,
+            formulas=formulas,
+            figures=figures,
+        ),
     )
 
 
@@ -593,29 +927,108 @@ def _select_region_value_pages(
     )
 
 
+def _parsed_sentences(element: ET.Element) -> list[ParsedSentence]:
+    result: list[ParsedSentence] = []
+    for sentence in element.findall(".//tei:s", NS):
+        content = _prose_text(sentence)
+        if not content:
+            continue
+        result.append(
+            ParsedSentence(
+                ordinal=len(result),
+                text=content,
+                normalized_text=_normalized_element_text(sentence),
+                boxes=_element_boxes(sentence),
+                tei_id=_xml_id(sentence),
+                ref_targets=_ref_targets(sentence),
+            )
+        )
+    return result
+
+
+def _parsed_chunk(
+    element: ET.Element,
+    *,
+    ordinal: int,
+    text: str,
+    block_kind: Literal[
+        "paragraph",
+        "heading",
+        "list_item",
+        "abstract",
+        "metadata",
+        "note",
+    ],
+    section_path: list[str],
+    boxes: list[SourceBox] | None = None,
+) -> ParsedChunk:
+    return ParsedChunk(
+        ordinal=ordinal,
+        section=section_path[-1] if section_path else None,
+        text=text,
+        normalized_text=_normalized_element_text(element),
+        boxes=_element_boxes(element) if boxes is None else boxes,
+        block_kind=block_kind,
+        section_path=section_path,
+        tei_id=_xml_id(element),
+        ref_targets=_ref_targets(element),
+        sentences=_parsed_sentences(element),
+    )
+
+
 def _collect_chunks(
-    container: ET.Element, section: str | None, chunks: list[ParsedChunk]
+    container: ET.Element,
+    section_path: list[str],
+    chunks: list[ParsedChunk],
+    *,
+    in_list_item: bool = False,
 ) -> None:
-    current_section = section
+    local_path = list(section_path)
     for child in container:
         name = _local_name(child)
         if name == "head":
-            current_section = _text(child) or current_section
+            heading = _prose_text(child)
+            if not heading:
+                continue
+            if local_path:
+                local_path = [*local_path[:-1], heading]
+            else:
+                local_path = [heading]
         elif name == "p":
-            content = _text(child)
+            content = _prose_text(child)
             if content:
                 chunks.append(
-                    ParsedChunk(
+                    _parsed_chunk(
+                        child,
                         ordinal=len(chunks),
-                        section=current_section,
                         text=content,
-                        boxes=_element_boxes(child),
+                        block_kind="list_item" if in_list_item else "paragraph",
+                        section_path=list(local_path),
                     )
                 )
-        elif name == "figure":
+        elif name in {"figure", "formula", "note"}:
             continue
+        elif name == "div":
+            nested_head = child.find("./tei:head", NS)
+            nested_heading = _prose_text(nested_head)
+            nested_path = (
+                [*local_path, nested_heading] if nested_heading else list(local_path)
+            )
+            _collect_chunks(child, nested_path, chunks)
+        elif name == "item":
+            _collect_chunks(
+                child,
+                local_path,
+                chunks,
+                in_list_item=True,
+            )
         else:
-            _collect_chunks(child, current_section, chunks)
+            _collect_chunks(
+                child,
+                local_path,
+                chunks,
+                in_list_item=in_list_item,
+            )
 
 
 def _extract_year(date_node: ET.Element | None) -> int | None:
@@ -851,6 +1264,7 @@ class I1ParseHandler:
         relative_markdown_path: str | None = None
         if layout is not None:
             from verified_rag.docling import (
+                FORMULA_RECONCILIATION_POLICY,
                 RECONCILIATION_POLICY,
                 formula_tokens,
                 reconcile_formulas,
@@ -1033,6 +1447,8 @@ class I1ParseHandler:
             "pages": [page.model_dump() for page in parsed.pages],
             "anchored_chunks_by_page": dict(sorted(page_counts.items())),
             "specialist_routing": routing.model_dump(),
+            "prose_fidelity_policy": PROSE_FIDELITY_POLICY,
+            "tei_feature_audit": parsed.tei_feature_audit,
         }
 
         def persist(connection: sqlite3.Connection) -> None:
@@ -1041,8 +1457,8 @@ class I1ParseHandler:
                 INSERT INTO document_parses (
                   parse_id, paper_id, document_version_id, run_id, parser_name,
                   parser_version, tei_path, tei_sha256, page_count, page_map_json,
-                  status, created_at, verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?)
+                  metadata_json, status, created_at, verified_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'staged', ?, ?)
                 """,
                 (
                     parse_id,
@@ -1055,6 +1471,7 @@ class I1ParseHandler:
                     tei_sha256,
                     len(parsed.pages),
                     canonical_json(page_map),
+                    canonical_json(parsed.metadata.model_dump()),
                     created_at,
                     created_at,
                 ),
@@ -1116,6 +1533,8 @@ class I1ParseHandler:
                             {
                                 "coordinate_system": COORDINATE_SYSTEM,
                                 "tei_coordinates": list(COORDINATE_ELEMENTS),
+                                "prose_fidelity_policy": PROSE_FIDELITY_POLICY,
+                                "tei_feature_audit": parsed.tei_feature_audit,
                             }
                         ),
                         output_sha256,
@@ -1183,8 +1602,9 @@ class I1ParseHandler:
                     INSERT INTO document_chunks (
                       chunk_id, parse_id, run_id, paper_id, document_version_id,
                       ordinal, section, text_content, page_start, page_end,
-                      char_start, char_end, bbox_json, source_kind, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      char_start, char_end, bbox_json, source_kind,
+                      normalized_text, structure_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         new_id("chunk"),
@@ -1201,6 +1621,52 @@ class I1ParseHandler:
                         char_end,
                         canonical_json([box.model_dump() for box in chunk.boxes]),
                         chunk.source_kind,
+                        chunk.normalized_text,
+                        canonical_json(
+                            {
+                                "policy_version": PROSE_FIDELITY_POLICY,
+                                "block_kind": chunk.block_kind,
+                                "section_path": chunk.section_path,
+                                "tei_id": chunk.tei_id,
+                                "ref_targets": chunk.ref_targets,
+                                "sentences": [
+                                    sentence.model_dump()
+                                    for sentence in chunk.sentences
+                                ],
+                            }
+                        ),
+                        created_at,
+                    ),
+                )
+            for note in parsed.notes:
+                pages = sorted({box.page for box in note.boxes})
+                connection.execute(
+                    """
+                    INSERT INTO document_notes (
+                      note_id, parse_id, ordinal, note_kind, text_content,
+                      normalized_text, page_start, page_end, bbox_json,
+                      structure_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("note"),
+                        parse_id,
+                        note.ordinal,
+                        note.note_kind,
+                        note.text,
+                        note.normalized_text,
+                        min(pages) if pages else None,
+                        max(pages) if pages else None,
+                        canonical_json(
+                            [box.model_dump() for box in note.boxes]
+                        ),
+                        canonical_json(
+                            {
+                                "policy_version": PROSE_FIDELITY_POLICY,
+                                "tei_id": note.tei_id,
+                                "ref_targets": note.ref_targets,
+                            }
+                        ),
                         created_at,
                     ),
                 )
@@ -1592,7 +2058,7 @@ class I1ParseHandler:
                             new_id("reconciliation"), parse_id,
                             right["source_region_id"], left["region_extraction_id"],
                             right["region_extraction_id"], decision.verdict,
-                            "formula-symbol-v1",
+                            FORMULA_RECONCILIATION_POLICY,
                             canonical_json(
                                 {**decision.details, "bbox_overlap": decision.overlap}
                             ),
@@ -1648,6 +2114,9 @@ class I1ParseHandler:
                 "tei_sha256": tei_sha256,
                 "page_count": len(parsed.pages),
                 "chunk_count": len(parsed.chunks),
+                "note_count": len(parsed.notes),
+                "prose_fidelity_policy": PROSE_FIDELITY_POLICY,
+                "tei_feature_audit": parsed.tei_feature_audit,
                 "table_count": len(parsed.tables),
                 "specialist_table_count": len(layout.tables) if layout is not None else 0,
                 "specialist_routed_pages": routing.pages,
@@ -1697,6 +2166,18 @@ class I1ParseHandler:
                 "formula_unverified_count": sum(
                     decision.verdict == "insufficient"
                     for decision in formula_reconciliations
+                ),
+                "formula_reconciliation_policy": (
+                    FORMULA_RECONCILIATION_POLICY
+                    if layout is not None
+                    else None
+                ),
+                "figure_content_policy": FIGURE_CONTENT_POLICY,
+                "figure_label_count": sum(
+                    len(figure.labels)
+                    for figure in (
+                        layout.figures if layout is not None else parsed.figures
+                    )
                 ),
                 "docling_path": relative_docling_path,
                 "machine_markdown_path": relative_markdown_path,

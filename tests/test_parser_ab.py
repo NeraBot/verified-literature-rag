@@ -6,9 +6,18 @@ from pathlib import Path
 import pytest
 
 from conftest import make_pdf
+from test_parsing import VALID_TEI
 from verified_rag.cli import build_parser
-from verified_rag.docling import DoclingParse, DoclingUnavailable
-from verified_rag.parser_ab import parser_ab_cli_summary, run_parser_ab
+from verified_rag.docling import (
+    DoclingParse,
+    DoclingUnavailable,
+    parse_docling_envelope,
+)
+from verified_rag.parser_ab import (
+    parser_ab_cli_summary,
+    replay_parser_ab,
+    run_parser_ab,
+)
 from verified_rag.parsing import (
     PageSurface,
     ParsedChunk,
@@ -18,6 +27,7 @@ from verified_rag.parsing import (
     ParsedTable,
     ParsedTableCell,
     SourceBox,
+    parse_grobid_tei,
 )
 
 
@@ -162,6 +172,7 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
         "formulas": 1,
         "figures": 0,
         "charts": 1,
+        "figure_labels": 0,
     }
     assert attempt["comparison"]["pair_valid"] is True
     assert attempt["comparison"]["requires_pdf_review"] is True
@@ -255,7 +266,7 @@ def test_parser_ab_reports_symbol_verified_formula_metrics(settings, tmp_path: P
         "exact": 1
     }
     assert attempt["specialist"]["formula_reconciliation"] == {
-        "policy_version": "formula-symbol-v1",
+        "policy_version": "formula-symbol-v2",
         "compared_count": 1,
         "mean_symbol_precision": 1.0,
         "mean_symbol_recall": 1.0,
@@ -342,6 +353,57 @@ def test_parser_ab_records_baseline_and_preflight_failures(settings, tmp_path: P
     assert attempt["specialist"]["status"] == "not_run"
 
 
+def test_parser_ab_replay_verifies_and_reprocesses_immutable_artifacts(
+    settings, tmp_path: Path
+) -> None:
+    document = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
+    envelope = json.dumps(
+        {
+            "parser_name": "docling",
+            "parser_version": "2.114.0",
+            "segments": [
+                {
+                    "page_start": 1,
+                    "page_end": 1,
+                    "document": {
+                        "groups": [],
+                        "pictures": [],
+                        "texts": [],
+                        "tables": [],
+                    },
+                    "markdown": "",
+                }
+            ],
+        }
+    ).encode()
+    source = run_parser_ab(
+        settings,
+        [_pdf(tmp_path)],
+        output_root=tmp_path / "source",
+        structure_client=_Structure(document),
+        layout_client=_Layout(
+            parse_docling_envelope(envelope, document.pages)
+        ),
+        probe=_probe,
+    )
+
+    replay = replay_parser_ab(
+        settings,
+        Path(source["report_path"]),
+        output_root=tmp_path / "replay",
+    )
+
+    assert replay["evaluation_kind"] == "parser_ab_replay_v1"
+    assert replay["status"] == "completed"
+    assert replay["source_report"]["sha256"]
+    assert replay["compute_metrics"]["parser_inference_reused"] is True
+    attempt = replay["cases"][0]["attempts"][0]
+    assert attempt["status"] == "completed"
+    assert attempt["comparison"]["replay_only"] is True
+    assert attempt["replay"]["tei_source_sha256"]
+    assert attempt["replay"]["docling_source_sha256"]
+
+
 def test_parser_ab_rejects_invalid_invocation_and_cli_exposes_command(
     settings, tmp_path: Path
 ) -> None:
@@ -367,6 +429,17 @@ def test_parser_ab_rejects_invalid_invocation_and_cli_exposes_command(
         ]
     )
     assert score_args.command == "parser-ab-score"
+    replay_args = build_parser().parse_args(
+        [
+            "parser-ab-replay",
+            "--source-report",
+            "report.json",
+            "--output-dir",
+            "replay",
+        ]
+    )
+    assert replay_args.command == "parser-ab-replay"
+    assert replay_args.source_report == Path("report.json")
     assert score_args.report == Path("report.json")
     assert score_args.annotations == Path("annotations.json")
 
