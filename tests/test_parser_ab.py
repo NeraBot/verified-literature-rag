@@ -166,47 +166,48 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
     assert attempt["comparison"]["pair_valid"] is True
     assert attempt["comparison"]["requires_pdf_review"] is True
     assert attempt["comparison"]["material_table_conflicts"] == 0
+    assert attempt["comparison"]["cell_validated_specialist_table_conflicts"] == 0
     assert attempt["comparison"]["specialist_formulas_unverified"] == 1
     assert attempt["comparison"]["effective_selection_policy"] == (
-        "precision-preserving-fusion-v2"
+        "cell-aware-fusion-v3"
     )
     assert attempt["comparison"]["effective_counts"] == {
         "tables": 1,
         "formulas": 1,
         "figures_and_charts": 1,
     }
-    assert attempt["specialist"]["effective_selection"] == {
-        "policy_version": "precision-preserving-fusion-v2",
-        "prose_source": "grobid",
-        "tables": {
-            "grobid_ordinals": [],
-            "specialist_ordinals": [0],
-            "grobid_payload_by_specialist": {},
-            "count": 1,
-            "cell_count": 4,
-        },
-        "formulas": {
-            "grobid_ordinals": [],
-            "specialist_ordinals": [0],
-            "grobid_payload_by_specialist": {},
-            "count": 1,
-        },
-        "figures_and_charts": {
-            "grobid_ordinals": [],
-            "specialist_ordinals": [0],
-            "grobid_payload_by_specialist": {},
-            "count": 1,
-        },
-        "withheld_specialist": {
-            "tables": 0,
-            "formulas": 0,
-            "figures_and_charts": 0,
-        },
-        "withheld_grobid": {
-            "tables": 1,
-            "formulas": 0,
-            "figures_and_charts": 0,
-        },
+    effective = attempt["specialist"]["effective_selection"]
+    assert effective["policy_version"] == "cell-aware-fusion-v3"
+    assert effective["prose_source"] == "grobid"
+    assert effective["tables"]["grobid_ordinals"] == []
+    assert effective["tables"]["specialist_ordinals"] == [0]
+    assert effective["tables"]["grobid_payload_by_specialist"] == {}
+    assert effective["tables"]["count"] == 1
+    assert effective["tables"]["cell_count"] == 4
+    cell_decision = effective["tables"]["cell_reconciliation_by_specialist"]["0"]
+    assert cell_decision["structure_ordinal"] == 0
+    assert cell_decision["verdict"] == "exact"
+    assert cell_decision["recommended_payload"] == "specialist"
+    assert cell_decision["structure_validation"]["valid"] is True
+    assert cell_decision["specialist_validation"]["valid"] is True
+    assert cell_decision["cell_comparison"]["exact_cells"] == 4
+    assert cell_decision["numeric_comparison"]["f1"] == 1.0
+    assert effective["formulas"]["specialist_ordinals"] == [0]
+    assert effective["figures_and_charts"]["specialist_ordinals"] == [0]
+    assert effective["withheld_specialist"] == {
+        "tables": 0,
+        "formulas": 0,
+        "figures_and_charts": 0,
+    }
+    assert attempt["specialist"]["table_reconciliation"] == {
+        "policy_version": "table-cell-v2",
+        "specialist_table_count": 1,
+        "compared_count": 1,
+        "valid_specialist_count": 1,
+        "payload_recommendations": {"specialist": 1},
+        "mean_numeric_precision": 1.0,
+        "mean_numeric_recall": 1.0,
+        "mean_numeric_f1": 1.0,
     }
     assert attempt["specialist"]["formula_reconciliation_verdicts"] == {
         "insufficient": 1

@@ -440,11 +440,13 @@ prose and bibliography; Docling is preferred for structured tables and formulas.
 Overlapping GROBID and Docling tables are reconciled deterministically. Exact or
 normalization-only agreement permits the Docling structure into extraction. A
 material disagreement is retained as two immutable alternatives plus a
-`parser_reconciliations` decision, but the specialist table is marked failed so I2
-cannot extract claims from it. A non-overlapping, structurally valid Docling table
-is admitted with an `insufficient` cross-parser status because absence from GROBID
-is not itself a contradiction. Formula regions are stored now but do not yet become
-claim evidence until a symbol-aware verification policy is implemented.
+`parser_reconciliations` decision. Cell-aware reconciliation may select a
+validated specialist payload when it preserves every structure-side numeric value
+and improves grid quality; genuine value conflicts retain the GROBID payload. A
+non-overlapping, structurally valid Docling table is admitted with an
+`insufficient` cross-parser status because absence from GROBID is not itself a
+contradiction. Formula regions use the separate `formula-symbol-v1` policy and are
+not considered verified merely because a specialist emitted them.
 
 **Why:** Layout-aware extraction improves numeric, header and mathematical fidelity,
 but parser precedence cannot silently replace the evidence a reviewer sees. Keeping
@@ -484,3 +486,33 @@ without paying the specialist cost on every page.
 a new parse bundle. Hardware modes may tune the page cap and adjacency but cannot
 silently omit a signaled page. A future lightweight layout detector may add routing
 signals; GROBID must not become the sole detector for specialist content.
+
+## ADR-028 — Table fusion is cell-aware and value preserving
+
+**Decision:** The versioned `table-cell-v2` reconciler validates both candidate
+grids for cell collisions, coverage, dimensions, headers, captions and coordinates.
+It compares aligned cells as well as normalized text and signed numeric multisets.
+The `cell-aware-fusion-v3` selector may use the specialist payload for a material
+whole-table disagreement only when the specialist grid is valid, has higher
+structural quality, and preserves the structure-side numeric evidence. A signed
+numeric disagreement is treated as material; the specialist cannot win merely by
+having more cells.
+
+A narrowly scoped pre-reconciliation repair may split a dense metric header and
+matching numeric body tails that Docling collapsed into one column. At least two
+body rows must exhibit the same all-numeric width. A single value that crossed the
+preceding cell boundary may be recovered only when it is numeric and completes
+that width. Derived cells divide the original cell coordinates deterministically.
+When Docling attaches a figure caption to a table, a nearby same-page `Table N`
+caption may replace it only with bounded vertical distance and horizontal overlap.
+
+**Why:** Whole-table fallback protected precision but preserved malformed GROBID
+grids even when Docling recovered the same values with correct row and column
+structure. Cell-level validation allows those structural improvements without
+turning parser disagreement into silent numeric replacement. Narrow repairs target
+observed parser failure modes while remaining deterministic and auditable.
+
+**Later compatibility:** Row/column semantic binding, units, footnotes and continued
+tables can extend the validation record under a new policy version. Any learned
+repair or confidence model must preserve both raw candidates, emit an inspectable
+decision, and be evaluated against parser-independent human gold before promotion.

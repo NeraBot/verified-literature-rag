@@ -5,6 +5,7 @@ import html
 import json
 import re
 import tempfile
+import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
@@ -29,9 +30,9 @@ from verified_rag.parsing import (
 from verified_rag.worker import PermanentStepFailure, RetryableStepFailure
 
 
-RECONCILIATION_POLICY = "table-structure-v1"
+RECONCILIATION_POLICY = "table-cell-v2"
 FORMULA_RECONCILIATION_POLICY = "formula-symbol-v1"
-CONDITIONAL_SELECTION_POLICY = "precision-preserving-fusion-v2"
+CONDITIONAL_SELECTION_POLICY = "cell-aware-fusion-v3"
 
 
 class DoclingUnavailable(RetryableStepFailure):
@@ -148,10 +149,18 @@ def select_conditional_hybrid(
     become a second canonical detection. Unmatched GROBID regions are admitted
     only through conservative, type-specific fallback gates.
     """
+    table_decision_by_specialist = {
+        item.specialist_ordinal: item for item in table_reconciliations
+    }
     accepted_specialist_tables = [
         table.ordinal
         for table in specialist_tables
         if not _caption_claims_other_kind(table.caption, expected="table")
+        and table_decision_by_specialist.get(table.ordinal) is not None
+        and table_decision_by_specialist[table.ordinal].details.get(
+            "recommended_payload"
+        )
+        != "withhold"
     ]
     specialist_table_pages = {
         box.page
@@ -169,7 +178,7 @@ def select_conditional_hybrid(
         item.specialist_ordinal: item.structure_ordinal
         for item in table_reconciliations
         if item.structure_ordinal is not None
-        and item.verdict == "material_conflict"
+        and item.details.get("recommended_payload") == "structure"
         and item.specialist_ordinal in accepted_specialist_tables
     }
 
@@ -380,8 +389,15 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
             raise DoclingRejected("Docling segment page range is reversed")
         routed_pages.update(range(segment.page_start, segment.page_end + 1))
         references = _text_references(segment.document)
+        table_captions = _table_caption_candidates(segment.document, surfaces)
         for item in _required_list(segment.document, "tables"):
-            table = _adapt_table(item, len(tables), surfaces, references)
+            table = _adapt_table(
+                item,
+                len(tables),
+                surfaces,
+                references,
+                table_captions,
+            )
             _validate_segment_boxes(table.boxes, segment)
             tables.append(table)
         for item in _required_list(segment.document, "texts"):
@@ -470,11 +486,39 @@ def _text_references(document: dict[str, Any]) -> dict[str, str]:
     return values
 
 
+def _table_caption_candidates(
+    document: dict[str, Any],
+    surfaces: dict[int, PageSurface],
+) -> list[tuple[str, list[SourceBox]]]:
+    candidates: list[tuple[str, list[SourceBox]]] = []
+    for index, item in enumerate(_required_list(document, "texts")):
+        if not isinstance(item, dict):
+            raise DoclingRejected("Docling texts contains a non-object item")
+        text = item.get("text")
+        if (
+            item.get("label") != "caption"
+            or not isinstance(text, str)
+            or not re.match(r"^\s*table\s+\d+", text, re.IGNORECASE)
+        ):
+            continue
+        try:
+            boxes = _boxes(
+                item.get("prov"),
+                surfaces,
+                label=f"table caption candidate {index}",
+            )
+        except DoclingRejected:
+            continue
+        candidates.append((text.strip(), boxes))
+    return candidates
+
+
 def _adapt_table(
     item: Any,
     ordinal: int,
     surfaces: dict[int, PageSurface],
     references: dict[str, str],
+    caption_candidates: list[tuple[str, list[SourceBox]]],
 ) -> ParsedTable:
     if not isinstance(item, dict):
         raise DoclingRejected("Docling table must be an object")
@@ -518,7 +562,13 @@ def _adapt_table(
                 coords=cell_boxes,
             )
         )
-    caption = _referenced_text(item.get("captions"), references)
+    attached_caption = _referenced_text(item.get("captions"), references)
+    caption = _repair_table_caption(
+        attached_caption,
+        boxes,
+        caption_candidates,
+    )
+    cells = _repair_collapsed_numeric_columns(cells)
     linearized = _linearize(cells)
     return ParsedTable(
         ordinal=ordinal,
@@ -527,6 +577,47 @@ def _adapt_table(
         cells=cells,
         boxes=boxes,
     )
+
+
+def _repair_table_caption(
+    attached: str,
+    table_boxes: list[SourceBox],
+    candidates: list[tuple[str, list[SourceBox]]],
+) -> str:
+    if re.match(r"^\s*table\s+\d+", attached, re.IGNORECASE):
+        return attached.strip()
+    ranked: list[tuple[float, str]] = []
+    for text, boxes in candidates:
+        for table_box in table_boxes:
+            for caption_box in boxes:
+                if table_box.page != caption_box.page:
+                    continue
+                horizontal_overlap = max(
+                    0.0,
+                    min(
+                        table_box.x + table_box.width,
+                        caption_box.x + caption_box.width,
+                    )
+                    - max(table_box.x, caption_box.x),
+                )
+                overlap_ratio = horizontal_overlap / min(
+                    table_box.width, caption_box.width
+                )
+                vertical_gap = min(
+                    abs(caption_box.y - (table_box.y + table_box.height)),
+                    abs(table_box.y - (caption_box.y + caption_box.height)),
+                )
+                if overlap_ratio < 0.20 or vertical_gap > 120:
+                    continue
+                ranked.append(
+                    (
+                        vertical_gap + (1.0 - overlap_ratio) * 20.0,
+                        text,
+                    )
+                )
+    if not ranked:
+        return attached.strip()
+    return min(ranked, key=lambda value: (value[0], value[1]))[1]
 
 
 def _adapt_formula(
@@ -640,11 +731,153 @@ def _linearize(cells: list[ParsedTableCell]) -> str:
     )
 
 
+_TABLE_NUMBER_TOKEN = re.compile(
+    r"^(?:[-â€“â€”âˆ’]|[<>~â‰ˆ]?[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+    r"(?:[eE][+-]?\d+)?(?:%|[kKmMbB])?(?:[Â±+/-]\d+(?:\.\d+)?)?)$"
+)
+
+
+def _repair_collapsed_numeric_columns(
+    cells: list[ParsedTableCell],
+) -> list[ParsedTableCell]:
+    """Expand a dense numeric tail that Docling collapsed into one grid cell.
+
+    Wide result tables sometimes arrive with every metric label in one header
+    cell and every corresponding number in one body cell. The repair is
+    deliberately narrow: at least two body rows must contain an all-numeric
+    token sequence matching the header width. A single trailing number may be
+    recovered from the preceding cell when Docling crossed that one boundary.
+    """
+    repaired = list(cells)
+    for header in sorted(
+        (
+            cell
+            for cell in repaired
+            if cell.role == "column_header"
+            and len(cell.text.split()) >= 4
+            and cell.column_span == 1
+        ),
+        key=lambda value: (value.row, value.column),
+    ):
+        header_tokens = header.text.split()
+        expected = len(header_tokens)
+        body = [
+            cell
+            for cell in repaired
+            if cell.column == header.column and cell.row > header.row
+        ]
+        if len(body) < 2:
+            continue
+
+        rows: dict[int, tuple[ParsedTableCell, list[str], ParsedTableCell | None]] = {}
+        eligible = True
+        for cell in body:
+            tokens = cell.text.split()
+            borrowed_from: ParsedTableCell | None = None
+            if len(tokens) == expected - 1:
+                previous = next(
+                    (
+                        candidate
+                        for candidate in repaired
+                        if candidate.row == cell.row
+                        and candidate.column == header.column - 1
+                    ),
+                    None,
+                )
+                if previous is not None:
+                    previous_tokens = previous.text.split()
+                    if (
+                        len(previous_tokens) > 1
+                        and _is_table_number(previous_tokens[-1])
+                    ):
+                        tokens.insert(0, previous_tokens[-1])
+                        borrowed_from = previous
+            if len(tokens) != expected or not all(
+                _is_table_number(token) for token in tokens
+            ):
+                eligible = False
+                break
+            rows[cell.row] = (cell, tokens, borrowed_from)
+        if not eligible or len(rows) < 2:
+            continue
+
+        delta = expected - 1
+        expanded: list[ParsedTableCell] = []
+        borrowed = {
+            (value[2].row, value[2].column)
+            for value in rows.values()
+            if value[2] is not None
+        }
+        for cell in repaired:
+            if cell is header:
+                expanded.extend(
+                    _expanded_cells(cell, header_tokens, role="column_header")
+                )
+                continue
+            row = rows.get(cell.row)
+            if row is not None and cell is row[0]:
+                expanded.extend(_expanded_cells(cell, row[1], role=cell.role))
+                continue
+            if (cell.row, cell.column) in borrowed:
+                parts = cell.text.split()
+                expanded.append(
+                    cell.model_copy(
+                        update={"text": " ".join(parts[:-1])}
+                    )
+                )
+                continue
+            if cell.column > header.column:
+                expanded.append(
+                    cell.model_copy(
+                        update={"column": cell.column + delta}
+                    )
+                )
+            else:
+                expanded.append(cell)
+        repaired = expanded
+        break
+    return repaired
+
+
+def _is_table_number(value: str) -> bool:
+    token = value.strip("()[]{}*,;:")
+    return bool(_TABLE_NUMBER_TOKEN.fullmatch(token))
+
+
+def _expanded_cells(
+    source: ParsedTableCell,
+    values: list[str],
+    *,
+    role: str | None,
+) -> list[ParsedTableCell]:
+    result: list[ParsedTableCell] = []
+    for offset, value in enumerate(values):
+        coords = [
+            box.model_copy(
+                update={
+                    "x": box.x + box.width * offset / len(values),
+                    "width": box.width / len(values),
+                }
+            )
+            for box in source.coords
+        ]
+        result.append(
+            ParsedTableCell(
+                row=source.row,
+                column=source.column + offset,
+                text=value,
+                role=role,
+                coords=coords,
+            )
+        )
+    return result
+
+
 def table_structure(table: ParsedTable, *, normalized: bool = False) -> str:
     def clean(value: str | None) -> str | None:
         if value is None:
             return None
-        return " ".join(value.split()).casefold() if normalized else value
+        return _normalize_table_text(value) if normalized else value
 
     return canonical_json(
         {
@@ -664,6 +897,66 @@ def table_structure(table: ParsedTable, *, normalized: bool = False) -> str:
     )
 
 
+def validate_table(table: ParsedTable) -> dict[str, object]:
+    """Return deterministic grid, caption, and source-coordinate diagnostics."""
+    occupied: set[tuple[int, int]] = set()
+    collisions = 0
+    max_row = 0
+    max_column = 0
+    for cell in table.cells:
+        max_row = max(max_row, cell.row + cell.row_span)
+        max_column = max(max_column, cell.column + cell.column_span)
+        for row in range(cell.row, cell.row + cell.row_span):
+            for column in range(cell.column, cell.column + cell.column_span):
+                origin = (row, column)
+                if origin in occupied:
+                    collisions += 1
+                occupied.add(origin)
+    slots = max_row * max_column
+    coverage = len(occupied) / slots if slots else 0.0
+    caption = _normalize_table_text(table.caption or "")
+    if re.match(r"^(?:figure|fig)\s*\d+", caption):
+        caption_kind = "other"
+    elif re.match(r"^table\s*\d+", caption):
+        caption_kind = "table"
+    elif caption:
+        caption_kind = "unlabelled"
+    else:
+        caption_kind = "missing"
+    coordinate_cells = sum(bool(cell.coords) for cell in table.cells)
+    header_cells = sum(
+        cell.role in {"column_header", "row_header"} for cell in table.cells
+    )
+    valid = bool(table.cells) and collisions == 0 and caption_kind != "other"
+    quality_score = (
+        (0.35 if bool(table.cells) else 0.0)
+        + (0.15 if collisions == 0 and table.cells else 0.0)
+        + 0.15 * min(1.0, coverage)
+        + (0.10 if max_row >= 2 and max_column >= 2 else 0.0)
+        + (0.10 if header_cells else 0.0)
+        + (0.10 if caption_kind == "table" else 0.0)
+        + (0.05 if coordinate_cells else 0.0)
+    )
+    if caption_kind == "other":
+        quality_score -= 0.50
+    if len(table.cells) <= 1:
+        quality_score -= 0.25
+    return {
+        "valid": valid,
+        "shape": {"rows": max_row, "columns": max_column},
+        "cell_count": len(table.cells),
+        "occupied_slots": len(occupied),
+        "grid_slots": slots,
+        "grid_coverage": round(coverage, 6),
+        "collisions": collisions,
+        "header_cell_count": header_cells,
+        "coordinate_cell_count": coordinate_cells,
+        "caption_kind": caption_kind,
+        "numeric_token_count": len(_table_numeric_tokens(table)),
+        "quality_score": round(max(0.0, quality_score), 6),
+    }
+
+
 def reconcile_tables(
     structure_tables: list[ParsedTable], specialist_tables: list[ParsedTable]
 ) -> list[TableReconciliation]:
@@ -676,8 +969,24 @@ def reconcile_tables(
         ]
         candidates = [value for value in candidates if value[1] >= 0.10]
         if not candidates:
+            specialist_validation = validate_table(specialist)
             results.append(
-                TableReconciliation(specialist.ordinal, None, "insufficient", 0.0, {"reason": "no_overlapping_structure_table"})
+                TableReconciliation(
+                    specialist.ordinal,
+                    None,
+                    "insufficient",
+                    0.0,
+                    {
+                        "reason": "no_overlapping_structure_table",
+                        "policy_version": RECONCILIATION_POLICY,
+                        "specialist_validation": specialist_validation,
+                        "recommended_payload": (
+                            "specialist"
+                            if specialist_validation["valid"]
+                            else "withhold"
+                        ),
+                    },
+                )
             )
             continue
         structure_index, overlap = max(candidates, key=lambda value: value[1])
@@ -689,6 +998,21 @@ def reconcile_tables(
             verdict = "normalized_equivalent"
         else:
             verdict = "material_conflict"
+        structure_validation = validate_table(structure)
+        specialist_validation = validate_table(specialist)
+        cell_comparison = _compare_table_cells(structure, specialist)
+        numeric_comparison = _multiset_metrics(
+            _table_numeric_tokens(structure),
+            _table_numeric_tokens(specialist),
+        )
+        absolute_numeric_comparison = _multiset_metrics(
+            _table_numeric_tokens(structure, absolute=True),
+            _table_numeric_tokens(specialist, absolute=True),
+        )
+        text_comparison = _multiset_metrics(
+            _table_text_tokens(structure),
+            _table_text_tokens(specialist),
+        )
         results.append(
             TableReconciliation(
                 specialist.ordinal,
@@ -696,12 +1020,149 @@ def reconcile_tables(
                 verdict,
                 overlap,
                 {
+                    "policy_version": RECONCILIATION_POLICY,
                     "structure_sha256": hashlib.sha256(table_structure(structure).encode()).hexdigest(),
                     "specialist_sha256": hashlib.sha256(table_structure(specialist).encode()).hexdigest(),
+                    "structure_validation": structure_validation,
+                    "specialist_validation": specialist_validation,
+                    "cell_comparison": cell_comparison,
+                    "numeric_comparison": numeric_comparison,
+                    "absolute_numeric_comparison": (
+                        absolute_numeric_comparison
+                    ),
+                    "text_comparison": text_comparison,
+                    "recommended_payload": _recommend_table_payload(
+                        verdict=verdict,
+                        structure_validation=structure_validation,
+                        specialist_validation=specialist_validation,
+                        numeric_comparison=numeric_comparison,
+                        absolute_numeric_comparison=(
+                            absolute_numeric_comparison
+                        ),
+                    ),
                 },
             )
         )
     return results
+
+
+def _normalize_table_text(value: str) -> str:
+    normalized = unicodedata.normalize("NFKC", html.unescape(value))
+    for original, replacement in (
+        ("âˆ’", "-"),
+        ("â€“", "-"),
+        ("â€”", "-"),
+        ("â€˜", "'"),
+        ("â€™", "'"),
+        ("â€œ", '"'),
+        ("â€", '"'),
+    ):
+        normalized = normalized.replace(original, replacement)
+    return " ".join(normalized.casefold().split())
+
+
+_TABLE_TEXT_TOKEN = re.compile(
+    r"[a-z]+(?:[-'][a-z]+)*|[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|[kmb])?",
+    re.IGNORECASE,
+)
+_TABLE_NUMERIC_TOKEN = re.compile(
+    r"(?<![a-z0-9])[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|[kmb])?(?![a-z0-9])",
+    re.IGNORECASE,
+)
+
+
+def _table_text_tokens(table: ParsedTable) -> list[str]:
+    return [
+        token.casefold()
+        for cell in sorted(
+            table.cells, key=lambda value: (value.row, value.column)
+        )
+        for token in _TABLE_TEXT_TOKEN.findall(
+            _normalize_table_text(cell.text)
+        )
+    ]
+
+
+def _table_numeric_tokens(
+    table: ParsedTable,
+    *,
+    absolute: bool = False,
+) -> list[str]:
+    values = [
+        token.casefold()
+        for cell in sorted(
+            table.cells, key=lambda value: (value.row, value.column)
+        )
+        for token in _TABLE_NUMERIC_TOKEN.findall(
+            _normalize_table_text(cell.text)
+        )
+    ]
+    return [value.lstrip("+-") for value in values] if absolute else values
+
+
+def _compare_table_cells(
+    structure: ParsedTable,
+    specialist: ParsedTable,
+) -> dict[str, int]:
+    left = {(cell.row, cell.column): cell for cell in structure.cells}
+    right = {(cell.row, cell.column): cell for cell in specialist.cells}
+    shared = sorted(set(left) & set(right))
+    exact = sum(left[key].text == right[key].text for key in shared)
+    normalized = sum(
+        left[key].text != right[key].text
+        and _normalize_table_text(left[key].text)
+        == _normalize_table_text(right[key].text)
+        for key in shared
+    )
+    return {
+        "aligned_origins": len(shared),
+        "exact_cells": exact,
+        "normalized_equivalent_cells": normalized,
+        "conflicting_cells": len(shared) - exact - normalized,
+        "structure_only_cells": len(set(left) - set(right)),
+        "specialist_only_cells": len(set(right) - set(left)),
+    }
+
+
+def _recommend_table_payload(
+    *,
+    verdict: str,
+    structure_validation: dict[str, object],
+    specialist_validation: dict[str, object],
+    numeric_comparison: dict[str, float],
+    absolute_numeric_comparison: dict[str, float],
+) -> str:
+    if not bool(specialist_validation["valid"]):
+        return "structure"
+    if not bool(structure_validation["valid"]):
+        return "specialist"
+    if verdict in {"exact", "normalized_equivalent"}:
+        return "specialist"
+
+    structure_numbers = int(structure_validation["numeric_token_count"])
+    specialist_numbers = int(specialist_validation["numeric_token_count"])
+    specialist_preserves_structure = (
+        structure_numbers == 0
+        or float(numeric_comparison["recall"]) >= 0.999
+    )
+    specialist_quality = float(specialist_validation["quality_score"])
+    structure_quality = float(structure_validation["quality_score"])
+    if (
+        specialist_preserves_structure
+        and specialist_numbers >= structure_numbers
+        and specialist_quality > structure_quality
+    ):
+        return "specialist"
+    structure_columns = int(structure_validation["shape"]["columns"])
+    specialist_columns = int(specialist_validation["shape"]["columns"])
+    if (
+        specialist_columns > structure_columns
+        and specialist_numbers >= structure_numbers
+        and float(absolute_numeric_comparison["recall"]) >= 0.999
+        and specialist_quality > structure_quality
+    ):
+        return "specialist"
+    return "structure"
 
 
 def _table_overlap(left: ParsedTable, right: ParsedTable) -> float:

@@ -26,10 +26,14 @@ Each parse is an immutable bundle of versioned parser components. GROBID provide
 scholarly structure, while the optional pinned Docling layout extra can provide
 specialist tables, formulas, and a hidden machine-facing Markdown projection.
 Every component region is normalized to PDF-page coordinates. Docling tables that
-materially disagree with an overlapping GROBID table are retained in the audit
-bundle but marked failed and excluded from claim extraction. The original PDF is
-always the human citation authority, and structured numeric values must occur in
-their exact supporting quotation before contextual model verification.
+materially disagree with an overlapping GROBID table remain as immutable
+alternatives. The `table-cell-v2` reconciler validates both grids and compares
+cell text and numeric multisets before the `cell-aware-fusion-v3` selector chooses
+a payload. Genuine numeric conflicts retain the GROBID payload; a higher-quality
+specialist grid is eligible only when it preserves the structure-side values.
+The original PDF is always the human citation authority, and structured numeric
+values must occur in their exact supporting quotation before contextual model
+verification.
 
 Overlapping GROBID and Docling formulas are also reconciled deterministically.
 The `formula-symbol-v1` policy removes LaTeX-only formatting differences and
@@ -48,6 +52,13 @@ Tables touching a page margin can still nominate the adjacent page. Papers of si
 pages or fewer receive a conservative full scan. The immutable page map records
 the routing policy, pages, reasons, and allowed kinds. The prior
 `page-recall-v1` policy remains available for controlled comparisons.
+
+For wide tables, a narrowly gated repair expands a metric header and matching
+all-numeric body tails that Docling collapsed into single cells. At least two
+body rows must agree on the inferred width, and the repaired cells retain
+derived source coordinates. Table captions can be repaired from a nearby
+same-page `Table N` caption when Docling attached a figure caption instead.
+Both repairs are recorded through the same cell-validation audit data.
 
 Pending and staged papers are never queryable. Failed fields block activation
 until a changed extraction is retried or the field is explicitly excluded with
@@ -146,6 +157,10 @@ The promoted gold preserves the frozen Codex v1 and independent Claude
 annotations as provenance. Human adjudication resolves the crosswalk, adopts
 approved object splits and additions, and gives captioned pseudocode floats
 their own `algorithm` kind.
+
+The staged parser-improvement sequence, including the planned M3.5 package for
+existing-process utilization and better use of GROBID TEI structure, is tracked in
+[`docs/parser-improvement-roadmap.md`](docs/parser-improvement-roadmap.md).
 
 The annotation protocol records each expected table, formula, algorithm,
 figure, chart, or prose item; its original-PDF pages; both parser-arm

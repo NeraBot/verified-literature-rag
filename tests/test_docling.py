@@ -18,6 +18,7 @@ from verified_rag.docling import (
     reconcile_formulas,
     reconcile_tables,
     select_conditional_hybrid,
+    validate_table,
 )
 from verified_rag.extraction import load_evidence_sources
 from verified_rag.isolated_process import IsolatedResult
@@ -233,12 +234,187 @@ def test_table_reconciliation_detects_material_disagreement() -> None:
     )
 
     assert exact[0].verdict == "exact"
+    assert exact[0].details["policy_version"] == "table-cell-v2"
+    assert exact[0].details["recommended_payload"] == "specialist"
     assert conflict[0].verdict == "material_conflict"
     assert conflict[0].overlap == 1.0
+    assert conflict[0].details["recommended_payload"] == "structure"
+    assert conflict[0].details["numeric_comparison"]["f1"] < 1.0
 
     unmatched = reconcile_tables([], left)
     assert unmatched[0].verdict == "insufficient"
     assert unmatched[0].structure_ordinal is None
+    assert unmatched[0].details["policy_version"] == "table-cell-v2"
+    assert unmatched[0].details["recommended_payload"] == "specialist"
+
+
+def test_docling_adapter_repairs_cross_kind_table_caption_from_nearby_text() -> None:
+    payload = json.loads(_envelope())
+    document = _document(payload)
+    document["texts"][0]["text"] = "Figure 4. Residual plot"
+    document["texts"][0]["prov"] = [
+        {
+            "page_no": 1,
+            "bbox": {
+                "l": 50,
+                "t": 150,
+                "r": 450,
+                "b": 175,
+                "coord_origin": "TOPLEFT",
+            },
+        }
+    ]
+    document["texts"].append(
+        {
+            "self_ref": "#/texts/2",
+            "label": "caption",
+            "text": "Table 2. Validation results",
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 50,
+                        "t": 325,
+                        "r": 450,
+                        "b": 345,
+                        "coord_origin": "TOPLEFT",
+                    },
+                }
+            ],
+        }
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+    decision = reconcile_tables([], parsed.tables)[0]
+
+    assert parsed.tables[0].caption == "Table 2. Validation results"
+    assert validate_table(parsed.tables[0])["caption_kind"] == "table"
+    assert decision.details["recommended_payload"] == "specialist"
+
+
+def test_docling_adapter_expands_dense_numeric_tail_into_table_cells() -> None:
+    payload = json.loads(_envelope())
+    table = _document(payload)["tables"][0]
+    table["data"]["table_cells"] = [
+        {
+            "start_row_offset_idx": 0,
+            "end_row_offset_idx": 1,
+            "start_col_offset_idx": 0,
+            "end_col_offset_idx": 1,
+            "text": "dataset",
+            "column_header": True,
+        },
+        {
+            "start_row_offset_idx": 0,
+            "end_row_offset_idx": 1,
+            "start_col_offset_idx": 1,
+            "end_col_offset_idx": 2,
+            "text": "mAP aero bike bird",
+            "column_header": True,
+        },
+        {
+            "start_row_offset_idx": 1,
+            "end_row_offset_idx": 2,
+            "start_col_offset_idx": 0,
+            "end_col_offset_idx": 1,
+            "text": "VOC07",
+        },
+        {
+            "start_row_offset_idx": 1,
+            "end_row_offset_idx": 2,
+            "start_col_offset_idx": 1,
+            "end_col_offset_idx": 2,
+            "text": "76.4 78.1 74.2 70.5",
+        },
+        {
+            "start_row_offset_idx": 2,
+            "end_row_offset_idx": 3,
+            "start_col_offset_idx": 0,
+            "end_col_offset_idx": 1,
+            "text": "COCO+07+12 85.6",
+        },
+        {
+            "start_row_offset_idx": 2,
+            "end_row_offset_idx": 3,
+            "start_col_offset_idx": 1,
+            "end_col_offset_idx": 2,
+            "text": "80.2 79.3 77.4",
+        },
+    ]
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+    cells = {
+        (cell.row, cell.column): cell.text for cell in parsed.tables[0].cells
+    }
+
+    assert validate_table(parsed.tables[0])["shape"] == {
+        "rows": 3,
+        "columns": 5,
+    }
+    assert [cells[(0, column)] for column in range(1, 5)] == [
+        "mAP",
+        "aero",
+        "bike",
+        "bird",
+    ]
+    assert [cells[(2, column)] for column in range(1, 5)] == [
+        "85.6",
+        "80.2",
+        "79.3",
+        "77.4",
+    ]
+    assert cells[(2, 0)] == "COCO+07+12"
+
+
+def test_cell_validation_prefers_repaired_specialist_grid_without_value_loss() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=300, height=100)
+    structure = ParsedTable(
+        ordinal=0,
+        caption="Table 4. Scores",
+        linearized_text="model | -78.0",
+        cells=[
+            ParsedTableCell(row=0, column=0, text="model", role="column_header"),
+            ParsedTableCell(row=0, column=1, text="-78.0"),
+        ],
+        boxes=[box],
+    )
+    specialist = ParsedTable(
+        ordinal=0,
+        caption="Table 4. Scores",
+        linearized_text="model | - | 78.0\nA | - | 78.0",
+        cells=[
+            ParsedTableCell(row=0, column=0, text="model", role="column_header"),
+            ParsedTableCell(row=0, column=1, text="-", role="column_header"),
+            ParsedTableCell(row=0, column=2, text="score", role="column_header"),
+            ParsedTableCell(row=1, column=0, text="A"),
+            ParsedTableCell(row=1, column=1, text="-"),
+            ParsedTableCell(row=1, column=2, text="78.0"),
+        ],
+        boxes=[box],
+    )
+
+    decision = reconcile_tables([structure], [specialist])[0]
+    selection = select_conditional_hybrid(
+        structure_tables=[structure],
+        specialist_tables=[specialist],
+        table_reconciliations=[decision],
+        structure_formulas=[],
+        specialist_formulas=[],
+        formula_reconciliations=[],
+        structure_figures=[],
+        specialist_figures=[],
+    )
+
+    assert decision.verdict == "material_conflict"
+    assert decision.details["absolute_numeric_comparison"]["recall"] == 1.0
+    assert decision.details["recommended_payload"] == "specialist"
+    assert selection.table_grobid_payload_by_specialist == {}
 
 
 def test_formula_reconciliation_normalizes_symbols_and_scripts() -> None:
@@ -317,7 +493,7 @@ def test_conditional_selection_fuses_aligned_objects_without_duplicates() -> Non
         specialist_figures=specialist.figures,
     )
 
-    assert selection.policy_version == "precision-preserving-fusion-v2"
+    assert selection.policy_version == "cell-aware-fusion-v3"
     assert selection.grobid_table_ordinals == []
     assert selection.specialist_table_ordinals == [0]
     assert selection.grobid_formula_ordinals == []
@@ -536,7 +712,7 @@ def test_i1_persists_specialist_outputs_and_falls_back_on_conflicting_table(
     assert ("docling", "layout") in [tuple(row) for row in components]
     assert ("docling", "markdown") in [tuple(row) for row in components]
     assert [tuple(row) for row in region_kinds] == [("formula", 1), ("table", 2)]
-    assert tuple(reconciliation) == ("material_conflict", "table-structure-v1")
+    assert tuple(reconciliation) == ("material_conflict", "table-cell-v2")
     assert {row[0] for row in artifacts} >= {
         "grobid_tei",
         "docling_json",

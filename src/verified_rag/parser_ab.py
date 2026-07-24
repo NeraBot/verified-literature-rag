@@ -15,6 +15,7 @@ from typing import Any, Protocol
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.docling import (
+    RECONCILIATION_POLICY,
     ConditionalHybridSelection,
     DoclingClient,
     DoclingParse,
@@ -274,7 +275,10 @@ def _run_pair(
         )
         selection_path = attempt_directory / "document.hybrid-selection.json"
         selection_payload = _conditional_selection_summary(
-            parsed, specialist, selection
+            parsed,
+            specialist,
+            selection,
+            reconciliations,
         )
         selection_path.write_text(
             json.dumps(selection_payload, indent=2, sort_keys=True) + "\n",
@@ -395,6 +399,9 @@ def _specialist_summary(
             "charts": sum(figure.kind == "chart" for figure in specialist.figures),
         },
         "table_reconciliation_verdicts": dict(sorted(verdicts.items())),
+        "table_reconciliation": _table_reconciliation_summary(
+            reconciliations
+        ),
         "formula_reconciliation": _formula_reconciliation_summary(
             formula_reconciliations
         ),
@@ -447,8 +454,15 @@ def _comparison(
             - sum(figure.kind == "chart" for figure in parsed.figures),
         },
         "material_table_conflicts": verdicts["material_conflict"],
-        "specialist_tables_eligible_for_claim_extraction": len(specialist.tables)
-        - verdicts["material_conflict"],
+        "cell_validated_specialist_table_conflicts": sum(
+            item.verdict == "material_conflict"
+            and item.details.get("recommended_payload") == "specialist"
+            for item in reconciliations
+        ),
+        "specialist_tables_eligible_for_claim_extraction": (
+            len(selection.specialist_table_ordinals)
+            - len(selection.table_grobid_payload_by_specialist)
+        ),
         "material_formula_conflicts": formula_verdicts["material_conflict"],
         "specialist_formulas_symbol_verified": (
             formula_verdicts["exact"] + formula_verdicts["normalized_equivalent"]
@@ -470,6 +484,7 @@ def _conditional_selection_summary(
     parsed: ParsedDocument,
     specialist: DoclingParse,
     selection: ConditionalHybridSelection,
+    table_reconciliations: Sequence[Any],
 ) -> dict[str, object]:
     specialist_tables = {
         table.ordinal: table for table in specialist.tables
@@ -486,6 +501,30 @@ def _conditional_selection_summary(
                 for specialist_ordinal, grobid_ordinal in sorted(
                     selection.table_grobid_payload_by_specialist.items()
                 )
+            },
+            "cell_reconciliation_by_specialist": {
+                str(item.specialist_ordinal): {
+                    "structure_ordinal": item.structure_ordinal,
+                    "verdict": item.verdict,
+                    "bbox_containment": round(item.overlap, 6),
+                    "recommended_payload": item.details.get(
+                        "recommended_payload"
+                    ),
+                    "structure_validation": item.details.get(
+                        "structure_validation"
+                    ),
+                    "specialist_validation": item.details.get(
+                        "specialist_validation"
+                    ),
+                    "cell_comparison": item.details.get("cell_comparison"),
+                    "numeric_comparison": item.details.get(
+                        "numeric_comparison"
+                    ),
+                    "absolute_numeric_comparison": item.details.get(
+                        "absolute_numeric_comparison"
+                    ),
+                }
+                for item in table_reconciliations
             },
             "count": len(selection.grobid_table_ordinals)
             + len(selection.specialist_table_ordinals),
@@ -537,6 +576,48 @@ def _conditional_selection_summary(
             "figures_and_charts": len(parsed.figures)
             - len(selection.grobid_figure_ordinals),
         },
+    }
+
+
+def _table_reconciliation_summary(
+    reconciliations: Sequence[Any],
+) -> dict[str, object]:
+    recommendations = Counter(
+        str(item.details.get("recommended_payload", "unknown"))
+        for item in reconciliations
+    )
+    compared = [
+        item
+        for item in reconciliations
+        if item.structure_ordinal is not None
+        and isinstance(item.details.get("numeric_comparison"), dict)
+    ]
+    valid_specialist = sum(
+        bool(item.details.get("specialist_validation", {}).get("valid"))
+        for item in reconciliations
+    )
+
+    def mean(name: str) -> float | None:
+        if not compared:
+            return None
+        return round(
+            sum(
+                float(item.details["numeric_comparison"][name])
+                for item in compared
+            )
+            / len(compared),
+            6,
+        )
+
+    return {
+        "policy_version": RECONCILIATION_POLICY,
+        "specialist_table_count": len(reconciliations),
+        "compared_count": len(compared),
+        "valid_specialist_count": valid_specialist,
+        "payload_recommendations": dict(sorted(recommendations.items())),
+        "mean_numeric_precision": mean("precision"),
+        "mean_numeric_recall": mean("recall"),
+        "mean_numeric_f1": mean("f1"),
     }
 
 

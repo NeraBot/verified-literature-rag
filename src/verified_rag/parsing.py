@@ -851,6 +851,7 @@ class I1ParseHandler:
         relative_markdown_path: str | None = None
         if layout is not None:
             from verified_rag.docling import (
+                RECONCILIATION_POLICY,
                 formula_tokens,
                 reconcile_formulas,
                 reconcile_tables,
@@ -909,7 +910,7 @@ class I1ParseHandler:
                 item.structure_ordinal: item.specialist_ordinal
                 for item in table_reconciliations
                 if item.structure_ordinal is not None
-                and item.verdict in {"exact", "normalized_equivalent"}
+                and item.details.get("recommended_payload") == "specialist"
             }
             canonical_table_sources: list[tuple[str, int]] = []
             selected_grobid = set(conditional_selection.grobid_table_ordinals)
@@ -972,6 +973,9 @@ class I1ParseHandler:
                         "source_region_id": new_id("source_region"),
                         "region_extraction_id": new_id("region_extraction"),
                         "verdict": verdict.verdict,
+                        "recommended_payload": verdict.details.get(
+                            "recommended_payload"
+                        ),
                     }
                 )
             for formula in layout.formulas:
@@ -1404,6 +1408,7 @@ class I1ParseHandler:
                     extraction_status = (
                         "partial"
                         if record["verdict"] == "material_conflict"
+                        and record["recommended_payload"] != "specialist"
                         else "structured"
                     )
                     connection.execute(
@@ -1443,6 +1448,7 @@ class I1ParseHandler:
                                 (
                                     "failed"
                                     if record["verdict"] == "material_conflict"
+                                    and record["recommended_payload"] != "specialist"
                                     else "structured"
                                 ),
                                 created_at, record["source_region_id"],
@@ -1557,7 +1563,7 @@ class I1ParseHandler:
                         (
                             new_id("reconciliation"), parse_id, right["source_region_id"],
                             left["region_extraction_id"], right["region_extraction_id"],
-                            decision.verdict, "table-structure-v1",
+                            decision.verdict, RECONCILIATION_POLICY,
                             canonical_json({**decision.details, "bbox_iou": decision.overlap}),
                             created_at,
                         ),
