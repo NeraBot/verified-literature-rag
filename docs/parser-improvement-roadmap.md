@@ -11,8 +11,35 @@ papers are rerun against the fixed parser-independent human gold.
 | M1 | Precision-preserving GROBID/Docling fusion | Complete |
 | M2 | Region-value specialist routing | Complete |
 | M3 | Cell-aware table reconciliation and validation | Complete; benchmarked |
-| **M3.5** | **Existing-process utilization and GROBID TEI fidelity** | **Core recommendations 1-5 implemented; clean benchmark pending** |
+| **M3.5** | **Existing-process utilization and GROBID TEI fidelity** | **Closed: implementation and development validation complete; unseen release validation pending human gold** |
+| Post-M3.5 | Resilient ingestion, GPU execution, review-aware safety, and unified promotion gates | Closed as implemented and development-validated; review-router and unseen release promotion remain gated |
 | M4 | Symbol- and notation-aware formula extraction improvements | Planned |
+
+## M3.5 / Post-M3.5 closeout
+
+The final closeout evidence is recorded in
+`docs/m3-5-closeout-2026-07-25.md`.
+
+The matched B4 CPU and hybrid profiles now produce identical canonical
+decisions: 98.50% precision, 97.04% recall, 97.76% F1, 99.03% page accuracy,
+29.63% strict exact content, and 91.85% coordinate accuracy. Hardware parity v2
+passes 4/4 papers. The locked hybrid profile is 25.83% faster than the locked
+portable CPU profile on the clean matched acquisition.
+
+The final five-paper hybrid run completes 5/5 papers with 97.16% precision,
+93.96% recall, 95.53% F1, 99.01% page accuracy, 39.01% strict exact content,
+and 89.56% coordinate accuracy. It remains within the 8 GiB isolated process
+budget and uses no fallback or degradation.
+
+Strict parser gates pass. The full-set review router remains below its
+operational promotion thresholds: 50.00% error capture and 5.03% unsafe escape.
+This is carried into the next formula/review-routing work rather than being
+hidden by the strong strict score.
+
+A checksum-disjoint five-paper unseen source set and blank human annotation
+workbook are frozen. Parser outputs are forbidden until its human gold is
+complete. Release promotion therefore remains honestly pending at a human-only
+validation gate.
 
 ## M3 benchmark result
 
@@ -60,10 +87,10 @@ measurements, checkpoints, and human feedback the system already produces
 before adding another expensive parser or model. It is divided into independently
 testable sub-stages so that a regression can be attributed to one change.
 
-### Implemented core recommendations 1-5
+### Implementation status
 
-The first M3.5 implementation slice addresses the five fidelity causes identified
-from the M3 exact-content error diagnosis:
+The fidelity slice addresses the five content causes identified from the M3
+exact-content error diagnosis:
 
 1. **Richer GROBID TEI use (`tei-prose-fidelity-v1`).** Parse front matter,
    sentence boundaries, nested section paths, TEI identifiers, reference targets,
@@ -98,6 +125,83 @@ canonical table, formula, and figure membership. Replay timing covers only
 adapter/fusion work and is never represented as end-to-end parser compute. A
 clean acquisition and human-gold scoring remain required before this slice can
 be promoted.
+
+The rest of the utilization package is also implemented:
+
+- extraction and verification cache entries are keyed by immutable source
+  digests and complete runtime policy fingerprints; explicit retries invalidate
+  the failed verification requests;
+- PDF page signals, metadata aliases/version candidates, typed notes,
+  references, algorithms, figures, formulas, and source-region rendering are
+  carried across parser/PDF handoffs;
+- sentence/cell coordinates, header context, units, signs, percent markers,
+  comparison operators, and evidence-context relationships are preserved and
+  checked deterministically;
+- every production stage records wall/CPU time, peak memory, I/O, routed pages,
+  artifact sizes, and the policy fingerprint. Historical measurements drive ETA
+  estimates and an advisory routing-cost profile without weakening hard safety
+  limits;
+- activation creates provenance-bearing retrieval records for verified claims,
+  table cells, attributes, deterministic verified summaries, and separately
+  ranked unverified navigation summaries. It schedules an index refresh and
+  records auditable citation candidates;
+- saved answer claims accept supported, partially-supported, or unsupported
+  feedback. Feedback and approved corrections become versioned evaluation
+  fixture candidates and never silently alter runtime policy;
+- the frozen five-paper corpus is explicitly labelled as a development split.
+  The checked-in `docs/evaluation-manifests/m3-5-development-v1.json` and
+  `parser-benchmark-validate` verify its checksums and require any future
+  promotion manifest to be checksum-disjoint from development.
+
+Implementation completion is not a promotion decision. The clean B4/five-paper
+run, hidden retrieval-health checks, and a separately human-annotated unseen
+promotion set remain evaluation deliverables.
+
+## Post-M3.5 operational-quality package
+
+The follow-on package implements five coupled improvements:
+
+1. `table-cell-v3` and `review-aware-fusion-v4` split the omission veto into
+   hard numeric/material-key loss and soft structure-only discrepancies. Hard
+   loss falls back; soft risk can retain the cleaner specialist table and enters
+   parser review.
+2. `review-aware-quality-v1` keeps strict metrics unchanged and separately
+   measures review capture, review precision, unsafe escapes, reviewer burden,
+   usable-ingestion coverage, and post-review accuracy. Activation is explicitly
+   verified-subset-with-review-quarantine.
+3. Docling uses bounded page-segment checkpoints with atomic writes, checksums,
+   retry reuse, pause/resume, and existing lease-expiry recovery.
+4. `auto`, `cpu`, and `cuda` execution profiles record the resolved hardware and
+   CPU fallback. `hardware-canonical-parity-v1` compares canonical selections,
+   not hardware-dependent raw bytes.
+5. `parser_milestone_benchmark_v1` combines strict quality, operational safety,
+   reliability, compute, and hardware parity into one promotion report.
+
+The implementation does not itself pass promotion. A deterministic replay will
+measure the table-policy delta, followed by a clean CPU benchmark, an
+accelerated benchmark where CUDA is available, failure-injection validation,
+and unseen human-gold promotion testing.
+
+### Persistent worker and matched CPU/hybrid benchmark
+
+Docling now keeps one-page conversion geometry while batching those conversions
+inside one isolated worker per paper. This preserves the object-recovery benefit
+of one-page segmentation and amortizes model initialization. Worker batches are
+independently checkpointed and isolated-batch recovery precedes single-page
+recovery.
+
+The clean B4 comparison completed 4/4 papers without retry, fallback,
+degradation, or failure. CPU and hybrid (`cuda` layout/table plus `cpu` formula)
+had identical human-gold scores: 98.43% precision, 92.59% recall, 95.42% F1,
+98.55% page accuracy, 28.89% strict exact content, and 88.89% coordinate
+accuracy. Hybrid reduced total wall time from 64m 53.22s to 45m 19.74s
+(-30.14%) but peaked at 7.84 GiB, leaving only 167 MiB under the 8 GiB ceiling.
+
+Payloads and scorer decisions were semantically identical. Byte-level canonical
+selection hashes differed on three papers because CPU and CUDA emitted tiny
+floating-point bounding-box differences, so strict artifact parity remains an
+open gate even though tolerance-based quality parity passes. Full evidence is
+recorded in `docs/persistent-worker-b4-2026-07-25.md`.
 
 ### M3.5a — Artifact replay and stage isolation
 

@@ -13,6 +13,7 @@ from verified_rag.providers import (
     model_endpoint,
     provider_provenance,
 )
+from verified_rag.policy import stage_policy_fingerprint
 
 
 def test_initialize_is_idempotent_and_seeds_active_config(database: Database) -> None:
@@ -47,6 +48,8 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (8, "0008_verification_batch_checkpoints.sql"),
         (9, "0009_immutable_parser_components.sql"),
         (10, "0010_tei_fidelity.sql"),
+        (11, "0011_full_m35_utilization.sql"),
+        (12, "0012_resilient_review_acceleration.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -73,13 +76,49 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "corpus_index_generations",
         "extraction_unit_checkpoints",
         "verification_batch_checkpoints",
+        "stage_result_cache",
+        "stage_telemetry",
+        "retrieval_records",
+        "retrieval_refresh_queue",
+        "citation_candidates",
+        "answer_claim_feedback",
+        "evaluation_fixture_candidates",
         "parser_components",
         "source_regions",
         "region_extractions",
         "parser_reconciliations",
         "evidence_equivalence_decisions",
         "document_notes",
+        "parser_review_items",
+        "parser_review_events",
+        "docling_segment_checkpoints",
     }.issubset(tables)
+
+
+def test_stage_policy_fingerprint_changes_with_runtime_model(
+    database: Database, settings: Settings
+) -> None:
+    with database.connection() as connection:
+        config_version = connection.execute(
+            "SELECT active_config_version FROM configuration_state"
+        ).fetchone()[0]
+        original = stage_policy_fingerprint(
+            connection,
+            settings,
+            config_version=config_version,
+            stage_name="I2_extract",
+            policy_versions={"evidence": "exact-region-v1"},
+        )
+        changed = stage_policy_fingerprint(
+            connection,
+            settings.model_copy(update={"extraction_model": "different-model"}),
+            config_version=config_version,
+            stage_name="I2_extract",
+            policy_versions={"evidence": "exact-region-v1"},
+        )
+
+    assert len(original) == 64
+    assert original != changed
 
 
 def test_every_connection_has_required_sqlite_pragmas(database: Database) -> None:
@@ -119,6 +158,42 @@ def test_worker_lease_must_outlast_parser_timeout(tmp_path) -> None:
             worker_lease_seconds=60,
             grobid_timeout_seconds=60,
         )
+
+
+@pytest.mark.parametrize(
+    ("profile", "execution", "formula"),
+    [
+        ("portable-cpu-8g-v1", "cpu", "cpu"),
+        ("accelerated-hybrid-8g-v1", "cuda", "cpu"),
+    ],
+)
+def test_locked_docling_runtime_profiles_preserve_the_same_8g_quality_policy(
+    tmp_path, profile: str, execution: str, formula: str
+) -> None:
+    configured = Settings(
+        _env_file=None,
+        data_dir=tmp_path,
+        docling_runtime_profile=profile,
+        docling_execution_profile="auto",
+        docling_formula_execution_profile="same",
+        docling_memory_mb=32768,
+        docling_segment_max_pages=10,
+        docling_worker_batch_max_pages=1,
+        docling_allow_cpu_fallback=True,
+    )
+
+    assert configured.docling_enabled is True
+    assert configured.worker_lease_seconds == 7320
+    assert configured.docling_timeout_seconds == 7260
+    assert configured.docling_document_timeout_seconds == 7200
+    assert configured.docling_runtime_profile == profile
+    assert configured.docling_execution_profile == execution
+    assert configured.docling_formula_execution_profile == formula
+    assert configured.docling_memory_mb == 8192
+    assert configured.docling_segment_max_pages == 1
+    assert configured.docling_worker_batch_max_pages == 100
+    assert configured.docling_allow_cpu_fallback is False
+    assert configured.docling_routing_policy == "region-value-v2"
 
 
 def test_remote_provider_requires_opt_in_and_never_exposes_its_secret(settings) -> None:

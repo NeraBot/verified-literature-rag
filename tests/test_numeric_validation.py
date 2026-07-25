@@ -39,6 +39,18 @@ def test_numeric_gate_rejects_missing_value_and_comparison_operator() -> None:
     assert wrong_operator.status == "missing"
 
 
+def test_numeric_gate_rejects_value_when_required_unit_is_absent() -> None:
+    report = verify_numeric_value(
+        {"sample_size": 1200},
+        ["The sample included 1,200 observations."],
+        unit="participants",
+    )
+
+    assert report.passed is False
+    assert report.status == "missing"
+    assert report.unit_found is False
+
+
 def test_numeric_requirements_ignore_booleans_and_deduplicate_values() -> None:
     requirements = requirements_from_value(
         {"count": 20, "duplicate": 20.0, "significant": True, "note": "not reported"}

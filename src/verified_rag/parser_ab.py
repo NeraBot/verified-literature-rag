@@ -58,7 +58,7 @@ class LayoutClient(Protocol):
     ) -> DoclingParse: ...
 
 
-Probe = Callable[[Path, Settings], int]
+Probe = Callable[[Path, Settings], int | tuple[int, dict[str, object]]]
 
 
 def run_parser_ab(
@@ -107,6 +107,7 @@ def run_parser_ab(
             attempt = _run_pair(
                 source,
                 expected_page_count=int(case["source"]["page_count"]),
+                pdf_profile=case["source"].get("pdf_profile", {}),
                 settings=settings,
                 structure_client=structure,
                 layout_client=layout,
@@ -122,8 +123,15 @@ def run_parser_ab(
         "evaluation_kind": PARSER_AB_PROTOCOL,
         "status": (
             "completed"
-            if metrics["failed_pairs"] == 0 and metrics["preflight_failures"] == 0
-            else "completed_with_failures"
+            if metrics["failed_pairs"] == 0
+            and metrics["preflight_failures"] == 0
+            and metrics["degraded_pairs"] == 0
+            else (
+                "completed_with_degradation"
+                if metrics["failed_pairs"] == 0
+                and metrics["preflight_failures"] == 0
+                else "completed_with_failures"
+            )
         ),
         "started_at": started_at,
         "completed_at": _utc_now(),
@@ -191,6 +199,7 @@ def replay_parser_ab(
             _replay_pair(
                 source_attempts[0],
                 expected_page_count=int(case["source"]["page_count"]),
+                pdf_profile=case["source"].get("pdf_profile", {}),
                 settings=settings,
                 attempt_directory=attempt_directory,
             )
@@ -247,6 +256,7 @@ def _replay_pair(
     source_attempt: dict[str, object],
     *,
     expected_page_count: int,
+    pdf_profile: dict[str, object],
     settings: Settings,
     attempt_directory: Path,
 ) -> dict[str, object]:
@@ -282,6 +292,7 @@ def _replay_pair(
             neighbor_pages=settings.docling_neighbor_pages,
             max_routed_pages=settings.docling_max_routed_pages,
             policy_version=settings.docling_routing_policy,
+            pdf_profile=pdf_profile,
         )
         tei_path = attempt_directory / "document.grobid.tei.xml"
         tei_path.write_bytes(parsed.tei_xml)
@@ -327,6 +338,8 @@ def _replay_pair(
             specialist,
             selection,
             reconciliations,
+            formula_reconciliations,
+            routing,
         )
         selection_path = attempt_directory / "document.hybrid-selection.json"
         selection_path.write_text(
@@ -359,6 +372,16 @@ def _replay_pair(
             layout_seconds=layout_seconds,
         )
         comparison["replay_only"] = True
+        acquisition_key = _acquisition_key(
+            tei_sha256=_sha256(tei_source),
+            docling_sha256=_sha256(json_source),
+            parser_version=str(baseline_source["parser_version"]),
+            specialist_version=str(
+                specialist_source.get("parser_version") or "unknown"
+            ),
+            routed_pages=routing.pages,
+            config=_public_config(settings),
+        )
         return {
             "repetition": 1,
             "status": "completed",
@@ -367,6 +390,15 @@ def _replay_pair(
                 "source_attempt_repetition": source_attempt.get("repetition"),
                 "tei_source_sha256": _sha256(tei_source),
                 "docling_source_sha256": _sha256(json_source),
+                "acquisition_key": acquisition_key,
+            },
+            "acquisition": {
+                "acquisition_key": acquisition_key,
+                "tei_sha256": _sha256(tei_source),
+                "docling_sha256": _sha256(json_source),
+                "canonical_selection_sha256": hashlib.sha256(
+                    canonical_json(selection_payload).encode("utf-8")
+                ).hexdigest(),
             },
             "baseline": baseline,
             "specialist": specialist_summary,
@@ -413,11 +445,17 @@ def _prepare_case(
             header = stream.read(1024)
         if header.find(b"%PDF-") < 0:
             raise ValueError("File does not contain a PDF signature in its header")
+        probe_result = probe(source, settings)
+        if isinstance(probe_result, tuple):
+            page_count, pdf_profile = probe_result
+        else:
+            page_count, pdf_profile = probe_result, {}
         source_details.update(
             {
                 "sha256": _sha256(source),
                 "byte_count": byte_count,
-                "page_count": probe(source, settings),
+                "page_count": page_count,
+                "pdf_profile": pdf_profile,
             }
         )
     except (OSError, ValueError, IsolationError) as exc:
@@ -441,6 +479,7 @@ def _run_pair(
     source: Path,
     *,
     expected_page_count: int,
+    pdf_profile: dict[str, object],
     settings: Settings,
     structure_client: StructureClient,
     layout_client: LayoutClient,
@@ -460,6 +499,7 @@ def _run_pair(
             neighbor_pages=settings.docling_neighbor_pages,
             max_routed_pages=settings.docling_max_routed_pages,
             policy_version=settings.docling_routing_policy,
+            pdf_profile=pdf_profile,
         )
         tei_path = attempt_directory / "document.grobid.tei.xml"
         tei_path.write_bytes(parsed.tei_xml)
@@ -494,7 +534,17 @@ def _run_pair(
 
     try:
         layout_started = time.perf_counter()
-        specialist = layout_client.parse_pdf(source, parsed.pages, routing.pages)
+        if isinstance(layout_client, DoclingClient):
+            specialist = layout_client.parse_pdf(
+                source,
+                parsed.pages,
+                routing.pages,
+                artifact_directory=attempt_directory / "docling-segments",
+            )
+        else:
+            specialist = layout_client.parse_pdf(
+                source, parsed.pages, routing.pages
+            )
         layout_seconds = time.perf_counter() - layout_started
         if specialist.routed_pages != routing.pages:
             raise ValueError("Docling output pages differ from the routing decision")
@@ -523,6 +573,8 @@ def _run_pair(
             specialist,
             selection,
             reconciliations,
+            formula_reconciliations,
+            routing,
         )
         selection_path.write_text(
             json.dumps(selection_payload, indent=2, sort_keys=True) + "\n",
@@ -555,14 +607,99 @@ def _run_pair(
         )
         status = "completed"
     except Exception as exc:  # retain the successful baseline when Docling fails
-        specialist_summary = _failure(exc)
-        comparison = {
-            "pair_valid": False,
-            "reason": "specialist_failed",
-            "requires_pdf_review": False,
+        selection = ConditionalHybridSelection(
+            policy_version="grobid-degraded-fallback-v1",
+            grobid_table_ordinals=[table.ordinal for table in parsed.tables],
+            specialist_table_ordinals=[],
+            grobid_formula_ordinals=[
+                formula.ordinal for formula in parsed.formulas
+            ],
+            specialist_formula_ordinals=[],
+            grobid_figure_ordinals=[figure.ordinal for figure in parsed.figures],
+            specialist_figure_ordinals=[],
+        )
+        empty_specialist = DoclingParse(
+            parser_name="docling",
+            parser_version="unavailable",
+            raw_json=b"",
+            markdown="",
+            tables=[],
+            formulas=[],
+            figures=[],
+            routed_pages=routing.pages,
+            item_diagnostics=[
+                {
+                    "kind": "document",
+                    "status": "quarantined",
+                    "reason_code": "specialist_degraded_to_grobid",
+                    "message": str(exc)[:2000],
+                    "pages": routing.pages,
+                    "requires_review": True,
+                }
+            ],
+        )
+        selection_payload = _conditional_selection_summary(
+            parsed,
+            empty_specialist,
+            selection,
+            [],
+            [],
+            routing,
+        )
+        selection_payload["degradation"] = {
+            "status": "degraded_to_grobid",
+            "reason": _failure(exc)["error"],
+            "requires_pdf_review": True,
+            "routed_pages": routing.pages,
         }
-        status = "failed"
+        selection_path = attempt_directory / "document.hybrid-selection.json"
+        selection_path.write_text(
+            json.dumps(selection_payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        specialist_summary = {
+            **_failure(exc),
+            "status": "degraded_to_grobid",
+            "arm": "grobid_plus_selective_docling",
+            "routed_pages": routing.pages,
+            "item_diagnostics": empty_specialist.item_diagnostics,
+            "effective_selection": selection_payload,
+            "artifacts": {
+                "hybrid_selection_path": str(selection_path.resolve()),
+                "hybrid_selection_sha256": _sha256(selection_path),
+            },
+        }
+        comparison = {
+            "pair_valid": True,
+            "degraded": True,
+            "reason": "specialist_degraded_to_grobid",
+            "requires_pdf_review": True,
+            "effective_selection_policy": selection.policy_version,
+            "effective_counts": {
+                "tables": len(selection.grobid_table_ordinals),
+                "formulas": len(selection.grobid_formula_ordinals),
+                "figures_and_charts": len(selection.grobid_figure_ordinals),
+            },
+        }
+        status = "completed_degraded"
 
+    acquisition = None
+    if status == "completed":
+        acquisition = {
+            "acquisition_key": _acquisition_key(
+                tei_sha256=baseline["artifacts"]["tei_sha256"],
+                docling_sha256=specialist_summary["artifacts"]["json_sha256"],
+                parser_version=parsed.parser_version,
+                specialist_version=specialist.parser_version,
+                routed_pages=routing.pages,
+                config=_public_config(settings),
+            ),
+            "tei_sha256": baseline["artifacts"]["tei_sha256"],
+            "docling_sha256": specialist_summary["artifacts"]["json_sha256"],
+            "canonical_selection_sha256": hashlib.sha256(
+                canonical_json(selection_payload).encode("utf-8")
+            ).hexdigest(),
+        }
     return {
         "repetition": repetition,
         "status": status,
@@ -570,6 +707,7 @@ def _run_pair(
         "baseline": baseline,
         "specialist": specialist_summary,
         "comparison": comparison,
+        "acquisition": acquisition,
     }
 
 
@@ -641,6 +779,15 @@ def _specialist_summary(
         },
         "routed_pages": specialist.routed_pages,
         "routing_filter": specialist.routing_filter,
+        "item_diagnostics": specialist.item_diagnostics,
+        "item_diagnostic_counts": dict(
+            sorted(
+                Counter(
+                    str(item.get("status") or "unknown")
+                    for item in specialist.item_diagnostics
+                ).items()
+            )
+        ),
         "counts": {
             "tables": len(specialist.tables),
             "table_cells": sum(len(table.cells) for table in specialist.tables),
@@ -721,6 +868,14 @@ def _comparison(
             formula_verdicts["exact"] + formula_verdicts["normalized_equivalent"]
         ),
         "specialist_formulas_unverified": formula_verdicts["insufficient"],
+        "specialist_items_quarantined": sum(
+            item.get("status") == "quarantined"
+            for item in specialist.item_diagnostics
+        ),
+        "specialist_items_recovered": sum(
+            item.get("status") == "recovered"
+            for item in specialist.item_diagnostics
+        ),
         "effective_selection_policy": selection.policy_version,
         "effective_counts": {
             "tables": len(selection.grobid_table_ordinals)
@@ -738,6 +893,8 @@ def _conditional_selection_summary(
     specialist: DoclingParse,
     selection: ConditionalHybridSelection,
     table_reconciliations: Sequence[Any],
+    formula_reconciliations: Sequence[Any],
+    routing: SpecialistPageSelection,
 ) -> dict[str, object]:
     specialist_tables = {
         table.ordinal: table for table in specialist.tables
@@ -776,6 +933,9 @@ def _conditional_selection_summary(
                     "absolute_numeric_comparison": item.details.get(
                         "absolute_numeric_comparison"
                     ),
+                    "omission_assessment": item.details.get(
+                        "omission_assessment"
+                    ),
                 }
                 for item in table_reconciliations
             },
@@ -798,6 +958,20 @@ def _conditional_selection_summary(
                 for specialist_ordinal, grobid_ordinal in sorted(
                     selection.formula_grobid_payload_by_specialist.items()
                 )
+            },
+            "symbol_reconciliation_by_specialist": {
+                str(item.specialist_ordinal): {
+                    "structure_ordinal": item.structure_ordinal,
+                    "verdict": item.verdict,
+                    "bbox_containment": round(item.overlap, 6),
+                    "symbol_precision": item.details.get("symbol_precision"),
+                    "symbol_recall": item.details.get("symbol_recall"),
+                    "symbol_f1": item.details.get("symbol_f1"),
+                    "sequence_similarity": item.details.get(
+                        "sequence_similarity"
+                    ),
+                }
+                for item in formula_reconciliations
             },
             "count": len(selection.grobid_formula_ordinals)
             + len(selection.specialist_formula_ordinals),
@@ -829,7 +1003,210 @@ def _conditional_selection_summary(
             "figures_and_charts": len(parsed.figures)
             - len(selection.grobid_figure_ordinals),
         },
+        "review_candidates": _review_candidate_summary(
+            specialist,
+            selection,
+            table_reconciliations,
+            formula_reconciliations,
+            routing,
+        ),
     }
+
+
+def _review_candidate_summary(
+    specialist: DoclingParse,
+    selection: ConditionalHybridSelection,
+    table_reconciliations: Sequence[Any],
+    formula_reconciliations: Sequence[Any],
+    routing: SpecialistPageSelection,
+) -> list[dict[str, object]]:
+    """Emit deterministic benchmark counterparts of production review items."""
+    candidates: list[dict[str, object]] = []
+    tables = {item.ordinal: item for item in specialist.tables}
+    formulas = {item.ordinal: item for item in specialist.formulas}
+    figures = {item.ordinal: item for item in specialist.figures}
+    for diagnostic in specialist.item_diagnostics:
+        if not diagnostic.get("requires_review"):
+            continue
+        candidates.append(
+            {
+                "object_kind": str(diagnostic.get("kind") or "document"),
+                "review_dimension": "object_detection",
+                "object_key": (
+                    f"docling-raw:{diagnostic.get('raw_ordinal', 'unknown')}"
+                ),
+                "pages": sorted(
+                    {
+                        int(page)
+                        for page in diagnostic.get("pages", [])
+                        if isinstance(page, int)
+                    }
+                ),
+                "reason_code": str(
+                    diagnostic.get("reason_code")
+                    or "specialist_item_quarantined"
+                ),
+                "severity": (
+                    "high"
+                    if diagnostic.get("status") == "quarantined"
+                    else "medium"
+                ),
+                "evidence": dict(diagnostic),
+            }
+        )
+    for decision in table_reconciliations:
+        assessment = decision.details.get("omission_assessment", {})
+        if decision.verdict != "material_conflict" and not assessment.get(
+            "review_recommended"
+        ):
+            continue
+        hard_veto = bool(assessment.get("hard_veto"))
+        candidates.append(
+            {
+                "object_kind": "table",
+                "review_dimension": "content_fidelity",
+                "object_key": f"specialist:{decision.specialist_ordinal}",
+                "pages": sorted(
+                    {
+                        box.page
+                        for box in tables[decision.specialist_ordinal].boxes
+                    }
+                ),
+                "reason_code": (
+                    "table_material_omission_veto"
+                    if hard_veto
+                    else "table_soft_omission_or_conflict"
+                ),
+                "severity": "high" if hard_veto else "medium",
+                "evidence": {
+                    "verdict": decision.verdict,
+                    "structure_ordinal": decision.structure_ordinal,
+                    "selected_payload": decision.details.get(
+                        "recommended_payload"
+                    ),
+                    "bbox_containment": round(decision.overlap, 6),
+                    "omission_assessment": assessment,
+                },
+            }
+        )
+    for decision in formula_reconciliations:
+        if decision.verdict not in {"material_conflict", "insufficient"}:
+            continue
+        candidates.append(
+            {
+                "object_kind": "formula",
+                "review_dimension": (
+                    "object_detection"
+                    if decision.verdict == "insufficient"
+                    else "content_fidelity"
+                ),
+                "object_key": f"specialist:{decision.specialist_ordinal}",
+                "pages": sorted(
+                    {
+                        box.page
+                        for box in formulas[decision.specialist_ordinal].boxes
+                    }
+                ),
+                "reason_code": f"formula_{decision.verdict}",
+                "severity": (
+                    "high"
+                    if decision.verdict == "material_conflict"
+                    else "medium"
+                ),
+                "evidence": {
+                    "verdict": decision.verdict,
+                    "structure_ordinal": decision.structure_ordinal,
+                    "bbox_containment": round(decision.overlap, 6),
+                    "symbol_precision": decision.details.get(
+                        "symbol_precision"
+                    ),
+                    "symbol_recall": decision.details.get("symbol_recall"),
+                    "symbol_f1": decision.details.get("symbol_f1"),
+                },
+            }
+        )
+    for specialist_ordinal, structure_ordinal in sorted(
+        selection.figure_grobid_payload_by_specialist.items()
+    ):
+        figure = figures.get(specialist_ordinal)
+        candidates.append(
+            {
+                "object_kind": figure.kind if figure is not None else "figure",
+                "review_dimension": "content_fidelity",
+                "object_key": f"specialist:{specialist_ordinal}",
+                "pages": (
+                    sorted({box.page for box in figure.boxes})
+                    if figure is not None
+                    else []
+                ),
+                "reason_code": "figure_payload_fallback",
+                "severity": "medium",
+                "evidence": {
+                    "selected_payload": "structure",
+                    "structure_ordinal": structure_ordinal,
+                },
+            }
+        )
+    formula_pages = {
+        box.page for formula in specialist.formulas for box in formula.boxes
+    }
+    visual_pages = {
+        box.page for figure in specialist.figures for box in figure.boxes
+    }
+    for page in routing.pages:
+        reasons = set(routing.reasons.get(page, []))
+        allowed = set(routing.allowed_kinds.get(page, []))
+        if (
+            "formula" in allowed
+            and page not in formula_pages
+            and reasons.intersection(
+                {
+                    "equation_caption_text_region",
+                    "mathematical_text_region",
+                    "pdf_scan_likelihood",
+                }
+            )
+        ):
+            candidates.append(
+                {
+                    "object_kind": "formula",
+                    "review_dimension": "object_detection",
+                    "object_key": f"page:{page}",
+                    "pages": [page],
+                    "reason_code": "formula_candidate_absent",
+                    "severity": "high",
+                    "evidence": {
+                        "routing_reasons": sorted(reasons),
+                        "specialist_formula_count": 0,
+                    },
+                }
+            )
+        if (
+            allowed.intersection({"figure", "chart"})
+            and page not in visual_pages
+            and reasons.intersection(
+                {
+                    "figure_caption_text_region",
+                    "pdf_image_coverage",
+                    "pdf_scan_likelihood",
+                }
+            )
+        ):
+            candidates.append(
+                {
+                    "object_kind": "figure",
+                    "review_dimension": "object_detection",
+                    "object_key": f"page:{page}",
+                    "pages": [page],
+                    "reason_code": "visual_candidate_absent",
+                    "severity": "high",
+                    "evidence": {
+                        "routing_reasons": sorted(reasons),
+                        "specialist_visual_count": 0,
+                    },
+                }
+            )
+    return candidates
 
 
 def _table_reconciliation_summary(
@@ -922,11 +1299,16 @@ def _aggregate(cases: Sequence[dict[str, object]]) -> dict[str, int]:
     successful_pairs = sum(
         bool(attempt.get("comparison", {}).get("pair_valid")) for attempt in attempts
     )
+    degraded_pairs = sum(
+        bool(attempt.get("comparison", {}).get("degraded"))
+        for attempt in attempts
+    )
     return {
         "case_count": len(cases),
         "attempt_count": len(attempts),
         "successful_pairs": successful_pairs,
         "failed_pairs": len(attempts) - successful_pairs,
+        "degraded_pairs": degraded_pairs,
         "preflight_failures": preflight_failures,
     }
 
@@ -1015,7 +1397,9 @@ def _max_usage(values: Sequence[dict[str, object]], key: str) -> float | int | N
     return max(present) if present else None
 
 
-def _probe_pdf(path: Path, settings: Settings) -> int:
+def _probe_pdf(
+    path: Path, settings: Settings
+) -> tuple[int, dict[str, object]]:
     result = run_isolated_python(
         Path(__file__).with_name("pdf_probe.py"),
         [str(path), str(settings.max_pdf_pages)],
@@ -1033,7 +1417,34 @@ def _probe_pdf(path: Path, settings: Settings) -> int:
     page_count = payload.get("page_count")
     if not isinstance(page_count, int) or page_count < 1:
         raise ValueError("PDF preflight omitted a valid page count")
-    return page_count
+    profile = payload.get("pdf_profile")
+    if not isinstance(profile, dict):
+        raise ValueError("PDF preflight omitted page-level routing signals")
+    return page_count, profile
+
+
+def _acquisition_key(
+    *,
+    tei_sha256: str,
+    docling_sha256: str,
+    parser_version: str,
+    specialist_version: str,
+    routed_pages: list[int],
+    config: dict[str, object],
+) -> str:
+    return hashlib.sha256(
+        canonical_json(
+            {
+                "policy_version": "parser-acquisition-key-v1",
+                "tei_sha256": tei_sha256,
+                "docling_sha256": docling_sha256,
+                "parser_version": parser_version,
+                "specialist_version": specialist_version,
+                "routed_pages": routed_pages,
+                "config": config,
+            }
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _public_config(settings: Settings) -> dict[str, object]:
@@ -1049,6 +1460,17 @@ def _public_config(settings: Settings) -> dict[str, object]:
         "docling_neighbor_pages": settings.docling_neighbor_pages,
         "docling_max_routed_pages": settings.docling_max_routed_pages,
         "docling_routing_policy": settings.docling_routing_policy,
+        "docling_runtime_profile": settings.docling_runtime_profile,
+        "docling_execution_profile": settings.docling_execution_profile,
+        "docling_formula_execution_profile": (
+            settings.docling_formula_execution_profile
+        ),
+        "docling_cuda_device": settings.docling_cuda_device,
+        "docling_allow_cpu_fallback": settings.docling_allow_cpu_fallback,
+        "docling_segment_max_pages": settings.docling_segment_max_pages,
+        "docling_worker_batch_max_pages": (
+            settings.docling_worker_batch_max_pages
+        ),
     }
 
 
@@ -1069,11 +1491,33 @@ def _utc_now() -> str:
 
 
 def _runtime_environment() -> dict[str, object]:
-    return {
+    environment: dict[str, object] = {
         "platform": platform.platform(),
         "python": sys.version.split()[0],
         "logical_cpu_count": os.cpu_count(),
     }
+    try:
+        import torch
+
+        cuda_available = bool(torch.cuda.is_available())
+        environment["torch"] = {
+            "version": str(torch.__version__),
+            "cuda_build": torch.version.cuda,
+            "cuda_available": cuda_available,
+            "device_count": torch.cuda.device_count() if cuda_available else 0,
+            "device_name": (
+                torch.cuda.get_device_name(0) if cuda_available else None
+            ),
+        }
+    except (ImportError, RuntimeError):
+        environment["torch"] = {
+            "version": None,
+            "cuda_build": None,
+            "cuda_available": False,
+            "device_count": 0,
+            "device_name": None,
+        }
+    return environment
 
 
 def parser_ab_cli_summary(report: dict[str, object]) -> str:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -156,6 +157,7 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
         "successful_pairs": 2,
         "failed_pairs": 0,
         "preflight_failures": 0,
+        "degraded_pairs": 0,
     }
     assert structure.calls == 2
     assert layout.calls == [[1], [1]]
@@ -164,6 +166,14 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
     assert report["compute_metrics"]["combined_to_grobid_time_multiplier"] > 1
     assert report["compute_metrics"]["peak_isolated_job_memory_bytes"] == 4096
     assert report["compute_metrics"]["isolated_cpu_user_seconds"] == 0.2
+    assert report["config"]["docling_execution_profile"] == "auto"
+    assert report["config"]["docling_formula_execution_profile"] == "same"
+    assert report["config"]["docling_runtime_profile"] == "custom"
+    assert report["config"]["docling_cuda_device"] == 0
+    assert report["config"]["docling_allow_cpu_fallback"] is True
+    assert report["config"]["docling_segment_max_pages"] == 8
+    assert report["config"]["docling_worker_batch_max_pages"] == 8
+    assert "cuda_available" in report["environment"]["torch"]
     attempt = report["cases"][0]["attempts"][0]
     assert attempt["baseline"]["counts"]["tables"] == 1
     assert attempt["specialist"]["counts"] == {
@@ -180,7 +190,7 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
     assert attempt["comparison"]["cell_validated_specialist_table_conflicts"] == 0
     assert attempt["comparison"]["specialist_formulas_unverified"] == 1
     assert attempt["comparison"]["effective_selection_policy"] == (
-        "cell-aware-fusion-v3"
+        "review-aware-fusion-v4"
     )
     assert attempt["comparison"]["effective_counts"] == {
         "tables": 1,
@@ -188,7 +198,7 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
         "figures_and_charts": 1,
     }
     effective = attempt["specialist"]["effective_selection"]
-    assert effective["policy_version"] == "cell-aware-fusion-v3"
+    assert effective["policy_version"] == "review-aware-fusion-v4"
     assert effective["prose_source"] == "grobid"
     assert effective["tables"]["grobid_ordinals"] == []
     assert effective["tables"]["specialist_ordinals"] == [0]
@@ -210,8 +220,26 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
         "formulas": 0,
         "figures_and_charts": 0,
     }
+    assert effective["review_candidates"] == [
+        {
+            "object_kind": "formula",
+            "review_dimension": "object_detection",
+            "object_key": "specialist:0",
+            "pages": [1],
+            "reason_code": "formula_insufficient",
+            "severity": "medium",
+            "evidence": {
+                "verdict": "insufficient",
+                "structure_ordinal": None,
+                "bbox_containment": 0.0,
+                "symbol_precision": None,
+                "symbol_recall": None,
+                "symbol_f1": None,
+            },
+        }
+    ]
     assert attempt["specialist"]["table_reconciliation"] == {
-        "policy_version": "table-cell-v2",
+        "policy_version": "table-cell-v3",
         "specialist_table_count": 1,
         "compared_count": 1,
         "valid_specialist_count": 1,
@@ -277,12 +305,71 @@ def test_parser_ab_reports_symbol_verified_formula_metrics(settings, tmp_path: P
     assert attempt["comparison"]["specialist_formulas_symbol_verified"] == 1
     assert attempt["comparison"]["specialist_formulas_unverified"] == 0
     assert attempt["comparison"]["effective_counts"]["formulas"] == 1
-    assert attempt["specialist"]["effective_selection"]["formulas"] == {
+    formula_selection = attempt["specialist"]["effective_selection"]["formulas"]
+    assert {
+        key: value
+        for key, value in formula_selection.items()
+        if key != "symbol_reconciliation_by_specialist"
+    } == {
         "grobid_ordinals": [],
         "specialist_ordinals": [0],
         "grobid_payload_by_specialist": {},
         "count": 1,
     }
+    assert formula_selection["symbol_reconciliation_by_specialist"]["0"][
+        "verdict"
+    ] == "exact"
+
+
+def test_parser_ab_reviews_a_routed_math_page_with_no_formula_candidate(
+    settings, tmp_path: Path
+) -> None:
+    document = _document(specialist_signal=False)
+    document = document.model_copy(
+        update={
+            "chunks": [
+                document.chunks[0].model_copy(
+                    update={"text": "We optimize log(softmax(CW T))."}
+                )
+            ]
+        }
+    )
+    specialist = replace(
+        _specialist(),
+        tables=[],
+        formulas=[],
+        figures=[],
+    )
+
+    report = run_parser_ab(
+        settings,
+        [_pdf(tmp_path)],
+        output_root=tmp_path / "evaluations",
+        structure_client=_Structure(document),
+        layout_client=_Layout(specialist),
+        probe=_probe,
+    )
+
+    candidates = report["cases"][0]["attempts"][0]["specialist"][
+        "effective_selection"
+    ]["review_candidates"]
+    assert candidates == [
+        {
+            "object_kind": "formula",
+            "review_dimension": "object_detection",
+            "object_key": "page:1",
+            "pages": [1],
+            "reason_code": "formula_candidate_absent",
+            "severity": "high",
+            "evidence": {
+                "routing_reasons": [
+                    "mathematical_text_region",
+                    "short_document_recall_scan",
+                ],
+                "specialist_formula_count": 0,
+            },
+        }
+    ]
 
 
 def test_parser_ab_records_specialist_failure_without_discarding_baseline(
@@ -298,13 +385,19 @@ def test_parser_ab_records_specialist_failure_without_discarding_baseline(
     )
 
     attempt = report["cases"][0]["attempts"][0]
-    assert report["status"] == "completed_with_failures"
+    assert report["status"] == "completed_with_degradation"
     assert attempt["baseline"]["status"] == "completed"
+    assert attempt["status"] == "completed_degraded"
     assert attempt["specialist"]["error"] == {
         "code": "docling_unavailable",
         "message": "layout timed out",
     }
-    assert attempt["comparison"]["pair_valid"] is False
+    assert attempt["specialist"]["status"] == "degraded_to_grobid"
+    assert attempt["comparison"]["pair_valid"] is True
+    assert attempt["comparison"]["degraded"] is True
+    assert attempt["comparison"]["requires_pdf_review"] is True
+    assert attempt["comparison"]["effective_counts"]["tables"] == 1
+    assert report["metrics"]["degraded_pairs"] == 1
 
 
 def test_parser_ab_skips_docling_when_router_selects_no_pages(settings, tmp_path: Path) -> None:
@@ -346,6 +439,7 @@ def test_parser_ab_records_baseline_and_preflight_failures(settings, tmp_path: P
         "successful_pairs": 0,
         "failed_pairs": 1,
         "preflight_failures": 1,
+        "degraded_pairs": 0,
     }
     assert report["cases"][0]["error"]["code"] == "pdf_preflight_failed"
     attempt = report["cases"][1]["attempts"][0]
@@ -402,6 +496,15 @@ def test_parser_ab_replay_verifies_and_reprocesses_immutable_artifacts(
     assert attempt["comparison"]["replay_only"] is True
     assert attempt["replay"]["tei_source_sha256"]
     assert attempt["replay"]["docling_source_sha256"]
+    source_attempt = source["cases"][0]["attempts"][0]
+    assert (
+        attempt["acquisition"]["acquisition_key"]
+        == source_attempt["acquisition"]["acquisition_key"]
+    )
+    assert (
+        attempt["acquisition"]["canonical_selection_sha256"]
+        == source_attempt["acquisition"]["canonical_selection_sha256"]
+    )
 
 
 def test_parser_ab_rejects_invalid_invocation_and_cli_exposes_command(

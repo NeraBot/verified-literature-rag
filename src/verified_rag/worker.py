@@ -8,8 +8,9 @@ from threading import Event, Thread
 from typing import Callable, Mapping, Protocol, Sequence
 
 from verified_rag.config import Settings, canonical_json
-from verified_rag.db import Database
+from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
+from verified_rag.telemetry import StageMeasurement
 
 
 class LeaseLost(RuntimeError):
@@ -636,6 +637,99 @@ class PipelineWorker:
             # lease must not terminate the continuous worker process.
             return
 
+    def _record_telemetry(
+        self,
+        claim: RunClaim,
+        attempt: int,
+        measurement: Mapping[str, object],
+        *,
+        status: str,
+        manifest: Mapping[str, object] | None = None,
+    ) -> None:
+        artifact_manifest = dict(manifest or {})
+        routed = artifact_manifest.get("routed_pages")
+        if routed is None:
+            routed = artifact_manifest.get("specialist_routed_pages")
+        if isinstance(routed, list):
+            routed_pages = len(routed)
+        elif isinstance(routed, int):
+            routed_pages = routed
+        else:
+            routed_pages = None
+        artifact_bytes = sum(
+            int(value)
+            for key, value in artifact_manifest.items()
+            if key.endswith("_bytes") and isinstance(value, int) and value >= 0
+        )
+        policy_fingerprint = artifact_manifest.get("policy_fingerprint")
+        if not (
+            isinstance(policy_fingerprint, str)
+            and len(policy_fingerprint) == 64
+        ):
+            policy_fingerprint = None
+        isolated = artifact_manifest.get("isolated_process_usage")
+        if not isinstance(isolated, dict):
+            isolated = {}
+
+        def combined(name: str, isolated_name: str | None = None):
+            primary = measurement.get(name)
+            secondary = isolated.get(isolated_name or name)
+            values = [
+                value
+                for value in (primary, secondary)
+                if isinstance(value, (int, float))
+            ]
+            return sum(values) if values else None
+
+        peak_values = [
+            value
+            for value in (
+                measurement.get("peak_memory_bytes"),
+                isolated.get("peak_process_memory_bytes"),
+                isolated.get("peak_job_memory_bytes"),
+            )
+            if isinstance(value, (int, float))
+        ]
+        try:
+            with self.repository.database.connection() as connection, connection:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO stage_telemetry (
+                      telemetry_id, run_id, step_name, attempt,
+                      policy_fingerprint, wall_seconds, cpu_user_seconds,
+                      cpu_kernel_seconds, peak_memory_bytes, read_bytes,
+                      write_bytes, routed_pages, artifact_bytes, status,
+                      details_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("telemetry"),
+                        claim.run_id,
+                        claim.current_step,
+                        attempt,
+                        policy_fingerprint,
+                        measurement["wall_seconds"],
+                        combined("cpu_user_seconds"),
+                        combined("cpu_kernel_seconds"),
+                        max(peak_values) if peak_values else None,
+                        combined("read_bytes"),
+                        combined("write_bytes"),
+                        routed_pages,
+                        artifact_bytes or None,
+                        status,
+                        canonical_json(
+                            {
+                                "manifest_keys": sorted(artifact_manifest),
+                                "telemetry_policy": "production-stage-v1",
+                            }
+                        ),
+                        utc_now(),
+                    ),
+                )
+        except sqlite3.Error:
+            # Telemetry must not change the stage's correctness or activation result.
+            return
+
     def run_once(self) -> RunClaim | None:
         claim = self.repository.claim_next(
             self.owner, supported_steps=tuple(self.handlers)
@@ -643,12 +737,25 @@ class PipelineWorker:
         if claim is None:
             return None
         attempt = self.repository.begin_step(claim)
+        measurement = StageMeasurement.start()
         try:
             outcome = self._run_handler_with_heartbeat(claim)
         except StepFailure as failure:
             self._fail_if_owned(claim, attempt, failure)
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="failed",
+            )
             return claim
         except LeaseLost:
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="cancelled",
+            )
             return claim
         except Exception as exc:
             self._fail_if_owned(
@@ -656,15 +763,42 @@ class PipelineWorker:
                 attempt,
                 PermanentStepFailure(f"Unhandled {type(exc).__name__}: {exc}"),
             )
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="failed",
+            )
             return claim
         try:
-            self.repository.complete_step(claim, attempt, outcome)
+            target = self.repository.complete_step(claim, attempt, outcome)
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="cancelled" if target == "cancelled" else "completed",
+                manifest=outcome.artifact_manifest,
+            )
         except LeaseLost:
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="cancelled",
+                manifest=outcome.artifact_manifest,
+            )
             return claim
         except Exception as exc:
             self._fail_if_owned(
                 claim,
                 attempt,
                 PermanentStepFailure(f"Checkpoint persistence failed: {exc}"),
+            )
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="failed",
+                manifest=outcome.artifact_manifest,
             )
         return claim

@@ -5,6 +5,11 @@ import json
 from collections import Counter
 from pathlib import Path
 
+import pytest
+from verified_rag.benchmark_manifest import (
+    load_benchmark_manifest,
+    validate_benchmark_manifest,
+)
 from verified_rag.parser_gold import (
     load_parser_gold,
     validate_parser_gold_sources,
@@ -23,6 +28,12 @@ GOLD = CORPUS / "human-gold-v2.json"
 MANIFEST = CORPUS / "human-gold-v2.manifest.json"
 ADJUDICATION = (
     CORPUS / "adjudication" / "gold-reconciliation-human-v2.xlsx"
+)
+DEVELOPMENT_MANIFEST = (
+    REPOSITORY
+    / "docs"
+    / "evaluation-manifests"
+    / "m3-5-development-v1.json"
 )
 
 
@@ -66,6 +77,26 @@ def test_promoted_human_gold_uses_adjudicated_taxonomy_and_decisions() -> None:
         for item in items
         for decision in item.provenance.human_decisions
     )
+
+
+def test_development_manifest_is_frozen_and_cannot_be_reused_as_promotion() -> None:
+    development = load_benchmark_manifest(DEVELOPMENT_MANIFEST)
+    validation = validate_benchmark_manifest(development, CORPUS)
+
+    assert validation["split"] == "development"
+    assert validation["paper_count"] == 5
+    promotion = development.model_copy(
+        update={
+            "benchmark_id": "invalid-overlapping-promotion",
+            "split": "promotion",
+        }
+    )
+    with pytest.raises(ValueError, match="overlaps development"):
+        validate_benchmark_manifest(
+            promotion,
+            CORPUS,
+            development_manifest=development,
+        )
 
 
 def _sha256(path: Path) -> str:

@@ -489,14 +489,20 @@ signals; GROBID must not become the sole detector for specialist content.
 
 ## ADR-028 — Table fusion is cell-aware and value preserving
 
-**Decision:** The versioned `table-cell-v2` reconciler validates both candidate
+**Decision:** The versioned `table-cell-v3` reconciler validates both candidate
 grids for cell collisions, coverage, dimensions, headers, captions and coordinates.
 It compares aligned cells as well as normalized text and signed numeric multisets.
-The `cell-aware-fusion-v3` selector may use the specialist payload for a material
+The `review-aware-fusion-v4` selector may use the specialist payload for a material
 whole-table disagreement only when the specialist grid is valid, has higher
 structural quality, and preserves the structure-side numeric evidence. A signed
 numeric disagreement is treated as material; the specialist cannot win merely by
 having more cells.
+
+The omission veto distinguishes hard evidence loss from soft parser artifacts.
+Signed numeric loss and material row/header-key loss remain hard fallbacks.
+Structure-only fragments, footnote-like cells, or incomplete semantic recall can
+permit a higher-quality specialist payload only when the hard evidence checks
+pass; every such decision is routed to the parser-object review queue.
 
 A narrowly scoped pre-reconciliation repair may split a dense metric header and
 matching numeric body tails that Docling collapsed into one column. At least two
@@ -550,3 +556,97 @@ formula model must be stored as another versioned component. Strict
 exact-content accuracy remains independently reported beside graded diagnostic
 similarity. Any new canonical content still requires original-page anchoring and
 human-gold evaluation on a clean run.
+
+## ADR-031 — Parser uncertainty is quarantined, not credited as accuracy
+
+**Decision:** Strict parser metrics retain their existing definitions. A detected
+object is not made correct merely because it enters review. Separately,
+`review-aware-quality-v1` reports error-capture recall, review precision, unsafe
+escape rate, reviewer burden, usable-ingestion coverage, and post-review
+accuracy. Parser conflicts and soft omission risks create immutable
+`parser_review_items` with evidence, severity, and an append-only decision
+event. Activation admits only verified/qualified claims; pending parser objects
+remain non-authoritative candidates.
+
+**Why:** A useful ingestion system may safely quarantine its residual errors,
+but combining “correct” and “needs review” into one accuracy number would hide
+quality regressions. Keeping strict and operational metrics side by side
+measures both parser quality and workflow safety.
+
+## ADR-032 — Docling work is segmented, resumable, and hardware-audited
+
+**Decision:** Routed Docling pages are divided into bounded contiguous segments.
+Every segment has a source- and policy-bound SQLite checkpoint plus an atomically
+written checksum-verified artifact. Interrupted runs retry only incomplete or
+invalid segments. Runs support pause/resume at safe worker checkpoints and
+expired leases remain automatically recoverable within the retry budget.
+
+Docling has `auto`, `cpu`, and `cuda` execution profiles with explicit CPU
+fallback telemetry. Acceleration is a compute choice, not a semantic policy:
+CPU and accelerated benchmark reports must have identical canonical-selection
+hashes under `hardware-canonical-parity-v1`.
+
+Windows dependency profiles are explicit and mutually exclusive. `layout` uses
+the checksum-locked PyTorch CPU index, while `layout-cuda` uses the
+checksum-locked CUDA 12.6 index; this prevents GPU packages from becoming an
+implicit multi-gigabyte requirement for CPU-only machines. CUDA does not imply
+FlashAttention2: that optimization is enabled only when its optional package is
+installed and the selected GPU has a compatible compute capability.
+
+**Why:** Long specialist parses are the most expensive and failure-prone stage.
+Page segmentation bounds lost work and makes sudden shutdowns recoverable.
+Hardware parity prevents nondeterministic acceleration from silently changing
+the evidence selected for downstream verification.
+
+## ADR-033 — Promotion is a multidimensional operational gate
+
+**Decision:** `parser_milestone_benchmark_v1` combines strict parser quality,
+review routing, reliability, CPU/GPU parity, and compute measurements. Promotion
+requires at least 90% strict precision, recall, and F1; at least 95% capture of
+remaining errors; no more than 1% unsafe escape among auto-accepted objects; at
+least 95% usable-ingestion coverage; no more than 20% review burden; passing
+pause/resume, crash-recovery, and checkpoint-integrity checks; and canonical
+hardware parity.
+
+**Why:** A parser can be accurate but operationally fragile, or resilient while
+silently leaking bad objects. One promotion report makes those tradeoffs
+visible without allowing any operational metric to overwrite strict accuracy.
+
+## ADR-030 — Reuse is policy-bound and feedback is evaluation input
+
+**Decision:** Cross-run extraction and verification reuse requires both an
+immutable source/request digest and a fingerprint of the effective model,
+prompt, schema, chunking, routing, reconciliation, evidence, and numeric
+policies. A changed input or policy produces a different cache key. An explicit
+retry removes the failed verification requests from both checkpoints and the
+global cache.
+
+Every production stage writes best-effort telemetry for wall and CPU time, peak
+memory, I/O, routed pages, artifact sizes, status, and policy identity. Local
+history may improve ETA and advisory routing-cost profiles; it cannot reduce
+hard page, memory, timeout, or output limits.
+
+Activation materializes typed retrieval records rather than relying on one
+model summary: verified/qualified claims, table cells with headers, study
+attributes, and a deterministic verified summary retain evidence provenance.
+The navigation summary remains explicitly unverified and lower-ranked.
+Activation schedules an index refresh and retains parsed-reference matches as
+auditable citation candidates.
+
+Human answer feedback and approved correction/pattern events become versioned
+evaluation-fixture candidates. Acceptance places them in future evaluation
+snapshots; it never mutates extraction, verification, retrieval, or prompt
+policy directly. The development benchmark is checksum-frozen and explicitly
+labelled. Promotion validation requires a separately frozen manifest whose
+source checksums do not overlap development.
+
+**Why:** Reusing computation is valuable only when it cannot carry stale
+semantics across a policy change. Likewise, feedback is valuable only when a
+single judgment cannot silently become production authority. Typed retrieval
+records use already-verified evidence more completely and make ranking
+differences inspectable.
+
+**Later compatibility:** A scheduler may consume the refresh queue, and accepted
+fixtures may be exported to broader evaluation suites. A learned routing or
+ranking policy must preserve telemetry provenance, pass the disjoint unseen
+promotion set, and create a new policy fingerprint.

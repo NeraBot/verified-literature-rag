@@ -11,7 +11,7 @@ NUMBER_PATTERN = re.compile(
     r"(?P<operator><=|>=|<|>|≤|≥|=|≈|~)?\s*"
     r"(?P<number>[+\-−]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+)"
     r"(?:[eE][+\-−]?\d+)?)"
-    r"(?:\s*[×x]\s*10\s*\^\s*(?P<power>[+\-−]?\d+))?"
+    r"(?:\s*[×x]\s*10\s*(?:\^|\*\*)?\s*(?P<power>[+\-−]?\d+))?"
     r"\s*(?P<percent>%|percent\b)?",
     flags=re.IGNORECASE,
 )
@@ -37,7 +37,7 @@ class NumericValidationReport:
 
     @property
     def passed(self) -> bool:
-        return self.status != "missing"
+        return self.status != "missing" and self.unit_found is not False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -48,7 +48,7 @@ class NumericValidationReport:
             "normalized_match_count": self.normalized_match_count,
             "unit": self.unit,
             "unit_found": self.unit_found,
-            "policy_version": "numeric-local-v1",
+            "policy_version": "numeric-local-v2",
         }
 
 
@@ -175,7 +175,7 @@ def verify_numeric_value(
 
     normalized_unit = (unit or "").strip().casefold()
     unit_found = None if not normalized_unit else normalized_unit in folded_text
-    if missing:
+    if missing or unit_found is False:
         status: Literal["not_applicable", "exact", "normalized_equivalent", "missing"] = (
             "missing"
         )

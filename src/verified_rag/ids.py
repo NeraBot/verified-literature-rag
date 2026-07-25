@@ -33,6 +33,14 @@ PREFIXES = {
     "region_extraction": "rx",
     "reconciliation": "rc",
     "equivalence": "eq",
+    "telemetry": "tm",
+    "retrieval_record": "rr",
+    "retrieval_refresh": "rrf",
+    "citation_candidate": "cc",
+    "answer_feedback": "af",
+    "fixture_candidate": "fc",
+    "parser_review": "prv",
+    "checkpoint": "ck",
 }
 
 

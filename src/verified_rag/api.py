@@ -24,10 +24,16 @@ from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
 from verified_rag.goldens import Phase1GoldenHarness
+from verified_rag.feedback import FeedbackError, HumanFeedbackService
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
-from verified_rag.pdf_rendering import PdfRenderError, render_pdf_page_isolated
+from verified_rag.pdf_rendering import (
+    PdfRenderError,
+    render_pdf_page_isolated,
+    render_source_region_isolated,
+)
+from verified_rag.parser_review import ParserReviewError, ParserReviewService
 from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.retrieval import (
     CorpusCoverageService,
@@ -103,6 +109,7 @@ def create_app(
         app.state.lookup = LookupService(database)
         app.state.ask = AskService(database, resolved_settings, answer_provider)
         app.state.review = ManualReviewService(database, resolved_settings)
+        app.state.parser_review = ParserReviewService(database)
         app.state.retrieval = CorpusRetrievalService(
             database,
             resolved_settings,
@@ -114,6 +121,7 @@ def create_app(
             relevance_provider or OpenAICompatibleRelevanceProvider(resolved_settings),
         )
         app.state.goldens = Phase1GoldenHarness(database)
+        app.state.feedback = HumanFeedbackService(database)
         yield
 
     app = FastAPI(title="Verified Literature RAG", version="0.1.0", lifespan=lifespan)
@@ -146,6 +154,24 @@ def create_app(
         return JSONResponse(
             status_code=exc.http_status,
             content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(ParserReviewError)
+    async def handle_parser_review_error(
+        _request: Request, exc: ParserReviewError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
+        )
+
+    @app.exception_handler(FeedbackError)
+    async def handle_feedback_error(
+        _request: Request, exc: FeedbackError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=409,
+            content={"detail": {"code": "feedback_rejected", "message": str(exc)}},
         )
 
     @app.exception_handler(CorpusIndexError)
@@ -522,8 +548,102 @@ def create_app(
             "can_resume": response_status == "cancelled",
         }
 
+    @app.post("/api/runs/{run_id}/pause")
+    def pause_run(request: Request, run_id: str) -> dict[str, object]:
+        now = utc_now()
+        with request.app.state.database.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                run = connection.execute(
+                    """
+                    SELECT status, current_step, pause_requested
+                    FROM pipeline_runs WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if run is None:
+                    raise HTTPException(status_code=404, detail="Run not found")
+                if run["status"] in {
+                    "active",
+                    "completed",
+                    "failed",
+                    "cancelled",
+                }:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"A {run['status']} run cannot be paused.",
+                    )
+                if run["status"] == "paused" or run["pause_requested"]:
+                    connection.rollback()
+                    return {
+                        "run_id": run_id,
+                        "status": "paused"
+                        if run["status"] == "paused"
+                        else "pause_requested",
+                        "current_step": run["current_step"],
+                    }
+                if run["status"] == "running":
+                    target = "running"
+                    response_status = "pause_requested"
+                    event_type = "pause_requested"
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs
+                        SET pause_requested = 1, updated_at = ?
+                        WHERE run_id = ? AND status = 'running'
+                        """,
+                        (now, run_id),
+                    )
+                else:
+                    target = "paused"
+                    response_status = "paused"
+                    event_type = "paused"
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs
+                        SET status = 'paused', pause_requested = 1,
+                            updated_at = ?, lease_owner = NULL,
+                            lease_expires_at = NULL
+                        WHERE run_id = ?
+                        """,
+                        (now, run_id),
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO pipeline_run_events (
+                      event_id, run_id, event_type, from_status, to_status,
+                      details_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("event"),
+                        run_id,
+                        event_type,
+                        run["status"],
+                        target,
+                        json.dumps({"step": run["current_step"]}),
+                        now,
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                if connection.in_transaction:
+                    connection.rollback()
+                raise
+        return {
+            "run_id": run_id,
+            "status": response_status,
+            "current_step": run["current_step"],
+            "message": (
+                "The run will pause at the next durable checkpoint."
+                if response_status == "pause_requested"
+                else "The run is paused before its next stage."
+            ),
+            "can_resume": True,
+        }
+
     @app.post("/api/runs/{run_id}/resume")
-    def resume_cancelled_run(request: Request, run_id: str) -> dict[str, object]:
+    def resume_run(request: Request, run_id: str) -> dict[str, object]:
         now = utc_now()
         with request.app.state.database.connection() as connection, connection:
             run = connection.execute(
@@ -532,14 +652,22 @@ def create_app(
             ).fetchone()
             if run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
-            if run["status"] != "cancelled" or not run["current_step"]:
+            if run["status"] not in {
+                "cancelled",
+                "paused",
+                "recovery_required",
+            } or not run["current_step"]:
                 raise HTTPException(
                     status_code=409,
-                    detail="Only a cancelled run with a remaining stage can be resumed.",
+                    detail=(
+                        "Only a cancelled, paused, or recovery-required run "
+                        "with a remaining stage can be resumed."
+                    ),
                 )
             connection.execute(
                 """
-                UPDATE pipeline_runs SET status = 'queued', cancel_requested = 0,
+                UPDATE pipeline_runs SET status = 'queued',
+                  cancel_requested = 0, pause_requested = 0,
                   updated_at = ?, finished_at = NULL, error_code = NULL,
                   error_message = NULL
                 WHERE run_id = ?
@@ -551,11 +679,12 @@ def create_app(
                 INSERT INTO pipeline_run_events (
                   event_id, run_id, event_type, from_status, to_status,
                   details_json, created_at
-                ) VALUES (?, ?, 'requeued', 'cancelled', 'queued', ?, ?)
+                ) VALUES (?, ?, 'requeued', ?, 'queued', ?, ?)
                 """,
                 (
                     new_id("event"),
                     run_id,
+                    run["status"],
                     json.dumps({"step": run["current_step"]}),
                     now,
                 ),
@@ -565,6 +694,52 @@ def create_app(
             "status": "queued",
             "current_step": run["current_step"],
         }
+
+    @app.get("/api/parser-review")
+    def list_parser_review(
+        request: Request,
+        status: str = Query(default="pending"),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> dict[str, object]:
+        items = request.app.state.parser_review.list_items(
+            status=status, limit=limit
+        )
+        return {"items": items, "count": len(items)}
+
+    @app.get("/api/parser-review/summary")
+    def parser_review_summary(
+        request: Request, run_id: str | None = Query(default=None)
+    ) -> dict[str, object]:
+        return request.app.state.parser_review.summary(run_id=run_id)
+
+    @app.post("/api/parser-review/{review_item_id}/decision")
+    def decide_parser_review(
+        request: Request,
+        review_item_id: str,
+        decision: str = Form(...),
+        reviewer: str = Form(default="local_user"),
+        value_json: str = Form(default="{}"),
+    ) -> dict[str, object]:
+        if decision not in {"accepted", "edited", "rejected", "resolved"}:
+            raise HTTPException(
+                status_code=422, detail="Unsupported parser review decision."
+            )
+        try:
+            value = json.loads(value_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(
+                status_code=422, detail="value_json must be valid JSON."
+            ) from exc
+        if not isinstance(value, dict):
+            raise HTTPException(
+                status_code=422, detail="value_json must be a JSON object."
+            )
+        return request.app.state.parser_review.decide(
+            review_item_id,
+            decision=decision,
+            reviewer=reviewer,
+            value=value,
+        )
 
     @app.post("/api/runs/{run_id}/exclude-failed")
     def exclude_failed(
@@ -760,6 +935,24 @@ def create_app(
         except PaperNotFound:
             raise HTTPException(status_code=404, detail="Active evidence not found")
 
+    @app.get("/api/source-regions/{source_region_id}/image")
+    def source_region_image(
+        request: Request, source_region_id: str
+    ) -> Response:
+        try:
+            image = render_source_region_isolated(
+                request.app.state.database,
+                source_region_id,
+                request.app.state.settings,
+            )
+        except PdfRenderError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=image,
+            media_type="image/png",
+            headers={"Cache-Control": "private, max-age=300"},
+        )
+
     @app.get("/api/retrieval/preview")
     def retrieval_preview(
         request: Request,
@@ -842,6 +1035,61 @@ def create_app(
             return request.app.state.ask.query_detail(query_run_id)
         except KeyError:
             raise HTTPException(status_code=404, detail="Query run not found")
+
+    @app.post(
+        "/api/query-runs/{query_run_id}/claims/{answer_claim_key}/feedback"
+    )
+    def submit_answer_claim_feedback(
+        request: Request,
+        query_run_id: str,
+        answer_claim_key: str,
+        verdict: str = Form(...),
+        reason: str | None = Form(default=None),
+        labels_version: str = Form(default="human-feedback-v1"),
+    ) -> dict[str, object]:
+        if verdict not in {
+            "supported",
+            "partially_supported",
+            "unsupported",
+        }:
+            raise HTTPException(status_code=422, detail="Invalid feedback verdict")
+        return request.app.state.feedback.submit_answer_claim(
+            query_run_id=query_run_id,
+            answer_claim_key=answer_claim_key,
+            verdict=verdict,
+            reason=reason,
+            labels_version=labels_version,
+        )
+
+    @app.post("/api/evaluation-fixtures/materialize")
+    def materialize_feedback_fixtures(
+        request: Request,
+        labels_version: str = Form(default="human-feedback-v1"),
+    ) -> dict[str, object]:
+        return request.app.state.feedback.materialize_candidates(
+            labels_version=labels_version
+        )
+
+    @app.get("/api/evaluation-fixtures")
+    def list_feedback_fixtures(
+        request: Request, status: str = Query(default="candidate")
+    ) -> dict[str, object]:
+        if status not in {"candidate", "accepted", "rejected", "exported"}:
+            raise HTTPException(status_code=422, detail="Invalid fixture status")
+        fixtures = request.app.state.feedback.list_candidates(status=status)
+        return {"status": status, "count": len(fixtures), "fixtures": fixtures}
+
+    @app.post("/api/evaluation-fixtures/{fixture_candidate_id}")
+    def decide_feedback_fixture(
+        request: Request,
+        fixture_candidate_id: str,
+        status: str = Form(...),
+    ) -> dict[str, object]:
+        if status not in {"accepted", "rejected"}:
+            raise HTTPException(status_code=422, detail="Invalid fixture decision")
+        return request.app.state.feedback.decide_candidate(
+            fixture_candidate_id, status=status
+        )
 
     @app.post("/api/evaluations/phase1")
     def run_phase1_goldens(request: Request) -> dict[str, object]:

@@ -19,6 +19,11 @@ from verified_rag.extraction import (
 )
 from verified_rag.ids import new_id
 from verified_rag.numeric_validation import verify_numeric_value
+from verified_rag.policy import (
+    sha256_json,
+    stage_cache_key,
+    stage_policy_fingerprint,
+)
 from verified_rag.providers import ProviderPolicyError, model_endpoint
 from verified_rag.worker import (
     PermanentStepFailure,
@@ -47,6 +52,8 @@ VERIFICATION_RUBRIC = (
     "with the labels: never choose contradicted or "
     "insufficient_evidence while saying the target is directly stated, quoted, or fully supported."
 )
+VERIFICATION_CHECKPOINT_POLICY = "checkpoint-fingerprint-v1"
+VERIFICATION_EVIDENCE_POLICY = "deterministic-evidence-v2"
 
 
 _VERIFICATION_CONTEXT_MAX_CHARS = 12_000
@@ -242,6 +249,18 @@ def requeue_failed_verification(database: Database, run_id: str) -> dict[str, ob
                 WHERE run_id = ?
                 """,
                 (now, run_id),
+            )
+            connection.execute(
+                """
+                DELETE FROM stage_result_cache
+                WHERE stage_name = 'I3_verify'
+                  AND source_digest IN (
+                    SELECT request_digest
+                    FROM verification_batch_checkpoints
+                    WHERE run_id = ? AND request_digest IS NOT NULL
+                  )
+                """,
+                (run_id,),
             )
             connection.execute(
                 "DELETE FROM verification_batch_checkpoints WHERE run_id = ?",
@@ -556,6 +575,26 @@ class I3VerifyHandler:
                 """,
                 (extraction["extraction_id"],),
             ).fetchall()
+            policy_fingerprint = stage_policy_fingerprint(
+                connection,
+                self.settings,
+                config_version=claim.config_version,
+                stage_name="I3_verify",
+                policy_versions={
+                    "checkpoint": VERIFICATION_CHECKPOINT_POLICY,
+                    "document_boundary_sha256": hashlib.sha256(
+                        DOCUMENT_BOUNDARY.encode("utf-8")
+                    ).hexdigest(),
+                    "evidence": VERIFICATION_EVIDENCE_POLICY,
+                    "numeric": "numeric-local-v2",
+                    "rubric_sha256": hashlib.sha256(
+                        VERIFICATION_RUBRIC.encode("utf-8")
+                    ).hexdigest(),
+                    "schema_sha256": sha256_json(
+                        BatchVerificationPayload.model_json_schema()
+                    ),
+                },
+            )
             writes: list[VerificationWrite] = []
             batch_method = getattr(self.provider, "verify_batch", None)
             deferred = (
@@ -631,11 +670,28 @@ class I3VerifyHandler:
                     batch_key = hashlib.sha256(
                         canonical_json(target_ids).encode("utf-8")
                     ).hexdigest()
-                    batch_specs.append((batch_key, positions, requests, target_ids))
-                self._prepare_batch_checkpoints(claim.run_id, batch_specs)
-                for ordinal, (batch_key, positions, requests, _target_ids) in enumerate(
-                    batch_specs
-                ):
+                    request_digest = sha256_json(requests)
+                    batch_specs.append(
+                        (
+                            batch_key,
+                            positions,
+                            requests,
+                            target_ids,
+                            request_digest,
+                        )
+                    )
+                self._prepare_batch_checkpoints(
+                    claim.run_id,
+                    batch_specs,
+                    policy_fingerprint=policy_fingerprint,
+                )
+                for ordinal, (
+                    batch_key,
+                    positions,
+                    requests,
+                    _target_ids,
+                    request_digest,
+                ) in enumerate(batch_specs):
                     decisions = self._load_completed_batch(claim.run_id, batch_key)
                     if decisions is None:
                         if self._cancel_requested(claim.run_id):
@@ -644,12 +700,30 @@ class I3VerifyHandler:
                             )
                         self._mark_batch_running(claim.run_id, batch_key)
                         try:
-                            decisions = batch_method(requests)
+                            cache_key = stage_cache_key(
+                                stage_name="I3_verify",
+                                source_digest=request_digest,
+                                policy_fingerprint=policy_fingerprint,
+                            )
+                            decisions = self._load_cached_decisions(
+                                cache_key=cache_key,
+                                request_digest=request_digest,
+                                policy_fingerprint=policy_fingerprint,
+                                expected_count=len(positions),
+                            )
+                            if decisions is None:
+                                decisions = batch_method(requests)
                             if len(decisions) != len(positions):
                                 raise VerificationRejected(
                                     "Verification provider returned an incomplete decision batch."
                                 )
                             self._complete_batch(claim.run_id, batch_key, decisions)
+                            self._cache_decisions(
+                                cache_key=cache_key,
+                                request_digest=request_digest,
+                                policy_fingerprint=policy_fingerprint,
+                                decisions=decisions,
+                            )
                         except Exception as exc:
                             self._fail_batch(claim.run_id, batch_key, exc)
                             raise
@@ -734,6 +808,7 @@ class I3VerifyHandler:
                     write.verdict == "qualified" for write in writes
                 ),
                 "failed_count": 0,
+                "policy_fingerprint": policy_fingerprint,
             },
             persist=persist,
         )
@@ -741,16 +816,23 @@ class I3VerifyHandler:
     def _prepare_batch_checkpoints(
         self,
         run_id: str,
-        batch_specs: list[tuple[str, list[int], list[dict[str, object]], list[str]]],
+        batch_specs: list[tuple],
+        *,
+        policy_fingerprint: str | None = None,
     ) -> None:
         now = utc_now()
+        effective_policy = policy_fingerprint or ("0" * 64)
         with self.database.connection() as connection, connection:
-            for ordinal, (batch_key, _positions, _requests, target_ids) in enumerate(
-                batch_specs
-            ):
+            for ordinal, spec in enumerate(batch_specs):
+                batch_key, _positions, requests, target_ids = spec[:4]
+                request_digest = (
+                    str(spec[4]) if len(spec) > 4 else sha256_json(requests)
+                )
                 existing = connection.execute(
                     """
-                    SELECT batch_key, target_ids_json FROM verification_batch_checkpoints
+                    SELECT batch_key, target_ids_json, request_digest,
+                           policy_fingerprint
+                    FROM verification_batch_checkpoints
                     WHERE run_id = ? AND batch_key = ?
                     """,
                     (run_id, batch_key),
@@ -760,6 +842,14 @@ class I3VerifyHandler:
                     if existing["target_ids_json"] != encoded_targets:
                         raise VerificationRejected(
                             "Verification targets changed after checkpoint creation."
+                        )
+                    if (
+                        existing["request_digest"] != request_digest
+                        or existing["policy_fingerprint"] != effective_policy
+                    ):
+                        raise VerificationRejected(
+                            "The verification request, model, prompt, schema, or policy "
+                            "changed after checkpoint creation."
                         )
                     continue
                 ordinal_owner = connection.execute(
@@ -777,11 +867,97 @@ class I3VerifyHandler:
                     """
                     INSERT INTO verification_batch_checkpoints (
                       run_id, batch_key, ordinal, target_ids_json, status,
-                      attempt_count, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                      attempt_count, created_at, updated_at, request_digest,
+                      policy_fingerprint
+                    ) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     """,
-                    (run_id, batch_key, ordinal, encoded_targets, now, now),
+                    (
+                        run_id,
+                        batch_key,
+                        ordinal,
+                        encoded_targets,
+                        now,
+                        now,
+                        request_digest,
+                        effective_policy,
+                    ),
                 )
+
+    def _load_cached_decisions(
+        self,
+        *,
+        cache_key: str,
+        request_digest: str,
+        policy_fingerprint: str,
+        expected_count: int,
+    ) -> list[VerificationDecision] | None:
+        with self.database.connection() as connection, connection:
+            row = connection.execute(
+                """
+                SELECT payload_json FROM stage_result_cache
+                WHERE cache_key = ? AND stage_name = 'I3_verify'
+                  AND source_digest = ? AND policy_fingerprint = ?
+                """,
+                (cache_key, request_digest, policy_fingerprint),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                values = json.loads(row["payload_json"])
+                decisions = [
+                    VerificationDecision.model_validate(value)
+                    for value in values
+                ]
+                if len(decisions) != expected_count:
+                    raise ValueError("cached decision count changed")
+            except (TypeError, ValueError):
+                connection.execute(
+                    "DELETE FROM stage_result_cache WHERE cache_key = ?",
+                    (cache_key,),
+                )
+                return None
+            connection.execute(
+                """
+                UPDATE stage_result_cache
+                SET hit_count = hit_count + 1, last_used_at = ?
+                WHERE cache_key = ?
+                """,
+                (utc_now(), cache_key),
+            )
+            return decisions
+
+    def _cache_decisions(
+        self,
+        *,
+        cache_key: str,
+        request_digest: str,
+        policy_fingerprint: str,
+        decisions: list[VerificationDecision],
+    ) -> None:
+        now = utc_now()
+        payload = canonical_json(
+            [decision.model_dump(mode="json") for decision in decisions]
+        )
+        with self.database.connection() as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO stage_result_cache (
+                  cache_key, stage_name, source_digest, policy_fingerprint,
+                  payload_json, hit_count, created_at, last_used_at
+                ) VALUES (?, 'I3_verify', ?, ?, ?, 0, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                  payload_json = excluded.payload_json,
+                  last_used_at = excluded.last_used_at
+                """,
+                (
+                    cache_key,
+                    request_digest,
+                    policy_fingerprint,
+                    payload,
+                    now,
+                    now,
+                ),
+            )
 
     def _load_completed_batch(
         self, run_id: str, batch_key: str

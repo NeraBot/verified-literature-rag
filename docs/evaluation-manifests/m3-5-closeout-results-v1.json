@@ -1,0 +1,96 @@
+{
+  "protocol": "parser_closeout_evidence_manifest_v1",
+  "milestone": "m3.5-and-post-m3.5",
+  "status": "development_validated_pending_unseen_human_gold",
+  "frozen_at": "2026-07-25",
+  "development_gold": {
+    "file": "data/evaluations/source-papers/five-paper/human-gold-v2.json",
+    "sha256": "f683226171151d769d659ccc67ba697b1258c2d2d4745e87aaedd89832f72d1d",
+    "object_count": 182
+  },
+  "b4": {
+    "gold_object_count": 135,
+    "cpu_clean_run_id": "er-d2886305-dabc-4dea-8d78-6075ac54d722",
+    "hybrid_clean_run_id": "er-a51fe4dc-cb22-4dc1-aa8c-89981e86d304",
+    "cpu_final_replay": {
+      "run_id": "er-42e0062e-3f9e-4f83-a2c6-27842cd74f76",
+      "report_sha256": "947b4d4c9bd224f8d32fd7cadbfa400b32c5fe2b296240e6d5c3942e802db845",
+      "score_sha256": "967d3d1343277d1e16ca319f868be6064ed88eab2b7b8b9374ef5e90a0d59b9f"
+    },
+    "hybrid_final_replay": {
+      "run_id": "er-e53df60a-7e7c-4299-925e-67f4e301ad1d",
+      "report_sha256": "d2392ec137aa541f45163ceca45b14659dc1a8eee5deac460df8491af5a24332",
+      "score_sha256": "6c921079f75c23658e47ac79dbe0901a912e0b7f671befbbb20fe57e27fb53e7"
+    },
+    "hardware_parity": {
+      "protocol": "hardware-canonical-parity-v2",
+      "passed": true,
+      "matched_cases": 4,
+      "total_cases": 4
+    },
+    "strict_metrics": {
+      "precision": 0.984962,
+      "recall": 0.97037,
+      "f1": 0.977612,
+      "page_accuracy": 0.990338,
+      "exact_content_accuracy": 0.296296,
+      "coordinate_accuracy": 0.918519,
+      "tp": 131,
+      "fp": 2,
+      "fn": 4
+    },
+    "compute": {
+      "cpu_clean_wall_seconds": 3871.82,
+      "hybrid_clean_wall_seconds": 2871.61,
+      "hybrid_speedup_percent": 25.83
+    }
+  },
+  "five_paper": {
+    "profile": "accelerated-hybrid-8g-v1",
+    "run_id": "er-5970b952-ce5f-45ce-b87f-36e440cdd127",
+    "report_sha256": "811fba0414ae761d3d93d914f1261164898d550c1884fbcd512dd7df24b3acf8",
+    "score_sha256": "a8397c01ca96363d6e802451b086e920ba46dab60cfac751c1de57b343752ebb",
+    "review_outcomes_sha256": "34e17818d3b0a215ef05eb521472d68f179cac7456f077bf41c385f420eca839",
+    "milestone_report_sha256": "02306de8c844d1985c01bcc14a53e4b9044ae00fc37496793f47ec52be9a5cba",
+    "completed_cases": 5,
+    "failed_cases": 0,
+    "degraded_cases": 0,
+    "strict_metrics": {
+      "precision": 0.971591,
+      "recall": 0.93956,
+      "f1": 0.955307,
+      "page_accuracy": 0.990079,
+      "exact_content_accuracy": 0.39011,
+      "coordinate_accuracy": 0.895604,
+      "tp": 171,
+      "fp": 5,
+      "fn": 11
+    },
+    "operational_metrics": {
+      "review_capture_recall": 0.5,
+      "review_burden": 0.149733,
+      "review_precision": 0.285714,
+      "unsafe_escape_rate": 0.050314,
+      "usable_ingestion_coverage": 0.957219,
+      "promotion_gates_passed": false
+    },
+    "compute": {
+      "routed_pages": 55,
+      "wall_seconds": 8689.082304,
+      "peak_memory_bytes": 8405323776,
+      "memory_ceiling_bytes": 8589934592
+    }
+  },
+  "reliability": {
+    "manifest": "m3-5-reliability-v1.json",
+    "passed": true,
+    "focused_tests_passed": 8
+  },
+  "unseen_gate": {
+    "source_manifest": "m3-5-unseen-source-v1.json",
+    "development_overlap_count": 0,
+    "annotation_workbook": "outputs/m3-5-unseen-human-annotation-v1/verified-literature-rag-unseen-human-gold-v1.xlsx",
+    "annotation_workbook_sha256": "5c76d54b8605884856b37b3685242dc66275fd9e11d98001c8b7213835c43746",
+    "status": "pending_human_annotation"
+  }
+}

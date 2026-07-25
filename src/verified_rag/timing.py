@@ -38,23 +38,19 @@ def _historical_rates(
     rates = {step: [] for step in INGESTION_STEPS}
     rows = connection.execute(
         """
-        SELECT ps.step_name, ps.started_at, ps.finished_at, dv.page_count
-        FROM pipeline_steps ps
-        JOIN pipeline_runs r ON r.run_id = ps.run_id
+        SELECT st.step_name, st.wall_seconds, dv.page_count
+        FROM stage_telemetry st
+        JOIN pipeline_runs r ON r.run_id = st.run_id
         JOIN document_versions dv ON dv.document_version_id = r.document_version_id
-        WHERE ps.status = 'completed' AND ps.started_at IS NOT NULL
-          AND ps.finished_at IS NOT NULL AND dv.page_count > 0
-          AND r.run_kind IN ('ingestion','re_extraction') AND ps.run_id <> ?
-          AND ps.step_name IN ('I1_parse','I2_extract','I3_verify','I6_activate')
+        WHERE st.status = 'completed' AND st.wall_seconds > 0
+          AND dv.page_count > 0
+          AND r.run_kind IN ('ingestion','re_extraction') AND st.run_id <> ?
+          AND st.step_name IN ('I1_parse','I2_extract','I3_verify','I6_activate')
         """,
         (exclude_run_id,),
     ).fetchall()
     for row in rows:
-        started = _parse_timestamp(row["started_at"])
-        finished = _parse_timestamp(row["finished_at"])
-        if started is None or finished is None:
-            continue
-        duration = (finished - started).total_seconds()
+        duration = float(row["wall_seconds"])
         if duration > 0:
             rates[row["step_name"]].append(duration / int(row["page_count"]))
     return rates

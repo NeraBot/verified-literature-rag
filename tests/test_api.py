@@ -18,7 +18,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 10}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 12}
     assert retrieval_health.status_code == 200
     assert retrieval_health.json()["configured"] is False
     assert retrieval_health.json()["last_evaluation"] is None
@@ -147,6 +147,28 @@ def test_queued_ingestion_can_be_cancelled_and_resumed(settings: Settings) -> No
     assert resumed.status_code == 200
     assert resumed.json()["status"] == "queued"
     assert resumed.json()["current_step"] == "I1_parse"
+
+
+def test_queued_ingestion_can_be_paused_and_resumed(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        uploaded = client.post(
+            "/api/uploads",
+            files={
+                "file": ("paper.pdf", make_pdf(marker="pause api"), "application/pdf")
+            },
+            data={"title": "Pausable paper"},
+        ).json()
+        paused = client.post(f"/api/runs/{uploaded['run_id']}/pause")
+        detail = client.get(f"/api/runs/{uploaded['run_id']}")
+        resumed = client.post(f"/api/runs/{uploaded['run_id']}/resume")
+
+    assert paused.status_code == 200
+    assert paused.json()["status"] == "paused"
+    assert paused.json()["can_resume"] is True
+    assert detail.json()["run"]["status"] == "paused"
+    assert detail.json()["events"][-1]["event_type"] == "paused"
+    assert resumed.status_code == 200
+    assert resumed.json()["status"] == "queued"
 
 
 def test_failed_run_exposes_plain_language_help(settings: Settings) -> None:

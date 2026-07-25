@@ -19,18 +19,27 @@ a durable ingestion run. The single worker then executes:
    separately labelled and unverified;
 3. `I3_verify`: deterministic quote/source-anchor checks plus contextual model
    verification of faithfulness, qualifications, and hedges; and
-4. `I6_activate`: checksum a rebuildable run index and atomically expose only
-   the verified extraction in SQLite.
+4. `I6_activate`: checksum a rebuildable run index, create provenance-bearing
+   verified retrieval records, schedule corpus refresh, and atomically expose
+   only the verified extraction in SQLite.
+
+Reusable extraction and verification results are keyed by source and complete
+runtime-policy fingerprints. Each production stage records wall/CPU time, peak
+memory, I/O, routed pages, artifact sizes, and its policy fingerprint. Local
+history improves ETA and routing-cost estimates but never lowers configured
+document safety limits.
 
 Each parse is an immutable bundle of versioned parser components. GROBID provides
 scholarly structure, while the optional pinned Docling layout extra can provide
 specialist tables, formulas, and a hidden machine-facing Markdown projection.
 Every component region is normalized to PDF-page coordinates. Docling tables that
 materially disagree with an overlapping GROBID table remain as immutable
-alternatives. The `table-cell-v2` reconciler validates both grids and compares
-cell text and numeric multisets before the `cell-aware-fusion-v3` selector chooses
-a payload. Genuine numeric conflicts retain the GROBID payload; a higher-quality
-specialist grid is eligible only when it preserves the structure-side values.
+alternatives. The `table-cell-v3` reconciler validates both grids and compares
+cell text, semantic row/header keys, and signed numeric multisets before the
+`review-aware-fusion-v4` selector chooses a payload. Missing numeric evidence or
+material row/header keys remains a hard GROBID fallback. Non-authoritative
+structure-only fragments no longer veto a cleaner specialist grid; they instead
+create an auditable parser-review item.
 The original PDF is always the human citation authority, and structured numeric
 values must occur in their exact supporting quotation before contextual model
 verification.
@@ -62,6 +71,18 @@ pages or fewer receive a conservative full scan. The immutable page map records
 the routing policy, pages, reasons, and allowed kinds. The prior
 `page-recall-v1` policy remains available for controlled comparisons.
 
+Docling conversion geometry and worker lifetime are controlled independently.
+`VRAG_DOCLING_SEGMENT_MAX_PAGES` bounds the pages in each conversion, while
+`VRAG_DOCLING_WORKER_BATCH_MAX_PAGES` lets one isolated worker reuse its loaded
+models across several conversions. Each conversion remains an atomic,
+checksum-verified checkpoint even when multiple one-page conversions share a
+worker. A failed batched worker is retried with isolated batches before the
+existing single-page and optional CPU recovery paths. Runs can be paused and
+resumed through the run API. The execution profile is `auto`, `cpu`, or `cuda`;
+`auto` uses CUDA when available and records any CPU fallback. CPU and GPU runs
+must produce identical canonical-selection hashes before accelerated execution
+can be promoted.
+
 For wide tables, a narrowly gated repair expands a metric header and matching
 all-numeric body tails that Docling collapsed into single cells. At least two
 body rows must agree on the inferred width, and the repaired cells retain
@@ -71,8 +92,17 @@ Both repairs are recorded through the same cell-validation audit data.
 
 Pending and staged papers are never queryable. Failed fields block activation
 until a changed extraction is retried or the field is explicitly excluded with
-an audit record. Fast lookup returns only current verified or qualified claims
-with inspectable evidence.
+an audit record. Uncertain parser objects are quarantined in
+`parser_review_items`; verified claims may still activate, but unresolved parser
+objects are never counted as strict successes or admitted as verified retrieval
+records. Fast lookup returns only current verified or qualified claims with
+inspectable evidence.
+
+`verified-rag parser-milestone-report` combines strict precision/recall/F1 and
+exact-content metrics with review capture, unsafe escape rate, reviewer burden,
+post-review quality, crash recovery, checkpoint integrity, compute, and
+CPU/GPU canonical parity. Strict scoring is never weakened: “usable ingestion”
+means either strictly correct or safely quarantined for review.
 
 The first query loop is intentionally narrow: select one active paper, retrieve
 matching verified claims lexically, generate a schema-constrained answer over
@@ -82,9 +112,11 @@ called. Multi-paper synthesis and the answer reviewer remain later increments;
 trial answers are explicitly marked `unreviewed_trial`.
 
 Phase 2 has begun with a versioned embedded LanceDB corpus index. The first
-increment builds dense and full-text chunk and summary collections from active
-SQLite records, searches them alongside structured verified claims, fuses paper
-candidates with reciprocal-rank fusion, and retains retrieval-channel provenance.
+increment builds dense and full-text chunk, verified-evidence, and summary
+collections from active SQLite records, searches them alongside structured
+verified claims, fuses paper candidates with reciprocal-rank fusion, and retains
+retrieval-channel provenance and verification status. Deterministic verified
+summaries and unverified navigation summaries remain separate ranking channels.
 SQLite still filters every result through the active paper/run boundary. Build the
 local corpus generation with `verified-rag phase2-rebuild-index`; the preview API
 is `GET /api/retrieval/preview?q=...`. Paper-level coverage then uses a bounded
@@ -104,9 +136,11 @@ latest aggregate result, never the hidden question text.
 ## Development
 
 ```powershell
-python -m pip install -e ".[dev]"
-# Optional local table/formula specialist:
-python -m pip install -e ".[dev,layout]"
+uv sync --extra dev
+# Optional local table/formula specialist on CPU:
+uv sync --extra dev --extra layout
+# Optional Windows NVIDIA acceleration using the locked CUDA 12.6 wheels:
+uv sync --extra dev --extra layout-cuda
 docker compose up -d grobid
 verified-rag init-db
 verified-rag serve
@@ -175,13 +209,22 @@ verified-rag parser-gold-validate `
   --gold .\data\evaluations\source-papers\five-paper\human-gold-v2.json
 ```
 
+Validate the checksum-frozen development split (and require a future promotion
+set to be source-disjoint):
+
+```powershell
+verified-rag parser-benchmark-validate `
+  --manifest .\docs\evaluation-manifests\m3-5-development-v1.json `
+  --source-root .\data\evaluations\source-papers\five-paper
+```
+
 The promoted gold preserves the frozen Codex v1 and independent Claude
 annotations as provenance. Human adjudication resolves the crosswalk, adopts
 approved object splits and additions, and gives captioned pseudocode floats
 their own `algorithm` kind.
 
-The staged parser-improvement sequence, including the planned M3.5 package for
-existing-process utilization and better use of GROBID TEI structure, is tracked in
+The staged parser-improvement sequence, including the implemented M3.5 package
+for existing-process utilization and better use of GROBID TEI structure, is tracked in
 [`docs/parser-improvement-roadmap.md`](docs/parser-improvement-roadmap.md).
 
 The annotation protocol records each expected table, formula, algorithm,
@@ -248,17 +291,37 @@ Minimal annotation shape:
 }
 ```
 
-Docling is deliberately disabled by default. After installing the `layout` extra,
+Docling is deliberately disabled by default. After installing the `layout` or
+`layout-cuda` extra,
 set `VRAG_DOCLING_ENABLED=true` and increase `VRAG_WORKER_LEASE_SECONDS` to more
-than the Docling timeout plus 15 seconds. The subprocess has a hard wall-clock
-limit, a memory/process limit, bounded output, no remote services, and no external
-plugins. Its JSON and Markdown artifacts remain private local processing outputs;
-they are never substituted for the raw-PDF evidence view.
-The 8 GB subprocess ceiling is the low-memory target and passes short-document
-smokes, but the representative formula-heavy benchmark exceeded it when all
-routed pages were converted in one process. Until fresh-process page-window
-chunking is implemented, larger unchunked evaluations require an explicit local
-override. The limit is a hard allocation ceiling, not expected resident usage.
+than the Docling timeout plus 15 seconds. On Windows, install `layout-cuda` as
+shown above to select the checksum-locked CUDA 12.6 Torch and Torchvision wheels.
+The `layout` and `layout-cuda` profiles are mutually exclusive, keeping the large
+GPU runtime opt-in for CPU-only and low-storage machines.
+`VRAG_DOCLING_EXECUTION_PROFILE=auto` selects CUDA when available and records a
+CPU fallback; use `cuda` with `VRAG_DOCLING_ALLOW_CPU_FALLBACK=false` when a run
+must fail instead of silently using CPU. `VRAG_DOCLING_CUDA_DEVICE` selects the
+zero-based GPU. FlashAttention2 is enabled only when both the optional package
+and a compatible GPU are present; ordinary CUDA remains active without it.
+`VRAG_DOCLING_FORMULA_EXECUTION_PROFILE=cpu` is an opt-in hybrid diagnostic:
+layout and table models stay on the selected accelerator while formula
+enrichment runs on CPU. The default `same` keeps formula enrichment on the
+pipeline accelerator. Every artifact records both resolved profiles.
+
+The CUDA wheels are large and need several gigabytes of temporary extraction
+space. If the system drive is constrained, set `UV_CACHE_DIR` to a path on a
+larger drive for `uv sync`.
+
+The subprocess has a hard wall-clock limit, a memory/process limit, bounded
+output, no remote services, and no external plugins. Its JSON and Markdown
+artifacts remain private local processing outputs; they are never substituted
+for the raw-PDF evidence view.
+The 8 GB subprocess ceiling is the low-memory target. Conversion segmentation
+keeps page geometry bounded, while the independently bounded worker batch
+amortizes model initialization. Larger batches improve throughput but increase
+the amount of checkpoint work retried after a worker failure; batch isolation is
+the automatic recovery path. The limit is a hard allocation ceiling, not
+expected resident usage.
 `VRAG_DOCLING_ROUTING_POLICY`, `VRAG_DOCLING_MAX_ROUTED_PAGES`,
 `VRAG_DOCLING_NEIGHBOR_PAGES`, and
 `VRAG_DOCLING_SHORT_DOCUMENT_FULL_SCAN_PAGES` bound and tune selective processing.

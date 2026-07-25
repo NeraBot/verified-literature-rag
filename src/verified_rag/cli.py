@@ -11,6 +11,10 @@ from pathlib import Path
 import uvicorn
 
 from verified_rag.api import create_app
+from verified_rag.benchmark_manifest import (
+    load_benchmark_manifest,
+    validate_benchmark_manifest,
+)
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.parsing import I1ParseHandler
@@ -28,6 +32,11 @@ from verified_rag.parser_scoring import (
     score_parser_ab,
     select_evaluation_cases,
 )
+from verified_rag.milestone_benchmark import (
+    build_milestone_report,
+    compare_hardware_canonical_parity,
+)
+from verified_rag.operational_quality import build_detection_review_outcomes
 from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
 from verified_rag.verification import (
     I3VerifyHandler,
@@ -173,6 +182,68 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="PDF directory (default: the gold file's parent directory)",
     )
+    parser_benchmark_validate = subparsers.add_parser(
+        "parser-benchmark-validate",
+        help="Validate a checksum-frozen development or unseen promotion benchmark",
+    )
+    parser_benchmark_validate.add_argument("--manifest", type=Path, required=True)
+    parser_benchmark_validate.add_argument(
+        "--source-root",
+        type=Path,
+        default=None,
+        help="PDF and gold directory (default: the manifest's parent directory)",
+    )
+    parser_benchmark_validate.add_argument(
+        "--development-manifest",
+        type=Path,
+        default=None,
+        help="Required for promotion sets to prove source-checksum disjointness",
+    )
+    hardware_parity = subparsers.add_parser(
+        "parser-hardware-parity",
+        help="Verify CPU and accelerated runs produce identical canonical selections",
+    )
+    hardware_parity.add_argument("--cpu-report", type=Path, required=True)
+    hardware_parity.add_argument(
+        "--accelerated-report", type=Path, required=True
+    )
+    review_outcomes = subparsers.add_parser(
+        "parser-review-outcomes",
+        help=(
+            "Map deterministic parser uncertainty to reviewed detection "
+            "judgements without changing strict correctness"
+        ),
+    )
+    review_outcomes.add_argument("--report", type=Path, required=True)
+    review_outcomes.add_argument("--annotations", type=Path, required=True)
+    review_outcomes.add_argument(
+        "--arm",
+        default="grobid_plus_selective_docling",
+    )
+    review_outcomes.add_argument("--output", type=Path, required=True)
+    milestone = subparsers.add_parser(
+        "parser-milestone-report",
+        help=(
+            "Combine strict quality, review routing, reliability, compute, "
+            "and CPU/GPU parity into one promotion report"
+        ),
+    )
+    milestone.add_argument("--score", type=Path, required=True)
+    milestone.add_argument(
+        "--review-outcomes",
+        type=Path,
+        default=None,
+        help="JSON array of strict_correct/routed_to_review outcomes",
+    )
+    milestone.add_argument(
+        "--reliability",
+        type=Path,
+        default=None,
+        help="JSON object with pause_resume, crash_recovery, checkpoint_integrity",
+    )
+    milestone.add_argument("--cpu-report", type=Path, default=None)
+    milestone.add_argument("--accelerated-report", type=Path, default=None)
+    milestone.add_argument("--output", type=Path, required=True)
     return parser
 
 
@@ -340,6 +411,23 @@ def main(argv: list[str] | None = None) -> None:
         result["gold_sha256"] = _file_sha256(args.gold)
         print(canonical_json(result))
         return
+    if args.command == "parser-benchmark-validate":
+        manifest = load_benchmark_manifest(args.manifest)
+        development = (
+            load_benchmark_manifest(args.development_manifest)
+            if args.development_manifest
+            else None
+        )
+        source_root = args.source_root or args.manifest.parent
+        result = validate_benchmark_manifest(
+            manifest,
+            source_root,
+            development_manifest=development,
+        )
+        result["manifest_path"] = str(args.manifest.resolve())
+        result["manifest_sha256"] = _file_sha256(args.manifest)
+        print(canonical_json(result))
+        return
     if args.command == "parser-ab-score":
         report = json.loads(args.report.read_text(encoding="utf-8"))
         annotations = ParserScoringAnnotations.model_validate_json(
@@ -375,6 +463,98 @@ def main(argv: list[str] | None = None) -> None:
             encoding="utf-8",
         )
         print(canonical_json({"score_path": str(output.resolve()), **score["aggregate"]}))
+        return
+    if args.command == "parser-hardware-parity":
+        cpu = json.loads(args.cpu_report.read_text(encoding="utf-8"))
+        accelerated = json.loads(
+            args.accelerated_report.read_text(encoding="utf-8")
+        )
+        print(
+            canonical_json(
+                compare_hardware_canonical_parity(cpu, accelerated)
+            )
+        )
+        return
+    if args.command == "parser-review-outcomes":
+        report = json.loads(args.report.read_text(encoding="utf-8"))
+        annotations = json.loads(args.annotations.read_text(encoding="utf-8"))
+        outcomes = build_detection_review_outcomes(
+            report,
+            annotations,
+            arm=args.arm,
+        )
+        outcomes["inputs"] = {
+            "report_path": str(args.report.resolve()),
+            "report_sha256": _file_sha256(args.report),
+            "annotations_path": str(args.annotations.resolve()),
+            "annotations_sha256": _file_sha256(args.annotations),
+        }
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(
+                outcomes,
+                indent=2,
+                sort_keys=True,
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        print(
+            canonical_json(
+                {
+                    "output": str(args.output.resolve()),
+                    **outcomes["score"],
+                }
+            )
+        )
+        return
+    if args.command == "parser-milestone-report":
+        score = json.loads(args.score.read_text(encoding="utf-8"))
+        review_outcomes = (
+            json.loads(args.review_outcomes.read_text(encoding="utf-8"))
+            if args.review_outcomes
+            else []
+        )
+        reliability = (
+            json.loads(args.reliability.read_text(encoding="utf-8"))
+            if args.reliability
+            else None
+        )
+        cpu = (
+            json.loads(args.cpu_report.read_text(encoding="utf-8"))
+            if args.cpu_report
+            else None
+        )
+        accelerated = (
+            json.loads(
+                args.accelerated_report.read_text(encoding="utf-8")
+            )
+            if args.accelerated_report
+            else None
+        )
+        report = build_milestone_report(
+            score,
+            review_outcomes=review_outcomes,
+            reliability=reliability,
+            cpu_report=cpu,
+            accelerated_report=accelerated,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+        print(
+            canonical_json(
+                {
+                    "output": str(args.output.resolve()),
+                    "promotion_passed": report["promotion"]["passed"],
+                }
+            )
+        )
+        return
 
 
 def _file_sha256(path: Path) -> str:

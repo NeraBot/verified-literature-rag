@@ -1,17 +1,24 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import sys
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import make_pdf
 from test_parsing import VALID_TEI, grobid_transport
+
 from verified_rag.config import Settings
 from verified_rag.db import Database
 from verified_rag.docling import (
     DoclingClient,
     DoclingRejected,
+    DoclingUnavailable,
+    _bounded_page_groups,
+    _bounded_worker_batches,
     apply_specialist_region_routing,
     formula_tokens,
     parse_docling_envelope,
@@ -20,9 +27,15 @@ from verified_rag.docling import (
     select_conditional_hybrid,
     validate_table,
 )
+from verified_rag.docling_worker import (
+    _bounded_page_groups as _worker_bounded_page_groups,
+    _contiguous_ranges,
+    _flash_attention2_available,
+    _resolve_execution_profile,
+    _resolve_formula_execution_profile,
+)
 from verified_rag.extraction import load_evidence_sources
 from verified_rag.isolated_process import IsolatedResult
-from verified_rag.docling_worker import _contiguous_ranges
 from verified_rag.parsing import (
     GrobidClient,
     I1ParseHandler,
@@ -163,6 +176,62 @@ def test_docling_adapter_preserves_tables_formulas_and_pdf_coordinates() -> None
     assert parsed.routed_pages == [1]
 
 
+def test_docling_adapter_recovers_blank_formula_text_from_orig_for_review() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = ""
+    formula["orig"] = r"x^2 + y^2 = z^2"
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[0].latex == r"x^2 + y^2 = z^2"
+    assert parsed.formulas[0].confidence == 0.35
+    assert parsed.item_diagnostics == [
+        {
+            "kind": "formula",
+            "raw_ordinal": 0,
+            "adapted_ordinal": 0,
+            "status": "recovered",
+            "reason_code": "formula_text_recovered_from_orig",
+            "pages": [1],
+            "segment_page_start": 1,
+            "segment_page_end": 1,
+            "requires_review": True,
+        }
+    ]
+
+
+def test_docling_adapter_quarantines_empty_formula_without_losing_table() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = ""
+    formula["orig"] = ""
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas == []
+    assert parsed.tables[0].linearized_text == "Accuracy | 0.95"
+    assert parsed.item_diagnostics == [
+        {
+            "kind": "formula",
+            "raw_ordinal": 0,
+            "status": "quarantined",
+            "reason_code": "formula_missing_or_invalid_symbolic_text",
+            "message": "Docling formula 0 has no symbolic text",
+            "pages": [1],
+            "segment_page_start": 1,
+            "segment_page_end": 1,
+            "requires_review": True,
+        }
+    ]
+
+
 def test_docling_adapter_preserves_figures_and_noncontiguous_source_ranges() -> None:
     payload = json.loads(_envelope())
     _add_picture(payload)
@@ -188,6 +257,97 @@ def test_docling_adapter_preserves_figures_and_noncontiguous_source_ranges() -> 
     assert parsed.routed_pages == [1, 3]
     assert "source pages 3-3" in parsed.markdown
     assert _contiguous_ranges([1, 2, 4, 7, 8]) == [(1, 2), (4, 4), (7, 8)]
+
+
+def test_docling_page_groups_are_bounded_and_cpu_profile_is_explicit() -> None:
+    assert _bounded_page_groups([1, 2, 3, 4, 7, 8], 3) == [
+        [1, 2, 3],
+        [4],
+        [7, 8],
+    ]
+    assert _worker_bounded_page_groups([1, 2, 3, 4], 1) == [
+        [1],
+        [2],
+        [3],
+        [4],
+    ]
+    assert _bounded_worker_batches(
+        [[1], [2], [3], [7], [8]], 3
+    ) == [
+        [[1], [2], [3]],
+        [[7], [8]],
+    ]
+    assert _resolve_execution_profile(
+        "cpu", allow_cpu_fallback=False
+    ) == ("cpu", None)
+    assert _resolve_formula_execution_profile(
+        "same", resolved_profile="cpu"
+    ) == "cpu"
+
+
+def test_docling_formula_profile_can_stay_on_cpu_during_cuda_layout() -> None:
+    assert _resolve_formula_execution_profile(
+        "same", resolved_profile="cuda"
+    ) == "cuda"
+    assert _resolve_formula_execution_profile(
+        "cpu", resolved_profile="cuda"
+    ) == "cpu"
+
+
+def test_docling_gpu_profile_records_fallback_or_cuda(
+    monkeypatch,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False)
+        ),
+    )
+    assert _resolve_execution_profile(
+        "auto", allow_cpu_fallback=True
+    ) == ("cpu", "cuda_unavailable")
+    with pytest.raises(RuntimeError, match="CPU fallback is disabled"):
+        _resolve_execution_profile("cuda", allow_cpu_fallback=False)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: True)
+        ),
+    )
+    assert _resolve_execution_profile(
+        "cuda", allow_cpu_fallback=False
+    ) == ("cuda", None)
+
+
+def test_flash_attention2_is_not_enabled_for_turing_gpu(monkeypatch) -> None:
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(get_device_capability=lambda: (7, 5))
+        ),
+    )
+
+    assert _flash_attention2_available("cuda") is False
+
+
+def test_flash_attention2_requires_the_optional_package(monkeypatch) -> None:
+    monkeypatch.setitem(
+        sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(get_device_capability=lambda: (8, 6))
+        ),
+    )
+    monkeypatch.setattr(
+        "verified_rag.docling_worker.find_spec",
+        lambda _name: None,
+    )
+
+    assert _flash_attention2_available("cuda") is False
 
 
 def test_docling_adapter_preserves_internal_figure_labels_and_coordinates() -> None:
@@ -299,7 +459,7 @@ def test_table_reconciliation_detects_material_disagreement() -> None:
     )
 
     assert exact[0].verdict == "exact"
-    assert exact[0].details["policy_version"] == "table-cell-v2"
+    assert exact[0].details["policy_version"] == "table-cell-v3"
     assert exact[0].details["recommended_payload"] == "specialist"
     assert conflict[0].verdict == "material_conflict"
     assert conflict[0].overlap == 1.0
@@ -309,7 +469,7 @@ def test_table_reconciliation_detects_material_disagreement() -> None:
     unmatched = reconcile_tables([], left)
     assert unmatched[0].verdict == "insufficient"
     assert unmatched[0].structure_ordinal is None
-    assert unmatched[0].details["policy_version"] == "table-cell-v2"
+    assert unmatched[0].details["policy_version"] == "table-cell-v3"
     assert unmatched[0].details["recommended_payload"] == "specialist"
 
 
@@ -482,6 +642,129 @@ def test_cell_validation_prefers_repaired_specialist_grid_without_value_loss() -
     assert selection.table_grobid_payload_by_specialist == {}
 
 
+def test_cell_validation_falls_back_when_specialist_omits_grobid_cells() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=300, height=100)
+    structure = ParsedTable(
+        ordinal=0,
+        caption="Table 5. Scores",
+        linearized_text="model | score\nA | 78.0\nB | 80.0",
+        cells=[
+            ParsedTableCell(row=0, column=0, text="model", role="column_header"),
+            ParsedTableCell(row=0, column=1, text="score", role="column_header"),
+            ParsedTableCell(row=1, column=0, text="A"),
+            ParsedTableCell(row=1, column=1, text="78.0"),
+            ParsedTableCell(row=2, column=0, text="B"),
+            ParsedTableCell(row=2, column=1, text="80.0"),
+        ],
+        boxes=[box],
+    )
+    specialist = ParsedTable(
+        ordinal=0,
+        caption="Table 5. Scores",
+        linearized_text="model | score\nA | 78.0",
+        cells=[
+            ParsedTableCell(row=0, column=0, text="model", role="column_header"),
+            ParsedTableCell(row=0, column=1, text="score", role="column_header"),
+            ParsedTableCell(row=1, column=0, text="A"),
+            ParsedTableCell(row=1, column=1, text="78.0"),
+        ],
+        boxes=[box],
+    )
+
+    decision = reconcile_tables([structure], [specialist])[0]
+    selection = select_conditional_hybrid(
+        structure_tables=[structure],
+        specialist_tables=[specialist],
+        table_reconciliations=[decision],
+        structure_formulas=[],
+        specialist_formulas=[],
+        formula_reconciliations=[],
+        structure_figures=[],
+        specialist_figures=[],
+    )
+
+    assert decision.verdict == "material_conflict"
+    assert decision.details["omission_assessment"]["hard_veto"] is True
+    assert "signed_numeric_evidence_omitted" in decision.details[
+        "omission_assessment"
+    ]["hard_veto_reasons"]
+    assert selection.table_grobid_payload_by_specialist == {0: 0}
+
+
+def test_cell_validation_accepts_cleaner_grid_and_routes_soft_omissions_to_review() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=300, height=100)
+    structure = ParsedTable(
+        ordinal=0,
+        caption="Table 6. Scores",
+        linearized_text="model | score\nA | 78.0\nsource note",
+        cells=[
+            ParsedTableCell(row=0, column=0, text="model"),
+            ParsedTableCell(row=0, column=1, text="score"),
+            ParsedTableCell(row=1, column=0, text="A"),
+            ParsedTableCell(row=1, column=1, text="78.0"),
+            ParsedTableCell(row=2, column=0, text="source note"),
+        ],
+        boxes=[box],
+    )
+    specialist = ParsedTable(
+        ordinal=0,
+        caption="Table 6. Scores",
+        linearized_text="model | score\nA | 78.0",
+        cells=[
+            ParsedTableCell(
+                row=0, column=0, text="model", role="column_header"
+            ),
+            ParsedTableCell(
+                row=0, column=1, text="score", role="column_header"
+            ),
+            ParsedTableCell(row=1, column=0, text="A"),
+            ParsedTableCell(row=1, column=1, text="78.0"),
+        ],
+        boxes=[box],
+    )
+
+    decision = reconcile_tables([structure], [specialist])[0]
+
+    assert decision.details["recommended_payload"] == "specialist"
+    assessment = decision.details["omission_assessment"]
+    assert assessment["hard_veto"] is False
+    assert assessment["review_recommended"] is True
+    assert assessment["review_reasons"] == ["structure_only_cells"]
+    assert assessment["key_comparison"]["recall"] == 1.0
+
+
+def test_cell_validation_does_not_veto_numbers_absent_from_structure_candidate() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=300, height=100)
+    structure = ParsedTable(
+        ordinal=0,
+        caption="Table 7. Scores",
+        linearized_text="Table",
+        cells=[ParsedTableCell(row=0, column=0, text="Table")],
+        boxes=[box],
+    )
+    specialist = ParsedTable(
+        ordinal=0,
+        caption="Table 7. Scores",
+        linearized_text="model | score\nA | 78.0",
+        cells=[
+            ParsedTableCell(
+                row=0, column=0, text="model", role="column_header"
+            ),
+            ParsedTableCell(
+                row=0, column=1, text="score", role="column_header"
+            ),
+            ParsedTableCell(row=1, column=0, text="A"),
+            ParsedTableCell(row=1, column=1, text="78.0"),
+        ],
+        boxes=[box],
+    )
+
+    decision = reconcile_tables([structure], [specialist])[0]
+
+    assert decision.details["omission_assessment"]["hard_veto"] is False
+    assert decision.details["recommended_payload"] == "specialist"
+
+
 def test_formula_reconciliation_normalizes_symbols_and_scripts() -> None:
     box = SourceBox(page=1, x=50, y=200, width=200, height=30)
     structure = ParsedFormula(
@@ -587,7 +870,7 @@ def test_conditional_selection_fuses_aligned_objects_without_duplicates() -> Non
         specialist_figures=specialist.figures,
     )
 
-    assert selection.policy_version == "cell-aware-fusion-v3"
+    assert selection.policy_version == "review-aware-fusion-v4"
     assert selection.grobid_table_ordinals == []
     assert selection.specialist_table_ordinals == [0]
     assert selection.grobid_formula_ordinals == []
@@ -745,6 +1028,76 @@ class _FakeDocling:
         return parse_docling_envelope(self.payload, pages)
 
 
+class _FailingDocling:
+    def parse_pdf(self, _pdf_path, _pages, _selected_pages):
+        raise DoclingUnavailable("simulated specialist crash")
+
+
+def test_i1_degrades_specialist_failure_to_grobid_and_review(
+    database: Database, settings: Settings
+) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="specialist degradation")),
+        filename="degraded.pdf",
+        content_type="application/pdf",
+        title="Degraded specialist paper",
+    )
+    PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-worker",
+        handlers={
+            "I1_parse": I1ParseHandler(
+                database,
+                settings,
+                client=GrobidClient(settings, transport=grobid_transport()),
+                layout_client=_FailingDocling(),
+            )
+        },
+    ).run_once()
+
+    with database.connection() as connection:
+        parse_id = connection.execute(
+            "SELECT parse_id FROM document_parses WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()[0]
+        review_item = connection.execute(
+            """
+            SELECT object_kind, reason_code, severity, recommended_action, status
+            FROM parser_review_items
+            WHERE parse_id = ?
+            """,
+            (parse_id,),
+        ).fetchone()
+        step = connection.execute(
+            """
+            SELECT status, artifact_manifest_json
+            FROM pipeline_steps
+            WHERE run_id = ? AND step_name = 'I1_parse'
+            """,
+            (registration.run_id,),
+        ).fetchone()
+        sources = load_evidence_sources(connection, parse_id)
+
+    manifest = json.loads(step["artifact_manifest_json"])
+    assert step["status"] == "completed"
+    assert manifest["specialist_status"] == "degraded_to_grobid"
+    assert manifest["specialist_failure"] == {
+        "code": "docling_unavailable",
+        "message": "simulated specialist crash",
+        "degraded_to": "grobid",
+        "routed_pages": [1],
+        "requires_review": True,
+    }
+    assert tuple(review_item) == (
+        "document",
+        "specialist_degraded_to_grobid",
+        "high",
+        "retry_extraction",
+        "pending",
+    )
+    assert any(source.source_kind == "table" for source in sources.values())
+
+
 def test_i1_persists_specialist_outputs_and_falls_back_on_conflicting_table(
     database: Database, settings: Settings
 ) -> None:
@@ -794,6 +1147,14 @@ def test_i1_persists_specialist_outputs_and_falls_back_on_conflicting_table(
             "SELECT verdict, policy_version FROM parser_reconciliations WHERE parse_id = ?",
             (parse_id,),
         ).fetchone()
+        review_items = connection.execute(
+            """
+            SELECT object_kind, reason_code, status
+            FROM parser_review_items WHERE parse_id = ?
+            ORDER BY object_kind, reason_code
+            """,
+            (parse_id,),
+        ).fetchall()
         artifacts = connection.execute(
             "SELECT artifact_kind FROM run_artifacts WHERE run_id = ?",
             (registration.run_id,),
@@ -806,7 +1167,11 @@ def test_i1_persists_specialist_outputs_and_falls_back_on_conflicting_table(
     assert ("docling", "layout") in [tuple(row) for row in components]
     assert ("docling", "markdown") in [tuple(row) for row in components]
     assert [tuple(row) for row in region_kinds] == [("formula", 1), ("table", 2)]
-    assert tuple(reconciliation) == ("material_conflict", "table-cell-v2")
+    assert tuple(reconciliation) == ("material_conflict", "table-cell-v3")
+    assert [tuple(item) for item in review_items] == [
+        ("formula", "formula_insufficient", "pending"),
+        ("table", "table_material_omission_veto", "pending")
+    ]
     assert {row[0] for row in artifacts} >= {
         "grobid_tei",
         "docling_json",
@@ -985,6 +1350,285 @@ def test_docling_client_runs_worker_and_validates_bounded_artifact(
     )
 
     assert result.tables[0].linearized_text == "Accuracy | 0.95"
+
+
+def test_docling_client_reuses_one_worker_across_single_page_segments(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(make_pdf(page_count=2))
+    calls: list[tuple[list[int], int]] = []
+
+    def fake_worker(_script, arguments, **_limits):
+        selected = json.loads(arguments[6])
+        segment_max_pages = int(arguments[11])
+        calls.append((selected, segment_max_pages))
+        payload = json.loads(_envelope())
+        first = payload["segments"][0]
+        second = json.loads(json.dumps(first))
+        second["page_start"] = 2
+        second["page_end"] = 2
+        for item in second["document"]["texts"]:
+            for provenance in item.get("prov", []):
+                provenance["page_no"] = 2
+        for table in second["document"]["tables"]:
+            for provenance in table.get("prov", []):
+                provenance["page_no"] = 2
+        payload["segments"] = [first, second]
+        payload["execution"] = {
+            "resolved_profile": "cuda",
+            "formula_resolved_profile": "cpu",
+        }
+        Path(arguments[1]).write_text(json.dumps(payload), encoding="utf-8")
+        return IsolatedResult(
+            returncode=0,
+            stdout=b'{"ok":true}',
+            stderr=b"",
+            resource_usage={"wall_seconds": 2.0, "peak_memory_bytes": 100},
+        )
+
+    monkeypatch.setattr("verified_rag.docling.run_isolated_python", fake_worker)
+    result = DoclingClient(
+        settings.model_copy(
+            update={
+                "docling_execution_profile": "cuda",
+                "docling_formula_execution_profile": "cpu",
+                "docling_segment_max_pages": 1,
+                "docling_worker_batch_max_pages": 2,
+            }
+        )
+    ).parse_pdf(
+        source,
+        [
+            PageSurface(page=1, width=612, height=792),
+            PageSurface(page=2, width=612, height=792),
+        ],
+        [1, 2],
+    )
+
+    assert calls == [([1, 2], 1)]
+    assert result.routed_pages == [1, 2]
+    assert result.resource_usage["segments_completed"] == 2
+    assert result.resource_usage["worker_batches_completed"] == 1
+    assert result.resource_usage["model_initializations"] == 1
+    assert result.resource_usage["wall_seconds"] == 2.0
+    assert result.resource_usage["peak_memory_bytes"] == 100
+
+
+def test_docling_client_persists_raw_segment_before_adaptation(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(make_pdf())
+    artifacts = tmp_path / "raw-segments"
+
+    def fake_worker(_script, arguments, **_limits):
+        Path(arguments[1]).write_bytes(b"not-json")
+        return IsolatedResult(returncode=0, stdout=b'{"ok":true}', stderr=b"")
+
+    monkeypatch.setattr("verified_rag.docling.run_isolated_python", fake_worker)
+
+    with pytest.raises(DoclingRejected, match="invalid structured JSON"):
+        DoclingClient(
+            settings.model_copy(update={"docling_segment_max_pages": 1})
+        ).parse_pdf(
+            source,
+            [PageSurface(page=1, width=612, height=792)],
+            [1],
+            artifact_directory=artifacts,
+        )
+
+    assert (artifacts / "pages-1-1-auto.json").read_bytes() == b"not-json"
+
+
+def test_docling_client_retries_failed_multi_page_segment_one_page_at_a_time(
+    monkeypatch, settings: Settings, tmp_path: Path
+) -> None:
+    source = tmp_path / "paper.pdf"
+    source.write_bytes(make_pdf())
+    artifacts = tmp_path / "raw-segments"
+    calls: list[list[int]] = []
+
+    def fake_worker(_script, arguments, **_limits):
+        page_group = json.loads(arguments[6])
+        calls.append(page_group)
+        output = Path(arguments[1])
+        if len(page_group) > 1:
+            output.write_bytes(b"not-json")
+        else:
+            payload = json.loads(_envelope())
+            page = page_group[0]
+            payload["segments"][0]["page_start"] = page
+            payload["segments"][0]["page_end"] = page
+            for item in _document(payload)["texts"]:
+                for provenance in item.get("prov", []):
+                    provenance["page_no"] = page
+            for table in _document(payload)["tables"]:
+                for provenance in table.get("prov", []):
+                    provenance["page_no"] = page
+            output.write_text(json.dumps(payload), encoding="utf-8")
+        return IsolatedResult(returncode=0, stdout=b'{"ok":true}', stderr=b"")
+
+    monkeypatch.setattr("verified_rag.docling.run_isolated_python", fake_worker)
+    parsed = DoclingClient(settings).parse_pdf(
+        source,
+        [
+            PageSurface(page=1, width=612, height=792),
+            PageSurface(page=2, width=612, height=792),
+        ],
+        [1, 2],
+        artifact_directory=artifacts,
+    )
+
+    assert calls == [[1, 2], [1], [2]]
+    assert parsed.routed_pages == [1, 2]
+    assert parsed.resource_usage["recovery_strategy"] == "single_page_retry"
+    assert (
+        parsed.item_diagnostics[-1]["reason_code"]
+        == "docling_segment_recovery"
+    )
+    assert (artifacts / "pages-1-2-auto.json").read_bytes() == b"not-json"
+    assert (artifacts / "pages-1-1-auto.json").is_file()
+    assert (artifacts / "pages-2-2-auto.json").is_file()
+
+
+def test_docling_client_reuses_checksum_verified_segment_checkpoint(
+    monkeypatch,
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "paper.pdf"
+    payload = make_pdf()
+    source.write_bytes(payload)
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(payload),
+        filename="checkpoint.pdf",
+        content_type="application/pdf",
+        title="Checkpoint paper",
+    )
+    calls = 0
+
+    def fake_worker(_script, arguments, **_limits):
+        nonlocal calls
+        calls += 1
+        Path(arguments[1]).write_bytes(_envelope())
+        return IsolatedResult(
+            returncode=0,
+            stdout=b'{"ok":true}',
+            stderr=b"",
+            resource_usage={"peak_memory_bytes": 1234},
+        )
+
+    monkeypatch.setattr("verified_rag.docling.run_isolated_python", fake_worker)
+    context = (
+        database,
+        registration.run_id,
+        registration.document_version_id,
+        hashlib.sha256(payload).hexdigest(),
+    )
+    client = DoclingClient(settings)
+    first = client.parse_pdf(
+        source,
+        [PageSurface(page=1, width=612, height=792)],
+        [1],
+        checkpoint_context=context,
+    )
+    second = client.parse_pdf(
+        source,
+        [PageSurface(page=1, width=612, height=792)],
+        [1],
+        checkpoint_context=context,
+    )
+
+    assert calls == 1
+    assert first.raw_json == second.raw_json
+    with database.connection() as connection:
+        checkpoint = connection.execute(
+            """
+            SELECT status, attempt_count, artifact_sha256, execution_profile
+            FROM docling_segment_checkpoints WHERE run_id = ?
+            """,
+            (registration.run_id,),
+        ).fetchone()
+    assert tuple(checkpoint) == (
+        "completed",
+        1,
+        hashlib.sha256(_envelope()).hexdigest(),
+        "cpu",
+    )
+
+
+def test_docling_client_recomputes_a_corrupted_segment_checkpoint(
+    monkeypatch,
+    database: Database,
+    settings: Settings,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "paper.pdf"
+    payload = make_pdf()
+    source.write_bytes(payload)
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(payload),
+        filename="corrupt-checkpoint.pdf",
+        content_type="application/pdf",
+        title="Corrupt checkpoint paper",
+    )
+    calls = 0
+
+    def fake_worker(_script, arguments, **_limits):
+        nonlocal calls
+        calls += 1
+        Path(arguments[1]).write_bytes(_envelope())
+        return IsolatedResult(returncode=0, stdout=b'{"ok":true}', stderr=b"")
+
+    monkeypatch.setattr("verified_rag.docling.run_isolated_python", fake_worker)
+    context = (
+        database,
+        registration.run_id,
+        registration.document_version_id,
+        hashlib.sha256(payload).hexdigest(),
+    )
+    client = DoclingClient(settings)
+    client.parse_pdf(
+        source,
+        [PageSurface(page=1, width=612, height=792)],
+        [1],
+        checkpoint_context=context,
+    )
+    with database.connection() as connection:
+        checkpoint = connection.execute(
+            """
+            SELECT artifact_uri FROM docling_segment_checkpoints
+            WHERE run_id = ?
+            """,
+            (registration.run_id,),
+        ).fetchone()
+    artifact = settings.data_dir.resolve() / checkpoint["artifact_uri"]
+    artifact.write_bytes(b"corrupted")
+
+    recovered = client.parse_pdf(
+        source,
+        [PageSurface(page=1, width=612, height=792)],
+        [1],
+        checkpoint_context=context,
+    )
+
+    assert calls == 2
+    assert json.loads(recovered.raw_json)["segments"]
+    with database.connection() as connection:
+        checkpoint = connection.execute(
+            """
+            SELECT status, attempt_count, artifact_sha256
+            FROM docling_segment_checkpoints WHERE run_id = ?
+            """,
+            (registration.run_id,),
+        ).fetchone()
+    assert tuple(checkpoint) == (
+        "completed",
+        2,
+        hashlib.sha256(_envelope()).hexdigest(),
+    )
 
 
 def test_docling_client_reports_missing_optional_dependency(

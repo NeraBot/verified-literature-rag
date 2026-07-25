@@ -136,7 +136,7 @@ class UploadService:
         try:
             if b"%PDF-" not in header[:1024]:
                 raise InvalidPdf("The file does not contain a PDF signature in its header.")
-            page_count = self._validate_pdf_structure(temp_path)
+            page_count, pdf_profile = self._validate_pdf_structure(temp_path)
             paper_title = (title or "").strip() or Path(safe_filename).stem or "Untitled paper"
             normalized_doi = normalize_doi(doi)
 
@@ -168,6 +168,7 @@ class UploadService:
                         source_sha256=source_sha256,
                         byte_count=byte_count,
                         page_count=page_count,
+                        pdf_profile=pdf_profile,
                         filename=safe_filename,
                         stored_path=storage_path,
                         title=paper_title,
@@ -229,7 +230,9 @@ class UploadService:
             raise InvalidPdf("The uploaded file is empty.")
         return hasher.hexdigest(), total, bytes(header)
 
-    def _validate_pdf_structure(self, path: Path) -> int:
+    def _validate_pdf_structure(
+        self, path: Path
+    ) -> tuple[int, dict[str, object]]:
         try:
             result = run_isolated_python(
                 Path(__file__).with_name("pdf_probe.py"),
@@ -255,7 +258,12 @@ class UploadService:
         if payload.get("ok") is True and result.returncode == 0:
             page_count = payload.get("page_count")
             if isinstance(page_count, int) and page_count > 0:
-                return page_count
+                profile = payload.get("pdf_profile")
+                if not isinstance(profile, dict):
+                    raise PdfInspectionFailed(
+                        "The isolated PDF inspector omitted page-level routing signals."
+                    )
+                return page_count, profile
             raise PdfInspectionFailed(
                 "The isolated PDF inspector omitted the page count."
             )
@@ -316,6 +324,7 @@ class UploadService:
         source_sha256: str,
         byte_count: int,
         page_count: int,
+        pdf_profile: dict[str, object],
         filename: str,
         stored_path: str,
         title: str,
@@ -334,6 +343,7 @@ class UploadService:
                 "byte_count": byte_count,
                 "page_count": page_count,
                 "pdf_path": stored_path,
+                "pdf_profile": pdf_profile,
             }
         )
         with connection:
@@ -349,8 +359,8 @@ class UploadService:
                 """
                 INSERT INTO document_versions (
                   document_version_id, paper_id, source_sha256, original_filename,
-                  pdf_path, page_count, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                  pdf_path, page_count, pdf_profile_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     document_version_id,
@@ -359,6 +369,7 @@ class UploadService:
                     filename,
                     stored_path,
                     page_count,
+                    canonical_json(pdf_profile),
                     now,
                 ),
             )

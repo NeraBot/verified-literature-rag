@@ -37,5 +37,8 @@ jobs:
       - name: Lint
         run: python -m ruff check src tests
 
+      - name: Model-free parser artifact replay regression
+        run: python -m pytest tests/test_parser_ab.py -k replay --no-cov
+
       - name: Test with coverage gate
         run: python -m pytest --cov=verified_rag --cov-report=term-missing

@@ -22,12 +22,47 @@ dependencies = [
 [project.optional-dependencies]
 layout = [
   "docling==2.114.0",
+  "torch==2.13.0; sys_platform == 'win32'",
+  "torchvision==0.28.0; sys_platform == 'win32'",
+]
+layout-cuda = [
+  "docling==2.114.0",
+  "torch==2.13.0; sys_platform == 'win32'",
+  "torchvision==0.28.0; sys_platform == 'win32'",
 ]
 dev = [
   "pytest>=8.3,<9",
   "pytest-cov>=6,<8",
   "ruff>=0.12,<1",
 ]
+
+[tool.uv]
+conflicts = [
+  [
+    { extra = "layout" },
+    { extra = "layout-cuda" },
+  ],
+]
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cpu", extra = "layout", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", extra = "layout-cuda", marker = "sys_platform == 'win32'" },
+]
+torchvision = [
+  { index = "pytorch-cpu", extra = "layout", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", extra = "layout-cuda", marker = "sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
 
 [project.scripts]
 verified-rag = "verified_rag.cli:main"

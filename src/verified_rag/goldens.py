@@ -38,6 +38,23 @@ class Phase1GoldenHarness:
                     """
                 )
             ]
+            accepted_feedback = [
+                {
+                    "fixture_candidate_id": row["fixture_candidate_id"],
+                    "source_kind": row["source_kind"],
+                    "source_id": row["source_id"],
+                    "labels_version": row["labels_version"],
+                }
+                for row in connection.execute(
+                    """
+                    SELECT fixture_candidate_id, source_kind, source_id,
+                           labels_version
+                    FROM evaluation_fixture_candidates
+                    WHERE status = 'accepted'
+                    ORDER BY labels_version, fixture_candidate_id
+                    """
+                )
+            ]
         results: list[dict[str, object]] = []
         for row in questions:
             expected = json.loads(row["expected_json"])
@@ -96,7 +113,13 @@ class Phase1GoldenHarness:
                     evaluation_run_id,
                     run_id,
                     labels_version,
-                    canonical_json(corpus),
+                    canonical_json(
+                        {
+                            "active_papers": corpus,
+                            "accepted_feedback_fixtures": accepted_feedback,
+                            "feedback_runtime_authority": False,
+                        }
+                    ),
                     config_version,
                     code_version,
                     canonical_json(metrics),

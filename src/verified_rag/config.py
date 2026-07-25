@@ -17,6 +17,43 @@ ReviewerPolicy = Literal[
 ]
 ProviderLocation = Literal["local", "remote"]
 DoclingRoutingPolicy = Literal["page-recall-v1", "region-value-v2"]
+DoclingExecutionProfile = Literal["auto", "cpu", "cuda"]
+DoclingFormulaExecutionProfile = Literal["same", "cpu"]
+DoclingRuntimeProfile = Literal[
+    "custom",
+    "portable-cpu-8g-v1",
+    "accelerated-hybrid-8g-v1",
+]
+
+
+DOCLING_RUNTIME_PROFILES: dict[str, dict[str, object]] = {
+    "portable-cpu-8g-v1": {
+        "worker_lease_seconds": 7320,
+        "docling_enabled": True,
+        "docling_timeout_seconds": 7260.0,
+        "docling_document_timeout_seconds": 7200.0,
+        "docling_memory_mb": 8192,
+        "docling_execution_profile": "cpu",
+        "docling_formula_execution_profile": "cpu",
+        "docling_allow_cpu_fallback": False,
+        "docling_segment_max_pages": 1,
+        "docling_worker_batch_max_pages": 100,
+        "docling_routing_policy": "region-value-v2",
+    },
+    "accelerated-hybrid-8g-v1": {
+        "worker_lease_seconds": 7320,
+        "docling_enabled": True,
+        "docling_timeout_seconds": 7260.0,
+        "docling_document_timeout_seconds": 7200.0,
+        "docling_memory_mb": 8192,
+        "docling_execution_profile": "cuda",
+        "docling_formula_execution_profile": "cpu",
+        "docling_allow_cpu_fallback": False,
+        "docling_segment_max_pages": 1,
+        "docling_worker_batch_max_pages": 100,
+        "docling_routing_policy": "region-value-v2",
+    },
+}
 
 
 class Settings(BaseSettings):
@@ -60,6 +97,13 @@ class Settings(BaseSettings):
     docling_neighbor_pages: int = Field(default=1, ge=0, le=2)
     docling_max_routed_pages: int = Field(default=100, ge=1, le=1000)
     docling_routing_policy: DoclingRoutingPolicy = "region-value-v2"
+    docling_runtime_profile: DoclingRuntimeProfile = "custom"
+    docling_execution_profile: DoclingExecutionProfile = "auto"
+    docling_formula_execution_profile: DoclingFormulaExecutionProfile = "same"
+    docling_cuda_device: int = Field(default=0, ge=0, le=32)
+    docling_allow_cpu_fallback: bool = True
+    docling_segment_max_pages: int = Field(default=8, ge=1, le=100)
+    docling_worker_batch_max_pages: int = Field(default=8, ge=1, le=100)
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     remote_processing_enabled: bool = False
     extraction_provider_location: ProviderLocation = "local"
@@ -95,6 +139,21 @@ class Settings(BaseSettings):
     coverage_evidence_chars: int = Field(default=2400, ge=400, le=12000)
     extraction_unit_max_chars: int = Field(default=12000, ge=1000, le=100000)
     extraction_evidence_batch_size: int = Field(default=16, ge=1, le=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_locked_docling_runtime_profile(
+        cls, values: object
+    ) -> object:
+        if not isinstance(values, dict):
+            return values
+        profile = values.get("docling_runtime_profile", "custom")
+        locked = DOCLING_RUNTIME_PROFILES.get(str(profile))
+        if locked is None:
+            return values
+        resolved = dict(values)
+        resolved.update(locked)
+        return resolved
 
     @model_validator(mode="after")
     def lease_outlasts_parser_request(self) -> "Settings":

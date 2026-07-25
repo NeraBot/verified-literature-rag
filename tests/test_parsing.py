@@ -156,15 +156,20 @@ wrapped abstract.</p></abstract>
         "title": "Structured Paper",
         "authors": ["Ada Lovelace"],
         "affiliations": ["Analytical Engine Lab"],
+        "emails": [],
         "abstract": "Linewrapped abstract.",
         "keywords": ["verification"],
         "language": "en",
+        "identifiers": {},
+        "venue": None,
+        "published_date": None,
     }
     assert parsed.chunks[0].block_kind == "metadata"
     assert parsed.chunks[1].block_kind == "abstract"
     assert parsed.chunks[1].text == "Line- wrapped abstract."
     assert parsed.chunks[1].normalized_text == "Linewrapped abstract."
     body = parsed.chunks[2]
+    assert body.text == "We used prior work. Accuracy was 95%."
     assert body.section_path == ["Methods", "Training"]
     assert body.tei_id == "p1"
     assert body.ref_targets == ["#b1"]
@@ -180,11 +185,109 @@ wrapped abstract.</p></abstract>
     assert parsed.tei_feature_audit["consumed"]["reference_targets"] == 1
 
 
+def test_grobid_metadata_uses_analytic_authors_affiliations_and_emails() -> None:
+    tei = b"""<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <teiHeader>
+    <fileDesc>
+      <titleStmt><title>Example</title></titleStmt>
+      <sourceDesc>
+        <biblStruct>
+          <analytic>
+            <author>
+              <persName>
+                <forename>Emily</forename>
+                <forename type="middle">M</forename>
+                <surname>Bender</surname>
+              </persName>
+              <email>ebender@example.edu</email>
+              <affiliation>
+                <orgName type="department">Linguistics</orgName>
+                <orgName type="institution">Example University</orgName>
+              </affiliation>
+            </author>
+          </analytic>
+        </biblStruct>
+      </sourceDesc>
+    </fileDesc>
+  </teiHeader>
+  <text><body><div><p coords="1,40,80,400,20">Body.</p></div></body></text>
+</TEI>"""
+
+    parsed = parse_grobid_tei(tei, parser_version="0.9.0")
+
+    assert parsed.metadata.authors == ["Emily M Bender"]
+    assert parsed.metadata.affiliations == [
+        "Linguistics Example University"
+    ]
+    assert parsed.metadata.emails == ["ebender@example.edu"]
+
+
 def test_prose_normalization_only_repairs_layout_noise() -> None:
     assert normalize_prose_text("represen-\ntation  uses \u00adsoft hyphens") == (
         "representation uses soft hyphens"
     )
     assert normalize_prose_text("evidence-based result") == "evidence-based result"
+
+
+def test_grobid_prose_preserves_spaces_between_segmented_sentences() -> None:
+    tei = VALID_TEI.replace(
+        b"We tested the system.</s>",
+        (
+            b"We tested the system.</s>"
+            b'<s coords="1,40,132,500,20">It remained stable.</s>'
+        ),
+    )
+
+    parsed = parse_grobid_tei(tei, parser_version="0.9.0")
+
+    assert parsed.chunks[0].text == (
+        "We tested the system. It remained stable."
+    )
+    assert parsed.chunks[0].normalized_text == (
+        "We tested the system. It remained stable."
+    )
+
+
+def test_grobid_collects_anchored_appendix_content_from_tei_back() -> None:
+    tei = VALID_TEI.replace(
+        b"<listBibl>",
+        (
+            b'<div><head coords="1,40,440,300,14">Appendix A</head>'
+            b'<p coords="1,40,460,500,30">Supplementary method.</p></div>'
+            b"<listBibl>"
+        ),
+    )
+
+    parsed = parse_grobid_tei(tei, parser_version="0.9.0")
+
+    appendix = next(
+        chunk for chunk in parsed.chunks if chunk.text == "Supplementary method."
+    )
+    assert appendix.section_path == ["Appendix A"]
+    assert appendix.boxes[0].page == 1
+
+
+def test_region_value_router_recognizes_inline_function_math() -> None:
+    parsed = parse_grobid_tei(VALID_TEI, parser_version="0.9.0")
+    inline_math = parsed.chunks[0].model_copy(
+        update={
+            "text": "We optimize log(softmax(CW T)) for classification.",
+        }
+    )
+    routed_document = parsed.model_copy(update={"chunks": [inline_math]})
+
+    routing = select_specialist_pages(
+        routed_document,
+        page_count=1,
+        short_document_full_scan_pages=0,
+        neighbor_pages=0,
+        max_routed_pages=10,
+        policy_version="region-value-v2",
+    )
+
+    assert "mathematical_text_region" in routing.reasons[1]
+    assert "formula" in routing.allowed_kinds[1]
 
 
 def test_grobid_flags_formula_and_chart_regions_for_specialist_routing() -> None:

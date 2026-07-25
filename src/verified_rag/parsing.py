@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import sqlite3
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
+from statistics import median
 from typing import Any, Iterable, Literal
 
 import httpx
@@ -15,6 +17,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
+from verified_rag.parser_review import insert_parser_review_item
+from verified_rag.policy import stage_policy_fingerprint
 from verified_rag.worker import (
     PermanentStepFailure,
     RetryableStepFailure,
@@ -39,6 +43,40 @@ COORDINATE_SYSTEM = "pdf_units_top_left"
 DEFAULT_MAX_TEI_BYTES = 128 * 1024 * 1024
 PROSE_FIDELITY_POLICY = "tei-prose-fidelity-v1"
 FIGURE_CONTENT_POLICY = "figure-content-v1"
+
+
+def _historical_routing_profile(
+    connection: sqlite3.Connection,
+) -> dict[str, object]:
+    rows = connection.execute(
+        """
+        SELECT wall_seconds, peak_memory_bytes, routed_pages
+        FROM stage_telemetry
+        WHERE step_name = 'I1_parse' AND status = 'completed'
+          AND routed_pages IS NOT NULL AND routed_pages > 0
+        ORDER BY created_at DESC LIMIT 20
+        """
+    ).fetchall()
+    per_page = [
+        float(row["wall_seconds"]) / int(row["routed_pages"])
+        for row in rows
+        if float(row["wall_seconds"]) > 0
+    ]
+    memory = [
+        int(row["peak_memory_bytes"])
+        for row in rows
+        if row["peak_memory_bytes"] is not None
+    ]
+    return {
+        "policy_version": "local-routing-profile-v1",
+        "sample_count": len(rows),
+        "median_stage_seconds_per_routed_page": (
+            round(median(per_page), 6) if per_page else None
+        ),
+        "median_peak_memory_bytes": int(median(memory)) if memory else None,
+        "advisory_only": True,
+        "safety_limits_unchanged": True,
+    }
 
 
 class StrictParseModel(BaseModel):
@@ -139,9 +177,13 @@ class ParsedMetadata(StrictParseModel):
     title: str | None = None
     authors: list[str] = Field(default_factory=list)
     affiliations: list[str] = Field(default_factory=list)
+    emails: list[str] = Field(default_factory=list)
     abstract: str | None = None
     keywords: list[str] = Field(default_factory=list)
     language: str | None = None
+    identifiers: dict[str, str] = Field(default_factory=dict)
+    venue: str | None = None
+    published_date: str | None = None
 
 
 class ParsedNote(StrictParseModel):
@@ -248,6 +290,12 @@ class ParsedReference(StrictParseModel):
     authors: list[str] = Field(default_factory=list)
     year: int | None = Field(default=None, ge=1000, le=9999)
     boxes: list[SourceBox] = Field(default_factory=list)
+    identifiers: dict[str, str] = Field(default_factory=dict)
+    venue: str | None = None
+    volume: str | None = None
+    issue: str | None = None
+    pages: str | None = None
+    publisher: str | None = None
 
 
 class ParsedDocument(StrictParseModel):
@@ -311,13 +359,27 @@ def normalize_prose_text(value: str) -> str:
 def _prose_text(element: ET.Element | None) -> str:
     if element is None:
         return ""
+    sentences = element.findall(".//tei:s", NS)
+    if sentences:
+        return " ".join(
+            sentence_text
+            for sentence in sentences
+            if (sentence_text := _text(sentence))
+        )
     return _text(element)
+
+
+def _prose_source_text(element: ET.Element) -> str:
+    sentences = element.findall(".//tei:s", NS)
+    if sentences:
+        return " ".join("".join(sentence.itertext()) for sentence in sentences)
+    return "".join(element.itertext())
 
 
 def _normalized_element_text(element: ET.Element | None) -> str:
     if element is None:
         return ""
-    return normalize_prose_text("".join(element.itertext()))
+    return normalize_prose_text(_prose_source_text(element))
 
 
 def _xml_id(element: ET.Element) -> str | None:
@@ -385,11 +447,31 @@ def _parse_metadata(root: ET.Element) -> ParsedMetadata:
     if header is None:
         return ParsedMetadata()
     title = _text(header.find(".//tei:titleStmt/tei:title", NS)) or None
-    authors = _unique_text(
-        header.findall(".//tei:titleStmt/tei:author", NS)
+    author_nodes = header.findall(".//tei:titleStmt/tei:author", NS)
+    author_nodes.extend(
+        header.findall(".//tei:sourceDesc//tei:analytic/tei:author", NS)
+    )
+    authors = list(
+        dict.fromkeys(
+            name
+            for author in author_nodes
+            if (name := _metadata_author_name(author))
+        )
     )
     affiliations = _unique_text(
-        header.findall(".//tei:titleStmt//tei:affiliation", NS)
+        [
+            *header.findall(".//tei:titleStmt//tei:affiliation", NS),
+            *[
+                affiliation
+                for author in author_nodes
+                for affiliation in author.findall(".//tei:affiliation", NS)
+            ],
+        ]
+    )
+    emails = _unique_text(
+        email
+        for author in author_nodes
+        for email in author.findall(".//tei:email", NS)
     )
     abstract_node = header.find(".//tei:profileDesc/tei:abstract", NS)
     abstract = _normalized_element_text(abstract_node) or None
@@ -404,14 +486,49 @@ def _parse_metadata(root: ET.Element) -> ParsedMetadata:
             or _text(language_node)
             or None
         )
+    identifiers: dict[str, str] = {}
+    for node in header.findall(".//tei:idno", NS):
+        value = _text(node)
+        if value:
+            key = str(node.attrib.get("type") or "unknown").casefold()
+            identifiers.setdefault(key, value)
+    venue = _text(
+        header.find(".//tei:sourceDesc//tei:monogr/tei:title", NS)
+    ) or None
+    date_node = header.find(".//tei:sourceDesc//tei:imprint/tei:date", NS)
+    published_date = None
+    if date_node is not None:
+        published_date = (
+            date_node.attrib.get("when")
+            or date_node.attrib.get("date")
+            or _text(date_node)
+            or None
+        )
     return ParsedMetadata(
         title=title,
         authors=authors,
         affiliations=affiliations,
+        emails=emails,
         abstract=abstract,
         keywords=keywords,
         language=language,
+        identifiers=identifiers,
+        venue=venue,
+        published_date=published_date,
     )
+
+
+def _metadata_author_name(author: ET.Element) -> str:
+    pers_name = author.find("./tei:persName", NS)
+    if pers_name is None:
+        return _text(author)
+    parts = [
+        _text(node)
+        for node in pers_name.findall("./tei:forename", NS)
+        + pers_name.findall("./tei:surname", NS)
+        if _text(node)
+    ]
+    return " ".join(parts)
 
 
 def _unique_text(elements: Iterable[ET.Element]) -> list[str]:
@@ -583,6 +700,9 @@ def parse_grobid_tei(
     body = root.find(".//tei:text/tei:body", NS)
     if body is not None:
         _collect_chunks(body, [], chunks)
+    back = root.find(".//tei:text/tei:back", NS)
+    if back is not None:
+        _collect_chunks(back, [], chunks)
 
     notes: list[ParsedNote] = []
     for note in root.findall(".//tei:text//tei:note", NS):
@@ -721,6 +841,16 @@ def parse_grobid_tei(
             name = _text(author)
             if name:
                 authors.append(name)
+        identifiers = {
+            str(node.attrib.get("type") or "unknown").casefold(): value
+            for node in bibl.findall(".//tei:idno", NS)
+            if (value := _text(node))
+        }
+        venue = _text(bibl.find(".//tei:monogr/tei:title", NS)) or None
+        volume = _text(bibl.find(".//tei:biblScope[@unit='volume']", NS)) or None
+        issue = _text(bibl.find(".//tei:biblScope[@unit='issue']", NS)) or None
+        pages_value = _text(bibl.find(".//tei:biblScope[@unit='page']", NS)) or None
+        publisher = _text(bibl.find(".//tei:publisher", NS)) or None
         references.append(
             ParsedReference(
                 ordinal=len(references),
@@ -730,6 +860,12 @@ def parse_grobid_tei(
                 authors=authors,
                 year=year,
                 boxes=_element_boxes(bibl),
+                identifiers=identifiers,
+                venue=venue,
+                volume=volume,
+                issue=issue,
+                pages=pages_value,
+                publisher=publisher,
             )
         )
 
@@ -761,7 +897,12 @@ _SPECIALIST_CAPTION = re.compile(
     r"\b(?:table|figure|fig\.?|chart|graph|plot|equation|eq\.?)\s*\(?[A-Z]?\d+",
     re.IGNORECASE,
 )
-_MATH_SIGNAL = re.compile(r"[=∑∫√±≤≥≈]|\b(?:p|r)\s*[<=>]\s*0?\.\d+", re.IGNORECASE)
+_MATH_SIGNAL = re.compile(
+    r"[=∈∑∫√±≤≥≈]"
+    r"|\b(?:p|r)\s*[<=>]\s*0?\.\d+"
+    r"|\b(?:softmax|log|exp|argmax|argmin)\s*\(",
+    re.IGNORECASE,
+)
 
 
 def select_specialist_pages(
@@ -774,6 +915,7 @@ def select_specialist_pages(
     policy_version: Literal[
         "page-recall-v1", "region-value-v2"
     ] = "page-recall-v1",
+    pdf_profile: dict[str, object] | None = None,
 ) -> SpecialistPageSelection:
     """Route specialist work with an auditable page and region-kind policy."""
     if policy_version == "region-value-v2":
@@ -782,6 +924,7 @@ def select_specialist_pages(
             page_count=page_count,
             short_document_full_scan_pages=short_document_full_scan_pages,
             max_routed_pages=max_routed_pages,
+            pdf_profile=pdf_profile,
         )
 
     reasons: dict[int, set[str]] = {}
@@ -847,6 +990,7 @@ def _select_region_value_pages(
     page_count: int,
     short_document_full_scan_pages: int,
     max_routed_pages: int,
+    pdf_profile: dict[str, object] | None = None,
 ) -> SpecialistPageSelection:
     """Route only pages and object kinds where Docling can add information.
 
@@ -898,6 +1042,39 @@ def _select_region_value_pages(
                     )
             if _MATH_SIGNAL.search(chunk.text):
                 add(page, "mathematical_text_region", "formula")
+
+    profile_pages = (
+        pdf_profile.get("pages", [])
+        if isinstance(pdf_profile, dict)
+        else []
+    )
+    for signal in profile_pages:
+        if not isinstance(signal, dict):
+            continue
+        page = int(signal.get("page") or 0)
+        scan_likelihood = float(signal.get("scan_likelihood") or 0.0)
+        image_coverage = float(signal.get("image_coverage") or 0.0)
+        rotation = int(signal.get("rotation") or 0) % 360
+        if scan_likelihood >= 0.75:
+            add(
+                page,
+                "pdf_scan_likelihood",
+                "chart",
+                "figure",
+                "formula",
+                "table",
+            )
+        elif image_coverage >= 0.25:
+            add(page, "pdf_image_coverage", "chart", "figure")
+        if rotation:
+            add(
+                page,
+                "pdf_page_rotation",
+                "chart",
+                "figure",
+                "formula",
+                "table",
+            )
 
     if page_count <= short_document_full_scan_pages:
         for page in range(1, page_count + 1):
@@ -1150,8 +1327,12 @@ class I1ParseHandler:
         with self.database.connection() as connection:
             row = connection.execute(
                 """
-                SELECT dv.pdf_path, dv.page_count
+                SELECT dv.pdf_path, dv.page_count, dv.pdf_profile_json,
+                       dv.source_sha256,
+                       p.title AS registered_title, p.doi AS registered_doi,
+                       p.aliases_json AS registered_aliases_json
                 FROM document_versions dv
+                JOIN papers p ON p.paper_id = dv.paper_id
                 WHERE dv.document_version_id = ? AND dv.paper_id = ?
                 """,
                 (claim.document_version_id, claim.paper_id),
@@ -1165,6 +1346,75 @@ class I1ParseHandler:
 
         parsed = self.client.parse_pdf(pdf_path)
         validate_source_anchors(parsed, expected_page_count=row["page_count"])
+        parsed_title = (parsed.metadata.title or "").strip() or None
+        parsed_doi = next(
+            (
+                value
+                for key, value in parsed.metadata.identifiers.items()
+                if key in {"doi", "digital object identifier"}
+            ),
+            None,
+        )
+
+        def normalized_identity(value: str | None) -> str:
+            return " ".join(
+                re.findall(r"\w+", (value or "").casefold(), flags=re.UNICODE)
+            )
+
+        probable_versions: list[dict[str, object]] = []
+        with self.database.connection() as connection:
+            for candidate in connection.execute(
+                """
+                SELECT p.paper_id, p.title, p.doi, dv.document_version_id,
+                       dv.source_sha256
+                FROM papers p
+                JOIN document_versions dv ON dv.paper_id = p.paper_id
+                WHERE p.paper_id <> ? AND p.status <> 'tombstoned'
+                ORDER BY p.paper_id, dv.created_at
+                """,
+                (claim.paper_id,),
+            ):
+                reasons = []
+                if (
+                    parsed_doi
+                    and candidate["doi"]
+                    and parsed_doi.casefold() == str(candidate["doi"]).casefold()
+                ):
+                    reasons.append("doi")
+                if (
+                    parsed_title
+                    and normalized_identity(parsed_title)
+                    == normalized_identity(candidate["title"])
+                ):
+                    reasons.append("title")
+                if reasons:
+                    probable_versions.append(
+                        {
+                            "paper_id": candidate["paper_id"],
+                            "document_version_id": candidate[
+                                "document_version_id"
+                            ],
+                            "source_sha256": candidate["source_sha256"],
+                            "reasons": reasons,
+                        }
+                    )
+        parsed_aliases = json.loads(row["registered_aliases_json"])
+        if (
+            parsed_title
+            and normalized_identity(parsed_title)
+            != normalized_identity(row["registered_title"])
+            and parsed_title not in parsed_aliases
+        ):
+            parsed_aliases.append(parsed_title)
+        metadata_reconciliation = {
+            "policy_version": "metadata-reconciliation-v1",
+            "registered_title": row["registered_title"],
+            "registered_doi": row["registered_doi"],
+            "parsed_title_alias": parsed_title,
+            "parsed_doi": parsed_doi,
+            "probable_versions": probable_versions,
+            "user_metadata_overwritten": False,
+        }
         routing = select_specialist_pages(
             parsed,
             page_count=row["page_count"],
@@ -1178,12 +1428,46 @@ class I1ParseHandler:
                 else row["page_count"]
             ),
             policy_version=self.settings.docling_routing_policy,
+            pdf_profile=json.loads(row["pdf_profile_json"]),
         )
-        layout = (
-            self.layout_client.parse_pdf(pdf_path, parsed.pages, routing.pages)
-            if self.layout_client is not None and routing.pages
-            else None
-        )
+        run_directory = self.settings.staged_run_dir / claim.run_id
+        run_directory.mkdir(parents=True, exist_ok=True)
+        docling_segment_directory = run_directory / "docling-segments"
+        layout = None
+        layout_failure: dict[str, object] | None = None
+        if self.layout_client is not None and routing.pages:
+            from verified_rag.docling import (
+                DoclingClient,
+                DoclingRejected,
+                DoclingUnavailable,
+            )
+
+            try:
+                if isinstance(self.layout_client, DoclingClient):
+                    layout = self.layout_client.parse_pdf(
+                        pdf_path,
+                        parsed.pages,
+                        routing.pages,
+                        checkpoint_context=(
+                            self.database,
+                            claim.run_id,
+                            claim.document_version_id,
+                            row["source_sha256"],
+                        ),
+                        artifact_directory=docling_segment_directory,
+                    )
+                else:
+                    layout = self.layout_client.parse_pdf(
+                        pdf_path, parsed.pages, routing.pages
+                    )
+            except (DoclingRejected, DoclingUnavailable) as exc:
+                layout_failure = {
+                    "code": exc.code,
+                    "message": str(exc)[:2000],
+                    "degraded_to": "grobid",
+                    "routed_pages": routing.pages,
+                    "requires_review": True,
+                }
         if layout is not None and layout.routed_pages != routing.pages:
             raise SourceAnchorFailure(
                 "Docling output page ranges do not match the immutable routing decision"
@@ -1193,8 +1477,6 @@ class I1ParseHandler:
 
             layout = apply_specialist_region_routing(layout, routing)
         parse_id = new_id("parse")
-        run_directory = self.settings.staged_run_dir / claim.run_id
-        run_directory.mkdir(parents=True, exist_ok=True)
         tei_path = run_directory / "document.tei.xml"
         tei_path.write_bytes(parsed.tei_xml)
         relative_tei_path = tei_path.relative_to(data_root).as_posix()
@@ -1442,6 +1724,172 @@ class I1ParseHandler:
         page_counts = Counter(
             box.page for chunk in parsed.chunks for box in chunk.boxes
         )
+        markdown_cross_check: dict[str, object] | None = None
+        if layout is not None:
+            grobid_tokens = Counter(
+                re.findall(
+                    r"\w+",
+                    "\n".join(chunk.text for chunk in parsed.chunks).casefold(),
+                    flags=re.UNICODE,
+                )
+            )
+            markdown_tokens = Counter(
+                re.findall(r"\w+", layout.markdown.casefold(), flags=re.UNICODE)
+            )
+            shared = sum(
+                min(count, markdown_tokens[token])
+                for token, count in grobid_tokens.items()
+            )
+            total = sum(grobid_tokens.values())
+            markdown_cross_check = {
+                "policy_version": "machine-markdown-cross-check-v1",
+                "authoritative": False,
+                "grobid_token_recall": round(shared / total, 6) if total else None,
+                "grobid_token_count": total,
+                "markdown_token_count": sum(markdown_tokens.values()),
+            }
+        parser_review_items: list[dict[str, object]] = []
+        if layout_failure is not None:
+            parser_review_items.append(
+                {
+                    "object_kind": "document",
+                    "object_key": "specialist-extraction",
+                    "reason_code": "specialist_degraded_to_grobid",
+                    "severity": "high",
+                    "recommended_action": "retry_extraction",
+                    "source_region_id": None,
+                    "evidence": layout_failure,
+                }
+            )
+        if probable_versions:
+            parser_review_items.append(
+                {
+                    "object_kind": "metadata",
+                    "object_key": "document-identity",
+                    "reason_code": "probable_document_version_match",
+                    "severity": "high",
+                    "recommended_action": "confirm_metadata",
+                    "source_region_id": None,
+                    "evidence": {
+                        "parsed_title": parsed_title,
+                        "parsed_doi": parsed_doi,
+                        "probable_versions": probable_versions,
+                    },
+                }
+            )
+        if layout is not None:
+            for diagnostic in layout.item_diagnostics:
+                if not diagnostic.get("requires_review"):
+                    continue
+                parser_review_items.append(
+                    {
+                        "object_kind": str(diagnostic.get("kind") or "document"),
+                        "object_key": (
+                            f"docling-raw:{diagnostic.get('raw_ordinal', 'unknown')}"
+                        ),
+                        "reason_code": str(
+                            diagnostic.get("reason_code")
+                            or "specialist_item_quarantined"
+                        ),
+                        "severity": (
+                            "high"
+                            if diagnostic.get("status") == "quarantined"
+                            else "medium"
+                        ),
+                        "recommended_action": (
+                            "retry_extraction"
+                            if diagnostic.get("status") == "quarantined"
+                            else "correct_transcription"
+                        ),
+                        "source_region_id": None,
+                        "evidence": diagnostic,
+                    }
+                )
+            layout_record_by_ordinal = {
+                record["table"].ordinal: record for record in layout_records
+            }
+            for decision in table_reconciliations:
+                assessment = decision.details.get("omission_assessment", {})
+                if decision.verdict != "material_conflict" and not assessment.get(
+                    "review_recommended"
+                ):
+                    continue
+                hard_veto = bool(assessment.get("hard_veto"))
+                parser_review_items.append(
+                    {
+                        "object_kind": "table",
+                        "object_key": f"specialist:{decision.specialist_ordinal}",
+                        "reason_code": (
+                            "table_material_omission_veto"
+                            if hard_veto
+                            else "table_soft_omission_or_conflict"
+                        ),
+                        "severity": "high" if hard_veto else "medium",
+                        "recommended_action": "compare_payloads",
+                        "source_region_id": layout_record_by_ordinal[
+                            decision.specialist_ordinal
+                        ]["source_region_id"],
+                        "evidence": {
+                            "verdict": decision.verdict,
+                            "selected_payload": decision.details.get(
+                                "recommended_payload"
+                            ),
+                            "overlap": decision.overlap,
+                            "omission_assessment": assessment,
+                        },
+                    }
+                )
+            formula_record_by_ordinal = {
+                record["formula"].ordinal: record for record in formula_records
+            }
+            for decision in formula_reconciliations:
+                if decision.verdict not in {"material_conflict", "insufficient"}:
+                    continue
+                parser_review_items.append(
+                    {
+                        "object_kind": "formula",
+                        "object_key": f"specialist:{decision.specialist_ordinal}",
+                        "reason_code": f"formula_{decision.verdict}",
+                        "severity": (
+                            "high"
+                            if decision.verdict == "material_conflict"
+                            else "medium"
+                        ),
+                        "recommended_action": "correct_transcription",
+                        "source_region_id": formula_record_by_ordinal[
+                            decision.specialist_ordinal
+                        ]["source_region_id"],
+                        "evidence": {
+                            "verdict": decision.verdict,
+                            "overlap": decision.overlap,
+                            "details": decision.details,
+                        },
+                    }
+                )
+            figure_record_by_ordinal = {
+                record["figure"].ordinal: record for record in figure_records
+            }
+            for specialist_ordinal, structure_ordinal in (
+                conditional_selection.figure_grobid_payload_by_specialist.items()
+            ):
+                parser_review_items.append(
+                    {
+                        "object_kind": figure_record_by_ordinal[
+                            specialist_ordinal
+                        ]["figure"].kind,
+                        "object_key": f"specialist:{specialist_ordinal}",
+                        "reason_code": "figure_payload_fallback",
+                        "severity": "medium",
+                        "recommended_action": "compare_payloads",
+                        "source_region_id": figure_record_by_ordinal[
+                            specialist_ordinal
+                        ]["source_region_id"],
+                        "evidence": {
+                            "selected_payload": "structure",
+                            "structure_ordinal": structure_ordinal,
+                        },
+                    }
+                )
         page_map = {
             "coordinate_system": COORDINATE_SYSTEM,
             "pages": [page.model_dump() for page in parsed.pages],
@@ -1449,6 +1897,7 @@ class I1ParseHandler:
             "specialist_routing": routing.model_dump(),
             "prose_fidelity_policy": PROSE_FIDELITY_POLICY,
             "tei_feature_audit": parsed.tei_feature_audit,
+            "machine_markdown_cross_check": markdown_cross_check,
         }
 
         def persist(connection: sqlite3.Connection) -> None:
@@ -1471,10 +1920,19 @@ class I1ParseHandler:
                     tei_sha256,
                     len(parsed.pages),
                     canonical_json(page_map),
-                    canonical_json(parsed.metadata.model_dump()),
+                    canonical_json(
+                        {
+                            **parsed.metadata.model_dump(),
+                            "reconciliation": metadata_reconciliation,
+                        }
+                    ),
                     created_at,
                     created_at,
                 ),
+            )
+            connection.execute(
+                "UPDATE papers SET aliases_json = ? WHERE paper_id = ?",
+                (canonical_json(parsed_aliases), claim.paper_id),
             )
             if layout is not None:
                 for artifact_kind, artifact_uri, checksum in (
@@ -2065,13 +2523,49 @@ class I1ParseHandler:
                             created_at,
                         ),
                     )
+                for review_item in parser_review_items:
+                    insert_parser_review_item(
+                        connection,
+                        run_id=claim.run_id,
+                        parse_id=parse_id,
+                        document_version_id=claim.document_version_id,
+                        object_kind=str(review_item["object_kind"]),
+                        object_key=str(review_item["object_key"]),
+                        reason_code=str(review_item["reason_code"]),
+                        severity=str(review_item["severity"]),
+                        recommended_action=str(
+                            review_item["recommended_action"]
+                        ),
+                        evidence=dict(review_item["evidence"]),
+                        source_region_id=review_item["source_region_id"],
+                        created_at=created_at,
+                    )
+            elif parser_review_items:
+                for review_item in parser_review_items:
+                    insert_parser_review_item(
+                        connection,
+                        run_id=claim.run_id,
+                        parse_id=parse_id,
+                        document_version_id=claim.document_version_id,
+                        object_kind=str(review_item["object_kind"]),
+                        object_key=str(review_item["object_key"]),
+                        reason_code=str(review_item["reason_code"]),
+                        severity=str(review_item["severity"]),
+                        recommended_action=str(
+                            review_item["recommended_action"]
+                        ),
+                        evidence=dict(review_item["evidence"]),
+                        source_region_id=None,
+                        created_at=created_at,
+                    )
             for reference in parsed.references:
                 connection.execute(
                     """
                     INSERT INTO parsed_references (
                       reference_id, parse_id, ordinal, raw_text, title, doi,
-                      authors_json, year, bbox_json, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                      authors_json, year, bbox_json, reference_metadata_json,
+                      created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         new_id("reference"),
@@ -2085,6 +2579,16 @@ class I1ParseHandler:
                         canonical_json([box.model_dump() for box in reference.boxes])
                         if reference.boxes
                         else None,
+                        canonical_json(
+                            {
+                                "identifiers": reference.identifiers,
+                                "venue": reference.venue,
+                                "volume": reference.volume,
+                                "issue": reference.issue,
+                                "pages": reference.pages,
+                                "publisher": reference.publisher,
+                            }
+                        ),
                         created_at,
                     ),
                 )
@@ -2105,6 +2609,35 @@ class I1ParseHandler:
                 ),
             )
 
+        with self.database.connection() as connection:
+            parse_policy_fingerprint = stage_policy_fingerprint(
+                connection,
+                self.settings,
+                config_version=claim.config_version,
+                stage_name="I1_parse",
+                policy_versions={
+                    "figure_content": FIGURE_CONTENT_POLICY,
+                    "formula_reconciliation": (
+                        FORMULA_RECONCILIATION_POLICY
+                        if layout is not None
+                        else "disabled"
+                    ),
+                    "prose_fidelity": PROSE_FIDELITY_POLICY,
+                    "routing": routing.policy_version,
+                    "selection": (
+                        conditional_selection.policy_version
+                        if conditional_selection is not None
+                        else "grobid-only"
+                    ),
+                    "table_reconciliation": (
+                        RECONCILIATION_POLICY
+                        if layout is not None
+                        else "disabled"
+                    ),
+                },
+            )
+            routing_runtime_profile = _historical_routing_profile(connection)
+
         return StepOutcome(
             next_step="I2_extract",
             target_status="queued",
@@ -2117,14 +2650,45 @@ class I1ParseHandler:
                 "note_count": len(parsed.notes),
                 "prose_fidelity_policy": PROSE_FIDELITY_POLICY,
                 "tei_feature_audit": parsed.tei_feature_audit,
+                "policy_fingerprint": parse_policy_fingerprint,
+                "routed_pages": routing.pages,
+                "tei_bytes": len(parsed.tei_xml),
+                "docling_bytes": len(layout.raw_json) if layout is not None else 0,
+                "isolated_process_usage": (
+                    layout.resource_usage if layout is not None else {}
+                ),
+                "markdown_bytes": (
+                    len(layout.markdown.encode("utf-8"))
+                    if layout is not None
+                    else 0
+                ),
                 "table_count": len(parsed.tables),
                 "specialist_table_count": len(layout.tables) if layout is not None else 0,
                 "specialist_routed_pages": routing.pages,
                 "specialist_routing_policy": routing.policy_version,
                 "specialist_routing_reasons": routing.reasons,
                 "specialist_routing_allowed_kinds": routing.allowed_kinds,
+                "specialist_routing_runtime_profile": routing_runtime_profile,
                 "specialist_routing_filter": (
                     layout.routing_filter if layout is not None else {}
+                ),
+                "specialist_status": (
+                    "completed"
+                    if layout is not None
+                    else (
+                        "degraded_to_grobid"
+                        if layout_failure is not None
+                        else "not_invoked"
+                    )
+                ),
+                "specialist_failure": layout_failure,
+                "specialist_item_diagnostics": (
+                    layout.item_diagnostics if layout is not None else []
+                ),
+                "docling_segment_directory": (
+                    docling_segment_directory.relative_to(data_root).as_posix()
+                    if docling_segment_directory.is_dir()
+                    else None
                 ),
                 "conditional_selection_policy": (
                     conditional_selection.policy_version
@@ -2182,6 +2746,8 @@ class I1ParseHandler:
                 "docling_path": relative_docling_path,
                 "machine_markdown_path": relative_markdown_path,
                 "reference_count": len(parsed.references),
+                "parser_review_queue_count": len(parser_review_items),
+                "parser_review_policy": "review-aware-quality-v1",
             },
             persist=persist,
         )

@@ -308,6 +308,9 @@ class CorpusIndexBuilder:
             config_version = ensure_default_config(connection, self.settings)
             chunks = [dict(row) for row in connection.execute(self._chunk_query())]
             summaries = [dict(row) for row in connection.execute(self._summary_query())]
+            evidence_records = [
+                dict(row) for row in connection.execute(self._evidence_query())
+            ]
             active_run_ids = sorted(
                 row["active_run_id"]
                 for row in connection.execute(
@@ -327,6 +330,7 @@ class CorpusIndexBuilder:
             "active_run_ids": active_run_ids,
             "chunk_count": len(chunks),
             "summary_count": len(summaries),
+            "evidence_record_count": len(evidence_records),
         }
         with self.database.connection() as connection, connection:
             connection.execute(
@@ -347,14 +351,22 @@ class CorpusIndexBuilder:
             )
 
         try:
-            texts = [str(item["text"]) for item in chunks + summaries]
+            texts = [
+                str(item["text"])
+                for item in chunks + summaries + evidence_records
+            ]
             vectors = self.embeddings.embed(texts)
             dimension = len(vectors[0])
             chunk_vectors = vectors[: len(chunks)]
-            summary_vectors = vectors[len(chunks) :]
+            summary_vectors = vectors[len(chunks) : len(chunks) + len(summaries)]
+            evidence_vectors = vectors[len(chunks) + len(summaries) :]
             for item, vector in zip(chunks, chunk_vectors, strict=True):
                 item["vector"] = vector
             for item, vector in zip(summaries, summary_vectors, strict=True):
+                item["vector"] = vector
+            for item, vector in zip(
+                evidence_records, evidence_vectors, strict=True
+            ):
                 item["vector"] = vector
 
             db = lancedb.connect(str(absolute_uri))
@@ -362,11 +374,25 @@ class CorpusIndexBuilder:
             summary_table = db.create_table(
                 "summaries", data=summaries, mode="overwrite"
             )
+            evidence_table = (
+                db.create_table(
+                    "evidence", data=evidence_records, mode="overwrite"
+                )
+                if evidence_records
+                else None
+            )
             chunk_table.create_index("text", config=FTS(), replace=True)
             summary_table.create_index("text", config=FTS(), replace=True)
-            if chunk_table.count_rows() != len(
-                chunks
-            ) or summary_table.count_rows() != len(summaries):
+            if evidence_table is not None:
+                evidence_table.create_index("text", config=FTS(), replace=True)
+            if (
+                chunk_table.count_rows() != len(chunks)
+                or summary_table.count_rows() != len(summaries)
+                or (
+                    evidence_table is not None
+                    and evidence_table.count_rows() != len(evidence_records)
+                )
+            ):
                 raise CorpusIndexError(
                     "The staged corpus index failed its row-count check"
                 )
@@ -377,7 +403,14 @@ class CorpusIndexBuilder:
                 "embedding_dimension": dimension,
                 "record_ids_sha256": hashlib.sha256(
                     canonical_json(
-                        sorted([str(item["record_id"]) for item in chunks + summaries])
+                        sorted(
+                            [
+                                str(item["record_id"])
+                                for item in chunks
+                                + summaries
+                                + evidence_records
+                            ]
+                        )
                     ).encode("utf-8")
                 ).hexdigest(),
             }
@@ -395,6 +428,15 @@ class CorpusIndexBuilder:
                     """,
                     (dimension, canonical_json(manifest), activated_at, generation_id),
                 )
+                connection.execute(
+                    """
+                    UPDATE retrieval_refresh_queue
+                    SET status = 'completed', corpus_index_generation_id = ?,
+                        error_message = NULL, updated_at = ?
+                    WHERE status IN ('pending','running')
+                    """,
+                    (generation_id, activated_at),
+                )
             return {
                 "corpus_index_generation_id": generation_id,
                 "backend": "lancedb",
@@ -410,6 +452,14 @@ class CorpusIndexBuilder:
                     WHERE corpus_index_generation_id = ? AND status = 'staged'
                     """,
                     (str(exc), generation_id),
+                )
+                connection.execute(
+                    """
+                    UPDATE retrieval_refresh_queue
+                    SET status = 'failed', error_message = ?, updated_at = ?
+                    WHERE status IN ('pending','running')
+                    """,
+                    (str(exc), utc_now()),
                 )
             if isinstance(exc, CorpusIndexError):
                 raise
@@ -433,16 +483,59 @@ class CorpusIndexBuilder:
     @staticmethod
     def _summary_query() -> str:
         return """
-        SELECT ('summary:' || e.extraction_id) AS record_id, 'summary' AS record_kind,
-               p.active_run_id AS run_id, p.paper_id, p.title,
+        SELECT rr.retrieval_record_id AS record_id,
+               rr.record_kind,
+               rr.run_id, rr.paper_id AS paper_id, p.title,
+               rr.document_version_id, rr.extraction_id, NULL AS chunk_id,
+               rr.span_id, NULL AS section, NULL AS page_start, NULL AS page_end,
+               rr.text_content AS text, rr.verification_status, rr.rank_weight,
+               rr.metadata_json
+        FROM retrieval_records rr
+        JOIN papers p ON p.paper_id = rr.paper_id
+        WHERE rr.status = 'active'
+          AND rr.record_kind IN ('verified_summary','navigation_summary')
+          AND p.status = 'active' AND p.active_run_id = rr.run_id
+        UNION ALL
+        SELECT ('summary:' || e.extraction_id) AS record_id,
+               'navigation_summary' AS record_kind,
+               p.active_run_id AS run_id, p.paper_id AS paper_id, p.title,
                e.document_version_id, e.extraction_id, NULL AS chunk_id,
                NULL AS span_id, NULL AS section, NULL AS page_start, NULL AS page_end,
                (p.title || '\n' || coalesce(p.abstract_text, '') || '\n' ||
-                coalesce(e.navigation_summary, '')) AS text
+                coalesce(e.navigation_summary, '')) AS text,
+               'unverified' AS verification_status, 0.4 AS rank_weight,
+               '{"legacy_fallback":true}' AS metadata_json
         FROM papers p
         JOIN extractions e ON e.paper_id = p.paper_id AND e.is_current = 1
         WHERE p.status = 'active' AND p.active_run_id = e.run_id
-        ORDER BY p.paper_id
+          AND NOT EXISTS (
+            SELECT 1 FROM retrieval_records rr
+            WHERE rr.paper_id = p.paper_id AND rr.status = 'active'
+              AND rr.record_kind IN ('verified_summary','navigation_summary')
+          )
+        ORDER BY 4, 2
+        """
+
+    @staticmethod
+    def _evidence_query() -> str:
+        return """
+        SELECT rr.retrieval_record_id AS record_id,
+               rr.record_kind, rr.run_id, rr.paper_id, p.title,
+               rr.document_version_id, rr.extraction_id,
+               NULL AS chunk_id, rr.span_id,
+               json_extract(rr.metadata_json, '$.section') AS section,
+               json_extract(rr.metadata_json, '$.page_start') AS page_start,
+               json_extract(rr.metadata_json, '$.page_end') AS page_end,
+               rr.text_content AS text, rr.verification_status,
+               rr.rank_weight, rr.metadata_json
+        FROM retrieval_records rr
+        JOIN papers p ON p.paper_id = rr.paper_id
+        WHERE rr.status = 'active'
+          AND rr.record_kind IN (
+            'verified_claim','table_cell','study_attribute'
+          )
+          AND p.status = 'active' AND p.active_run_id = rr.run_id
+        ORDER BY rr.paper_id, rr.record_kind, rr.source_id
         """
 
 
@@ -488,6 +581,17 @@ class CorpusRetrievalService:
             ),
             "structured_claim": self._structured_claim_search(query, channel_limit),
         }
+        try:
+            evidence_table = db.open_table("evidence")
+        except (KeyError, ValueError):
+            evidence_table = None
+        if evidence_table is not None:
+            channels["verified_evidence_lexical"] = self._lance_search(
+                evidence_table, query, "fts", active_runs, channel_limit
+            )
+            channels["verified_evidence_dense"] = self._lance_search(
+                evidence_table, vector, "vector", active_runs, channel_limit
+            )
         candidates = self._fuse_by_paper(channels, limit)
         manifest = self._json(generation["manifest_json"])
         generation_runs = set(manifest.get("active_run_ids", []))
@@ -588,7 +692,8 @@ class CorpusRetrievalService:
                         "evidence": [],
                     },
                 )
-                candidate["rrf_score"] = float(candidate["rrf_score"]) + 1 / (
+                weight = float(item.get("rank_weight") or 1.0)
+                candidate["rrf_score"] = float(candidate["rrf_score"]) + weight / (
                     RRF_K + rank
                 )
                 candidate["channels"].append({"channel": channel, "rank": rank})
@@ -601,6 +706,14 @@ class CorpusRetrievalService:
                             "page_start": item.get("page_start"),
                             "span_id": item.get("span_id"),
                             "channel": channel,
+                            "verification_status": item.get(
+                                "verification_status"
+                            ),
+                            "metadata": (
+                                json.loads(item["metadata_json"])
+                                if item.get("metadata_json")
+                                else None
+                            ),
                         }
                     )
         ranked = sorted(

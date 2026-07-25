@@ -35,6 +35,7 @@ from verified_rag.extraction import (
     OpenAICompatibleExtractionProvider,
     resolve_evidence,
 )
+from verified_rag.feedback import HumanFeedbackService
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.lookup import LookupService, PaperNotFound
 from verified_rag.review import ManualReviewService, ReviewError
@@ -522,11 +523,45 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(
         tables = connection.execute(
             "SELECT cells_json, extraction_status FROM parsed_tables"
         ).fetchone()
+        telemetry = connection.execute(
+            """
+            SELECT step_name, status FROM stage_telemetry
+            WHERE run_id = ? ORDER BY step_name
+            """,
+            (registration.run_id,),
+        ).fetchall()
+        retrieval_records = connection.execute(
+            """
+            SELECT record_kind, verification_status, status
+            FROM retrieval_records WHERE run_id = ?
+            """,
+            (registration.run_id,),
+        ).fetchall()
+        refresh = connection.execute(
+            "SELECT status FROM retrieval_refresh_queue WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
     assert run["status"] == "active"
     assert generation["status"] == "active"
     assert (settings.data_dir.resolve() / generation["index_path"]).is_file()
     assert tables["extraction_status"] == "structured"
     assert "Accuracy" in tables["cells_json"]
+    assert {row["step_name"] for row in telemetry} == {
+        "I1_parse",
+        "I2_extract",
+        "I3_verify",
+        "I6_activate",
+    }
+    assert all(row["status"] == "completed" for row in telemetry)
+    assert {
+        "verified_claim",
+        "table_cell",
+        "study_attribute",
+        "verified_summary",
+        "navigation_summary",
+    }.issubset({row["record_kind"] for row in retrieval_records})
+    assert all(row["status"] == "active" for row in retrieval_records)
+    assert refresh["status"] == "pending"
 
 
 def test_numeric_mismatch_fails_before_contextual_verification(
@@ -603,7 +638,8 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
     assert built["backend"] == "lancedb"
     assert built["embedding_dimension"] == 4
     assert built["chunk_count"] >= 1
-    assert built["summary_count"] == 1
+    assert built["summary_count"] == 2
+    assert built["evidence_record_count"] >= 3
     assert result["strategy"] == "corpus_hybrid_rrf_v1"
     assert result["generation_current"] is True
     assert result["active_corpus_papers"] == 1
@@ -752,8 +788,55 @@ def test_single_paper_upload_to_cited_answer_and_abstention_loop(
         assert payload["abstained"] is False
         assert payload["answer_claims"][0]["citations"][0]["span_id"]
         persisted = client.get(f"/api/query-runs/{payload['query_run_id']}")
-        assert persisted.status_code == 200
-        assert persisted.json()["retrieval"]["corpus_boundary"] == "one_active_paper"
+    assert persisted.status_code == 200
+    assert persisted.json()["retrieval"]["corpus_boundary"] == "one_active_paper"
+
+
+def test_human_feedback_becomes_reviewable_fixture_not_runtime_authority(
+    database: Database, settings
+) -> None:
+    registration, _worker = run_i1_i2_i3_i6(database, settings)
+    answer = AskService(database, settings, TrialAnswerProvider()).ask(
+        paper=registration.paper_id,
+        question="What accuracy was reported?",
+    )
+    answer_claim = answer["answer_claims"][0]
+    feedback = HumanFeedbackService(database)
+
+    submitted = feedback.submit_answer_claim(
+        query_run_id=answer["query_run_id"],
+        answer_claim_key=answer_claim["answer_claim_key"],
+        verdict="partially_supported",
+        reason="The value is supported, but its qualifier needs review.",
+        labels_version="human-feedback-test-v1",
+    )
+    candidates = feedback.list_candidates()
+    decided = feedback.decide_candidate(
+        submitted["fixture_candidate_id"],
+        status="accepted",
+    )
+
+    assert submitted["runtime_policy_changed"] is False
+    assert len(candidates) == 1
+    assert candidates[0]["fixture"]["expected_verdict"] == "partially_supported"
+    assert decided["status"] == "accepted"
+    assert decided["runtime_policy_changed"] is False
+    with database.connection() as connection:
+        reviewer_verdict = connection.execute(
+            """
+            SELECT DISTINCT reviewer_verdict FROM answer_claims
+            WHERE query_run_id = ? AND answer_claim_key = ?
+            """,
+            (answer["query_run_id"], answer_claim["answer_claim_key"]),
+        ).fetchone()[0]
+        accepted = connection.execute(
+            """
+            SELECT count(*) FROM evaluation_fixture_candidates
+            WHERE status = 'accepted'
+            """
+        ).fetchone()[0]
+    assert reviewer_verdict == "partially_supported"
+    assert accepted == 1
 
 
 def test_multi_paper_ask_synthesizes_only_selected_verified_ledgers(

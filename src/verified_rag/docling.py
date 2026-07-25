@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import os
 import re
 import tempfile
 import unicodedata
@@ -16,6 +17,8 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from verified_rag.config import Settings, canonical_json
+from verified_rag.db import Database, utc_now
+from verified_rag.ids import new_id
 from verified_rag.isolated_process import IsolationError, IsolationTimeout, run_isolated_python
 from verified_rag.parsing import (
     FIGURE_CONTENT_POLICY,
@@ -33,9 +36,9 @@ from verified_rag.parsing import (
 from verified_rag.worker import PermanentStepFailure, RetryableStepFailure
 
 
-RECONCILIATION_POLICY = "table-cell-v2"
+RECONCILIATION_POLICY = "table-cell-v3"
 FORMULA_RECONCILIATION_POLICY = "formula-symbol-v2"
-CONDITIONAL_SELECTION_POLICY = "cell-aware-fusion-v3"
+CONDITIONAL_SELECTION_POLICY = "review-aware-fusion-v4"
 
 
 class DoclingUnavailable(RetryableStepFailure):
@@ -60,6 +63,7 @@ class _Envelope(BaseModel):
 
     parser_name: Literal["docling"]
     parser_version: str = Field(min_length=1)
+    execution: dict[str, Any] = Field(default_factory=dict)
     segments: list[_Segment] = Field(min_length=1)
 
 
@@ -92,6 +96,7 @@ class DoclingParse:
     routed_pages: list[int]
     resource_usage: dict[str, int | float | str] = field(default_factory=dict)
     routing_filter: dict[str, int | str] = field(default_factory=dict)
+    item_diagnostics: list[dict[str, object]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -387,6 +392,8 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
     figures: list[ParsedFigure] = []
     routed_pages: set[int] = set()
     markdown_parts: list[str] = []
+    item_diagnostics: list[dict[str, object]] = []
+    raw_formula_ordinal = 0
     for segment in envelope.segments:
         if segment.page_end < segment.page_start:
             raise DoclingRejected("Docling segment page range is reversed")
@@ -407,9 +414,48 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
         for item in _required_list(segment.document, "texts"):
             if not isinstance(item, dict) or item.get("label") != "formula":
                 continue
-            formula = _adapt_formula(item, len(formulas), surfaces)
-            _validate_segment_boxes(formula.boxes, segment)
+            source_pages = _diagnostic_pages(item)
+            text = item.get("text")
+            original = item.get("orig")
+            recovered_from_original = (
+                not isinstance(text, str)
+                or not text.strip()
+            ) and isinstance(original, str) and bool(original.strip())
+            try:
+                formula = _adapt_formula(item, len(formulas), surfaces)
+                _validate_segment_boxes(formula.boxes, segment)
+            except DoclingRejected as exc:
+                item_diagnostics.append(
+                    {
+                        "kind": "formula",
+                        "raw_ordinal": raw_formula_ordinal,
+                        "status": "quarantined",
+                        "reason_code": "formula_missing_or_invalid_symbolic_text",
+                        "message": str(exc),
+                        "pages": source_pages,
+                        "segment_page_start": segment.page_start,
+                        "segment_page_end": segment.page_end,
+                        "requires_review": True,
+                    }
+                )
+                raw_formula_ordinal += 1
+                continue
+            if recovered_from_original:
+                item_diagnostics.append(
+                    {
+                        "kind": "formula",
+                        "raw_ordinal": raw_formula_ordinal,
+                        "adapted_ordinal": formula.ordinal,
+                        "status": "recovered",
+                        "reason_code": "formula_text_recovered_from_orig",
+                        "pages": source_pages,
+                        "segment_page_start": segment.page_start,
+                        "segment_page_end": segment.page_end,
+                        "requires_review": True,
+                    }
+                )
             formulas.append(formula)
+            raw_formula_ordinal += 1
         for item in _required_list(segment.document, "pictures"):
             figure = _adapt_picture(
                 item,
@@ -433,6 +479,7 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
         formulas=formulas,
         figures=figures,
         routed_pages=sorted(routed_pages),
+        item_diagnostics=item_diagnostics,
     )
 
 
@@ -648,13 +695,47 @@ def _adapt_formula(
     surfaces: dict[int, PageSurface],
 ) -> ParsedFormula:
     text = item.get("text")
-    if not isinstance(text, str) or not text.strip():
+    original = item.get("orig")
+    symbolic = (
+        text.strip()
+        if isinstance(text, str) and text.strip()
+        else (
+            original.strip()
+            if isinstance(original, str) and original.strip()
+            else ""
+        )
+    )
+    if not symbolic:
         raise DoclingRejected(f"Docling formula {ordinal} has no symbolic text")
     return ParsedFormula(
         ordinal=ordinal,
-        latex=text.strip(),
+        latex=symbolic,
         boxes=_boxes(item.get("prov"), surfaces, label=f"formula {ordinal}"),
+        confidence=(
+            1.0
+            if isinstance(text, str) and bool(text.strip())
+            else 0.35
+        ),
+        source_text=(
+            original.strip()
+            if isinstance(original, str) and original.strip()
+            else symbolic
+        ),
     )
+
+
+def _diagnostic_pages(item: dict[str, Any]) -> list[int]:
+    provenance = item.get("prov")
+    if not isinstance(provenance, list):
+        return []
+    pages = {
+        int(value["page_no"])
+        for value in provenance
+        if isinstance(value, dict)
+        and isinstance(value.get("page_no"), int)
+        and int(value["page_no"]) > 0
+    }
+    return sorted(pages)
 
 
 def _adapt_picture(
@@ -1104,6 +1185,19 @@ def reconcile_tables(
             _table_text_tokens(structure),
             _table_text_tokens(specialist),
         )
+        semantic_text_comparison = _multiset_metrics(
+            _table_non_numeric_tokens(structure),
+            _table_non_numeric_tokens(specialist),
+        )
+        omission_assessment = _table_omission_assessment(
+            structure,
+            specialist,
+            structure_validation=structure_validation,
+            specialist_validation=specialist_validation,
+            cell_comparison=cell_comparison,
+            numeric_comparison=numeric_comparison,
+            absolute_numeric_comparison=absolute_numeric_comparison,
+        )
         results.append(
             TableReconciliation(
                 specialist.ordinal,
@@ -1122,14 +1216,19 @@ def reconcile_tables(
                         absolute_numeric_comparison
                     ),
                     "text_comparison": text_comparison,
+                    "semantic_text_comparison": semantic_text_comparison,
+                    "omission_assessment": omission_assessment,
                     "recommended_payload": _recommend_table_payload(
                         verdict=verdict,
                         structure_validation=structure_validation,
                         specialist_validation=specialist_validation,
+                        cell_comparison=cell_comparison,
                         numeric_comparison=numeric_comparison,
                         absolute_numeric_comparison=(
                             absolute_numeric_comparison
                         ),
+                        text_comparison=semantic_text_comparison,
+                        omission_assessment=omission_assessment,
                     ),
                 },
             )
@@ -1174,6 +1273,21 @@ def _table_text_tokens(table: ParsedTable) -> list[str]:
     ]
 
 
+def _table_non_numeric_tokens(table: ParsedTable) -> list[str]:
+    tokens = [
+        token.casefold()
+        for cell in sorted(
+            table.cells, key=lambda value: (value.row, value.column)
+        )
+        for token in re.findall(
+            r"[a-z]+(?:[-'][a-z]+)*",
+            _normalize_table_text(cell.text),
+            flags=re.IGNORECASE,
+        )
+    ]
+    return [token for token in tokens if token not in {"table", "figure"}]
+
+
 def _table_numeric_tokens(
     table: ParsedTable,
     *,
@@ -1189,6 +1303,100 @@ def _table_numeric_tokens(
         )
     ]
     return [value.lstrip("+-") for value in values] if absolute else values
+
+
+def _table_key_tokens(table: ParsedTable) -> list[str]:
+    """Return likely headers and row identifiers, excluding body prose noise.
+
+    GROBID tables do not always carry explicit header roles, so the first
+    occupied column is also treated as a key column.  These keys are used as a
+    conservative semantic omission check; numeric evidence is checked
+    separately and always remains a hard veto.
+    """
+    first_column = min((cell.column for cell in table.cells), default=0)
+    first_row = min((cell.row for cell in table.cells), default=0)
+    rows_with_numbers = {
+        cell.row
+        for cell in table.cells
+        if _TABLE_NUMERIC_TOKEN.search(_normalize_table_text(cell.text))
+    }
+    selected = [
+        cell
+        for cell in table.cells
+        if "header" in (cell.role or "").casefold()
+        or (
+            cell.column == first_column
+            and (cell.row == first_row or cell.row in rows_with_numbers)
+        )
+    ]
+    tokens = [
+        token.casefold()
+        for cell in sorted(selected, key=lambda value: (value.row, value.column))
+        for token in re.findall(
+            r"[a-z]+(?:[-'][a-z]+)*",
+            _normalize_table_text(cell.text),
+            flags=re.IGNORECASE,
+        )
+    ]
+    return [token for token in tokens if token not in {"table", "figure"}]
+
+
+def _table_omission_assessment(
+    structure: ParsedTable,
+    specialist: ParsedTable,
+    *,
+    structure_validation: dict[str, object],
+    specialist_validation: dict[str, object],
+    cell_comparison: dict[str, int],
+    numeric_comparison: dict[str, float],
+    absolute_numeric_comparison: dict[str, float],
+) -> dict[str, object]:
+    key_comparison = _multiset_metrics(
+        _table_key_tokens(structure),
+        _table_non_numeric_tokens(specialist),
+    )
+    hard_veto_reasons: list[str] = []
+    review_reasons: list[str] = []
+    split_sign_recovered = (
+        float(absolute_numeric_comparison["recall"]) >= 0.999
+        and any(
+            _normalize_table_text(cell.text) in {"+", "-"}
+            for cell in specialist.cells
+        )
+    )
+    structure_has_numbers = bool(_table_numeric_tokens(structure))
+    if (
+        structure_has_numbers
+        and
+        float(numeric_comparison["recall"]) < 0.999
+        and not split_sign_recovered
+    ):
+        hard_veto_reasons.append("signed_numeric_evidence_omitted")
+    if (
+        _table_key_tokens(structure)
+        and float(key_comparison["recall"]) < 0.80
+    ):
+        hard_veto_reasons.append("material_header_or_row_key_omitted")
+    if not bool(specialist_validation["valid"]):
+        hard_veto_reasons.append("specialist_grid_invalid")
+    if int(cell_comparison["structure_only_cells"]) > 0:
+        review_reasons.append("structure_only_cells")
+    if float(key_comparison["recall"]) < 0.999:
+        review_reasons.append("partial_header_or_row_key_recall")
+    if not bool(structure_validation["valid"]):
+        review_reasons.append("structure_grid_invalid")
+    return {
+        "policy_version": RECONCILIATION_POLICY,
+        "hard_veto": bool(hard_veto_reasons),
+        "hard_veto_reasons": hard_veto_reasons,
+        "review_recommended": bool(review_reasons),
+        "review_reasons": review_reasons,
+        "key_comparison": key_comparison,
+        "split_sign_recovered": split_sign_recovered,
+        "structure_only_cells": int(
+            cell_comparison["structure_only_cells"]
+        ),
+    }
 
 
 def _compare_table_cells(
@@ -1220,22 +1428,24 @@ def _recommend_table_payload(
     verdict: str,
     structure_validation: dict[str, object],
     specialist_validation: dict[str, object],
+    cell_comparison: dict[str, int],
     numeric_comparison: dict[str, float],
     absolute_numeric_comparison: dict[str, float],
+    text_comparison: dict[str, float],
+    omission_assessment: dict[str, object],
 ) -> str:
     if not bool(specialist_validation["valid"]):
         return "structure"
-    if not bool(structure_validation["valid"]):
-        return "specialist"
     if verdict in {"exact", "normalized_equivalent"}:
         return "specialist"
 
     structure_numbers = int(structure_validation["numeric_token_count"])
     specialist_numbers = int(specialist_validation["numeric_token_count"])
-    specialist_preserves_structure = (
-        structure_numbers == 0
-        or float(numeric_comparison["recall"]) >= 0.999
+    specialist_preserves_structure = not bool(
+        omission_assessment["hard_veto"]
     )
+    if not bool(structure_validation["valid"]):
+        return "specialist" if specialist_preserves_structure else "structure"
     specialist_quality = float(specialist_validation["quality_score"])
     structure_quality = float(structure_validation["quality_score"])
     if (
@@ -1250,6 +1460,7 @@ def _recommend_table_payload(
         specialist_columns > structure_columns
         and specialist_numbers >= structure_numbers
         and float(absolute_numeric_comparison["recall"]) >= 0.999
+        and specialist_preserves_structure
         and specialist_quality > structure_quality
     ):
         return "specialist"
@@ -1595,6 +1806,45 @@ def _formula_overlap(left: ParsedFormula, right: ParsedFormula) -> float:
     return best
 
 
+def _docling_recovery_allowed(exc: Exception) -> bool:
+    if isinstance(exc, DoclingUnavailable):
+        return True
+    message = str(exc).casefold()
+    permanent_configuration_errors = (
+        "not installed",
+        "install the layout extra",
+        "requires at least one routed source page",
+        "exceeds the configured",
+        "changed between page segments",
+    )
+    return not any(value in message for value in permanent_configuration_errors)
+
+
+def _with_recovery_diagnostic(
+    parsed: DoclingParse,
+    *,
+    strategy: str,
+    initial_error: Exception,
+) -> DoclingParse:
+    diagnostic = {
+        "kind": "document",
+        "status": "recovered",
+        "reason_code": "docling_segment_recovery",
+        "strategy": strategy,
+        "message": str(initial_error)[:2000],
+        "pages": parsed.routed_pages,
+        "requires_review": True,
+    }
+    return replace(
+        parsed,
+        item_diagnostics=[*parsed.item_diagnostics, diagnostic],
+        resource_usage={
+            **parsed.resource_usage,
+            "recovery_strategy": strategy,
+        },
+    )
+
+
 class DoclingClient:
     def __init__(self, settings: Settings):
         self.settings = settings
@@ -1604,41 +1854,693 @@ class DoclingClient:
         pdf_path: Path,
         pages: list[PageSurface],
         selected_pages: list[int],
+        *,
+        checkpoint_context: tuple[Database, str, str, str] | None = None,
+        artifact_directory: Path | None = None,
+    ) -> DoclingParse:
+        try:
+            return self._parse_pdf_once(
+                pdf_path,
+                pages,
+                selected_pages,
+                checkpoint_context=checkpoint_context,
+                artifact_directory=artifact_directory,
+            )
+        except (DoclingRejected, DoclingUnavailable) as initial:
+            if not _docling_recovery_allowed(initial):
+                raise
+            recovered_error: Exception = initial
+            if (
+                self.settings.docling_worker_batch_max_pages
+                > self.settings.docling_segment_max_pages
+            ):
+                isolated_batch_settings = self.settings.model_copy(
+                    update={
+                        "docling_worker_batch_max_pages": (
+                            self.settings.docling_segment_max_pages
+                        )
+                    }
+                )
+                try:
+                    recovered = DoclingClient(
+                        isolated_batch_settings
+                    )._parse_pdf_once(
+                        pdf_path,
+                        pages,
+                        selected_pages,
+                        checkpoint_context=checkpoint_context,
+                        artifact_directory=artifact_directory,
+                    )
+                    return _with_recovery_diagnostic(
+                        recovered,
+                        strategy="isolated_worker_batch_retry",
+                        initial_error=initial,
+                    )
+                except (DoclingRejected, DoclingUnavailable) as exc:
+                    recovered_error = exc
+            if self.settings.docling_segment_max_pages > 1:
+                single_page_settings = self.settings.model_copy(
+                    update={
+                        "docling_segment_max_pages": 1,
+                        "docling_worker_batch_max_pages": 1,
+                    }
+                )
+                try:
+                    recovered = DoclingClient(
+                        single_page_settings
+                    )._parse_pdf_once(
+                        pdf_path,
+                        pages,
+                        selected_pages,
+                        checkpoint_context=checkpoint_context,
+                        artifact_directory=artifact_directory,
+                    )
+                    return _with_recovery_diagnostic(
+                        recovered,
+                        strategy="single_page_retry",
+                        initial_error=initial,
+                    )
+                except (DoclingRejected, DoclingUnavailable) as exc:
+                    recovered_error = exc
+            if (
+                self.settings.docling_execution_profile == "cuda"
+                and self.settings.docling_allow_cpu_fallback
+            ):
+                cpu_settings = self.settings.model_copy(
+                    update={
+                        "docling_execution_profile": "cpu",
+                        "docling_segment_max_pages": 1,
+                        "docling_worker_batch_max_pages": 1,
+                    }
+                )
+                try:
+                    recovered = DoclingClient(cpu_settings)._parse_pdf_once(
+                        pdf_path,
+                        pages,
+                        selected_pages,
+                        checkpoint_context=checkpoint_context,
+                        artifact_directory=artifact_directory,
+                    )
+                    return _with_recovery_diagnostic(
+                        recovered,
+                        strategy="single_page_cpu_fallback",
+                        initial_error=initial,
+                    )
+                except (DoclingRejected, DoclingUnavailable) as exc:
+                    recovered_error = exc
+            raise recovered_error from initial
+
+    def _parse_pdf_once(
+        self,
+        pdf_path: Path,
+        pages: list[PageSurface],
+        selected_pages: list[int],
+        *,
+        checkpoint_context: tuple[Database, str, str, str] | None = None,
+        artifact_directory: Path | None = None,
     ) -> DoclingParse:
         if not selected_pages:
             raise DoclingRejected("Docling requires at least one routed source page")
+        grouped_pages = _bounded_page_groups(
+            selected_pages, self.settings.docling_segment_max_pages
+        )
+        worker_batches = _bounded_worker_batches(
+            grouped_pages, self.settings.docling_worker_batch_max_pages
+        )
         worker = Path(__file__).with_name("docling_worker.py")
+        combined_segments: list[dict[str, Any]] = []
+        parser_version: str | None = None
+        execution_profiles: list[dict[str, Any]] = []
+        usage: dict[str, int | float | str] = {
+            "segments_completed": 0,
+            "pages_completed": 0,
+            "worker_batches_completed": 0,
+            "model_initializations": 0,
+        }
+        completed: dict[
+            tuple[int, ...], tuple[bytes, dict[str, int | float | str]]
+        ] = {}
         with tempfile.TemporaryDirectory(prefix="docling-") as temporary:
-            output = Path(temporary) / "result.json"
-            try:
-                result = run_isolated_python(
-                    worker,
-                    [
-                        str(pdf_path),
-                        str(output),
-                        str(self.settings.docling_document_timeout_seconds),
-                        str(self.settings.max_pdf_pages),
-                        str(self.settings.max_upload_bytes),
-                        str(self.settings.docling_max_output_bytes),
-                        canonical_json(selected_pages),
-                    ],
-                    timeout_seconds=self.settings.docling_timeout_seconds,
-                    memory_bytes=self.settings.docling_memory_mb * 1024 * 1024,
-                    max_output_bytes=64 * 1024,
+            for batch_number, page_groups in enumerate(
+                worker_batches, start=1
+            ):
+                pending_groups: list[list[int]] = []
+                for page_group in page_groups:
+                    checkpoint_payload: bytes | None = None
+                    checkpoint_usage: dict[str, int | float | str] = {}
+                    if checkpoint_context is not None:
+                        checkpoint_payload, checkpoint_usage = (
+                            self._load_segment_checkpoint(
+                                checkpoint_context,
+                                page_start=page_group[0],
+                                page_end=page_group[-1],
+                            )
+                        )
+                    if checkpoint_payload is not None:
+                        completed[tuple(page_group)] = (
+                            checkpoint_payload,
+                            checkpoint_usage,
+                        )
+                    else:
+                        pending_groups.append(page_group)
+                if not pending_groups:
+                    continue
+                output = Path(temporary) / f"result-{batch_number}.json"
+                for page_group in pending_groups:
+                    if checkpoint_context is not None:
+                        self._mark_segment_running(
+                            checkpoint_context,
+                            page_start=page_group[0],
+                            page_end=page_group[-1],
+                        )
+                batch_pages = [
+                    page for group in pending_groups for page in group
+                ]
+                try:
+                    result = run_isolated_python(
+                        worker,
+                        [
+                            str(pdf_path),
+                            str(output),
+                            str(
+                                self.settings.docling_document_timeout_seconds
+                            ),
+                            str(self.settings.max_pdf_pages),
+                            str(self.settings.max_upload_bytes),
+                            str(self.settings.docling_max_output_bytes),
+                            canonical_json(batch_pages),
+                            self.settings.docling_execution_profile,
+                            str(self.settings.docling_cuda_device),
+                            canonical_json(
+                                self.settings.docling_allow_cpu_fallback
+                            ),
+                            self.settings.docling_formula_execution_profile,
+                            str(self.settings.docling_segment_max_pages),
+                        ],
+                        timeout_seconds=self.settings.docling_timeout_seconds,
+                        memory_bytes=(
+                            self.settings.docling_memory_mb * 1024 * 1024
+                        ),
+                        max_output_bytes=64 * 1024,
+                    )
+                except IsolationTimeout as exc:
+                    for page_group in pending_groups:
+                        self._mark_segment_failed(
+                            checkpoint_context,
+                            page_start=page_group[0],
+                            page_end=page_group[-1],
+                            error_message="isolated execution timeout",
+                        )
+                    raise DoclingUnavailable(
+                        "Docling exceeded its isolated execution timeout"
+                    ) from exc
+                except IsolationError as exc:
+                    for page_group in pending_groups:
+                        self._mark_segment_failed(
+                            checkpoint_context,
+                            page_start=page_group[0],
+                            page_end=page_group[-1],
+                            error_message=str(exc),
+                        )
+                    raise DoclingUnavailable(
+                        f"Docling isolation failed: {exc}"
+                    ) from exc
+                result_usage = dict(result.resource_usage)
+                if result.returncode != 0:
+                    reason = result.stderr.decode(
+                        "utf-8", errors="replace"
+                    )[-2000:].strip()
+                    for page_group in pending_groups:
+                        self._mark_segment_failed(
+                            checkpoint_context,
+                            page_start=page_group[0],
+                            page_end=page_group[-1],
+                            error_message=reason
+                            or f"worker exited with {result.returncode}",
+                        )
+                    if result.returncode == 78:
+                        raise DoclingRejected(
+                            reason or "Docling is not installed"
+                        )
+                    raise DoclingUnavailable(
+                        reason
+                        or f"Docling exited with code {result.returncode}"
+                    )
+                if (
+                    not output.is_file()
+                    or output.stat().st_size
+                    > self.settings.docling_max_output_bytes
+                ):
+                    raise DoclingRejected(
+                        "Docling did not produce a bounded structured artifact"
+                    )
+                batch_payload = output.read_bytes()
+                try:
+                    batch_envelope = json.loads(batch_payload)
+                except json.JSONDecodeError as exc:
+                    if artifact_directory is not None:
+                        self._persist_segment_artifact(
+                            artifact_directory,
+                            page_start=pending_groups[0][0],
+                            page_end=pending_groups[-1][-1],
+                            execution_profile=(
+                                self.settings.docling_execution_profile
+                            ),
+                            payload=batch_payload,
+                        )
+                    raise DoclingRejected(
+                        "Docling produced invalid structured JSON"
+                    ) from exc
+                returned_segments = batch_envelope.get("segments", [])
+                returned_ranges = [
+                    (
+                        int(segment.get("page_start", 0)),
+                        int(segment.get("page_end", 0)),
+                    )
+                    for segment in returned_segments
+                    if isinstance(segment, dict)
+                ]
+                expected_ranges = [
+                    (group[0], group[-1]) for group in pending_groups
+                ]
+                if returned_ranges != expected_ranges:
+                    raise DoclingRejected(
+                        "Docling worker batch returned unexpected page segments"
+                    )
+                for index, (page_group, segment) in enumerate(
+                    zip(pending_groups, returned_segments, strict=True)
+                ):
+                    if len(pending_groups) == 1:
+                        segment_payload = batch_payload
+                    else:
+                        segment_payload = canonical_json(
+                            {
+                                "parser_name": batch_envelope.get(
+                                    "parser_name", "docling"
+                                ),
+                                "parser_version": batch_envelope.get(
+                                    "parser_version", "unknown"
+                                ),
+                                "execution": batch_envelope.get(
+                                    "execution", {}
+                                ),
+                                "segments": [segment],
+                            }
+                        ).encode("utf-8")
+                    segment_usage = result_usage if index == 0 else {}
+                    completed[tuple(page_group)] = (
+                        segment_payload,
+                        segment_usage,
+                    )
+                    if artifact_directory is not None:
+                        self._persist_segment_artifact(
+                            artifact_directory,
+                            page_start=page_group[0],
+                            page_end=page_group[-1],
+                            execution_profile=(
+                                self.settings.docling_execution_profile
+                            ),
+                            payload=segment_payload,
+                        )
+                    if checkpoint_context is not None:
+                        self._complete_segment_checkpoint(
+                            checkpoint_context,
+                            page_start=page_group[0],
+                            page_end=page_group[-1],
+                            payload=segment_payload,
+                            execution_profile=str(
+                                batch_envelope.get("execution", {}).get(
+                                    "resolved_profile", "cpu"
+                                )
+                            ),
+                            resource_usage=segment_usage,
+                        )
+                usage["worker_batches_completed"] = int(
+                    usage["worker_batches_completed"]
+                ) + 1
+                usage["model_initializations"] = int(
+                    usage["model_initializations"]
+                ) + 1
+
+            for page_group in grouped_pages:
+                segment_payload, result_usage = completed[tuple(page_group)]
+                if artifact_directory is not None:
+                    self._persist_segment_artifact(
+                        artifact_directory,
+                        page_start=page_group[0],
+                        page_end=page_group[-1],
+                        execution_profile=(
+                            self.settings.docling_execution_profile
+                        ),
+                        payload=segment_payload,
+                    )
+                try:
+                    segment_envelope = json.loads(segment_payload)
+                except json.JSONDecodeError as exc:
+                    raise DoclingRejected(
+                        "Docling checkpoint contained invalid structured JSON"
+                    ) from exc
+                current_version = str(segment_envelope.get("parser_version", ""))
+                if parser_version is None:
+                    parser_version = current_version
+                elif current_version != parser_version:
+                    raise DoclingRejected(
+                        "Docling parser version changed between page segments"
+                    )
+                combined_segments.extend(segment_envelope.get("segments", []))
+                execution_profiles.append(
+                    dict(segment_envelope.get("execution", {}))
                 )
-            except IsolationTimeout as exc:
-                raise DoclingUnavailable("Docling exceeded its isolated execution timeout") from exc
-            except IsolationError as exc:
-                raise DoclingUnavailable(f"Docling isolation failed: {exc}") from exc
-            if result.returncode != 0:
-                reason = result.stderr.decode("utf-8", errors="replace")[-2000:].strip()
-                if result.returncode == 78:
-                    raise DoclingRejected(reason or "Docling is not installed")
-                raise DoclingUnavailable(reason or f"Docling exited with code {result.returncode}")
-            if not output.is_file() or output.stat().st_size > self.settings.docling_max_output_bytes:
-                raise DoclingRejected("Docling did not produce a bounded structured artifact")
-            payload = output.read_bytes()
+                usage["segments_completed"] = int(
+                    usage["segments_completed"]
+                ) + 1
+                usage["pages_completed"] = int(usage["pages_completed"]) + len(
+                    page_group
+                )
+                for key, value in result_usage.items():
+                    if isinstance(value, (int, float)):
+                        if "peak" in key:
+                            usage[key] = max(
+                                float(usage.get(key, 0)), float(value)
+                            )
+                        else:
+                            usage[key] = float(usage.get(key, 0)) + float(
+                                value
+                            )
+                    else:
+                        usage[key] = value
+        payload = canonical_json(
+            {
+                "parser_name": "docling",
+                "parser_version": parser_version or "unknown",
+                "execution": {
+                    "requested_profile": (
+                        self.settings.docling_execution_profile
+                    ),
+                    "formula_requested_profile": (
+                        self.settings.docling_formula_execution_profile
+                    ),
+                    "segments": execution_profiles,
+                },
+                "segments": combined_segments,
+            }
+        ).encode("utf-8")
+        if len(payload) > self.settings.docling_max_output_bytes:
+            raise DoclingRejected(
+                "Combined Docling structured artifact exceeds the configured limit"
+            )
         return replace(
             parse_docling_envelope(payload, pages),
-            resource_usage=dict(result.resource_usage),
+            resource_usage=usage,
         )
+
+    @staticmethod
+    def _persist_segment_artifact(
+        directory: Path,
+        *,
+        page_start: int,
+        page_end: int,
+        execution_profile: str,
+        payload: bytes,
+    ) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        artifact = directory / (
+            f"pages-{page_start}-{page_end}-{execution_profile}.json"
+        )
+        temporary = artifact.with_suffix(".json.tmp")
+        temporary.write_bytes(payload)
+        os.replace(temporary, artifact)
+
+    def _checkpoint_key(
+        self,
+        context: tuple[Database, str, str, str],
+        *,
+        page_start: int,
+        page_end: int,
+    ) -> tuple[Database, str, str, str, int, int, str]:
+        database, run_id, document_version_id, source_sha256 = context
+        fingerprint = hashlib.sha256(
+            canonical_json(
+                {
+                    "policy": "docling-segment-v1",
+                    "source_sha256": source_sha256,
+                    "page_start": page_start,
+                    "page_end": page_end,
+                    "execution_profile": self.settings.docling_execution_profile,
+                    "cuda_device": self.settings.docling_cuda_device,
+                    "allow_cpu_fallback": self.settings.docling_allow_cpu_fallback,
+                    "formula_execution_profile": (
+                        self.settings.docling_formula_execution_profile
+                    ),
+                    "worker_batch_max_pages": (
+                        self.settings.docling_worker_batch_max_pages
+                    ),
+                    "docling_document_timeout_seconds": (
+                        self.settings.docling_document_timeout_seconds
+                    ),
+                }
+            ).encode("utf-8")
+        ).hexdigest()
+        return (
+            database,
+            run_id,
+            document_version_id,
+            source_sha256,
+            page_start,
+            page_end,
+            fingerprint,
+        )
+
+    def _load_segment_checkpoint(
+        self,
+        context: tuple[Database, str, str, str],
+        *,
+        page_start: int,
+        page_end: int,
+    ) -> tuple[bytes | None, dict[str, int | float | str]]:
+        (
+            database,
+            run_id,
+            _document_version_id,
+            source_sha256,
+            _page_start,
+            _page_end,
+            fingerprint,
+        ) = self._checkpoint_key(
+            context, page_start=page_start, page_end=page_end
+        )
+        with database.connection() as connection:
+            row = connection.execute(
+                """
+                SELECT artifact_uri, artifact_sha256, resource_usage_json
+                FROM docling_segment_checkpoints
+                WHERE run_id = ? AND source_sha256 = ?
+                  AND policy_fingerprint = ? AND page_start = ?
+                  AND page_end = ? AND status = 'completed'
+                """,
+                (
+                    run_id,
+                    source_sha256,
+                    fingerprint,
+                    page_start,
+                    page_end,
+                ),
+            ).fetchone()
+        if row is None or not row["artifact_uri"]:
+            return None, {}
+        root = self.settings.data_dir.resolve()
+        artifact = (root / row["artifact_uri"]).resolve()
+        if not artifact.is_relative_to(root) or not artifact.is_file():
+            return None, {}
+        payload = artifact.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != row["artifact_sha256"]:
+            return None, {}
+        return payload, json.loads(row["resource_usage_json"])
+
+    def _mark_segment_running(
+        self,
+        context: tuple[Database, str, str, str],
+        *,
+        page_start: int,
+        page_end: int,
+    ) -> None:
+        (
+            database,
+            run_id,
+            document_version_id,
+            source_sha256,
+            _page_start,
+            _page_end,
+            fingerprint,
+        ) = self._checkpoint_key(
+            context, page_start=page_start, page_end=page_end
+        )
+        timestamp = utc_now()
+        with database.connection() as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO docling_segment_checkpoints (
+                  checkpoint_id, run_id, document_version_id, source_sha256,
+                  policy_fingerprint, page_start, page_end, status,
+                  attempt_count, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', 1, ?, ?)
+                ON CONFLICT(
+                  run_id, source_sha256, policy_fingerprint, page_start, page_end
+                ) DO UPDATE SET
+                  status = 'running',
+                  attempt_count = attempt_count + 1,
+                  error_message = NULL,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    new_id("checkpoint"),
+                    run_id,
+                    document_version_id,
+                    source_sha256,
+                    fingerprint,
+                    page_start,
+                    page_end,
+                    timestamp,
+                    timestamp,
+                ),
+            )
+
+    def _complete_segment_checkpoint(
+        self,
+        context: tuple[Database, str, str, str],
+        *,
+        page_start: int,
+        page_end: int,
+        payload: bytes,
+        execution_profile: str,
+        resource_usage: dict[str, int | float | str],
+    ) -> None:
+        (
+            database,
+            run_id,
+            _document_version_id,
+            source_sha256,
+            _page_start,
+            _page_end,
+            fingerprint,
+        ) = self._checkpoint_key(
+            context, page_start=page_start, page_end=page_end
+        )
+        root = self.settings.data_dir.resolve()
+        directory = root / "staged" / run_id / "docling-segments"
+        directory.mkdir(parents=True, exist_ok=True)
+        artifact = directory / (
+            f"pages-{page_start}-{page_end}-{fingerprint[:12]}.json"
+        )
+        temporary = artifact.with_suffix(".json.tmp")
+        temporary.write_bytes(payload)
+        os.replace(temporary, artifact)
+        checksum = hashlib.sha256(payload).hexdigest()
+        timestamp = utc_now()
+        with database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE docling_segment_checkpoints
+                SET status = 'completed', artifact_uri = ?,
+                    artifact_sha256 = ?, artifact_bytes = ?,
+                    execution_profile = ?, resource_usage_json = ?,
+                    error_message = NULL, updated_at = ?, completed_at = ?
+                WHERE run_id = ? AND source_sha256 = ?
+                  AND policy_fingerprint = ? AND page_start = ? AND page_end = ?
+                """,
+                (
+                    artifact.relative_to(root).as_posix(),
+                    checksum,
+                    len(payload),
+                    execution_profile
+                    if execution_profile in {"cpu", "cuda"}
+                    else "cpu",
+                    canonical_json(resource_usage),
+                    timestamp,
+                    timestamp,
+                    run_id,
+                    source_sha256,
+                    fingerprint,
+                    page_start,
+                    page_end,
+                ),
+            )
+
+    def _mark_segment_failed(
+        self,
+        context: tuple[Database, str, str, str] | None,
+        *,
+        page_start: int,
+        page_end: int,
+        error_message: str,
+    ) -> None:
+        if context is None:
+            return
+        (
+            database,
+            run_id,
+            _document_version_id,
+            source_sha256,
+            _page_start,
+            _page_end,
+            fingerprint,
+        ) = self._checkpoint_key(
+            context, page_start=page_start, page_end=page_end
+        )
+        with database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE docling_segment_checkpoints
+                SET status = 'failed', error_message = ?, updated_at = ?
+                WHERE run_id = ? AND source_sha256 = ?
+                  AND policy_fingerprint = ? AND page_start = ? AND page_end = ?
+                """,
+                (
+                    error_message[-2000:],
+                    utc_now(),
+                    run_id,
+                    source_sha256,
+                    fingerprint,
+                    page_start,
+                    page_end,
+                ),
+            )
+
+
+def _bounded_page_groups(
+    selected_pages: list[int], max_segment_pages: int
+) -> list[list[int]]:
+    groups: list[list[int]] = []
+    current: list[int] = []
+    for page in selected_pages:
+        if (
+            current
+            and (
+                page != current[-1] + 1
+                or len(current) >= max_segment_pages
+            )
+        ):
+            groups.append(current)
+            current = []
+        current.append(page)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def _bounded_worker_batches(
+    page_groups: list[list[int]], max_batch_pages: int
+) -> list[list[list[int]]]:
+    batches: list[list[list[int]]] = []
+    current: list[list[int]] = []
+    current_pages = 0
+    for page_group in page_groups:
+        if current and current_pages + len(page_group) > max_batch_pages:
+            batches.append(current)
+            current = []
+            current_pages = 0
+        current.append(page_group)
+        current_pages += len(page_group)
+    if current:
+        batches.append(current)
+    return batches
