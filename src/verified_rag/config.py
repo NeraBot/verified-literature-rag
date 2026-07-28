@@ -137,6 +137,8 @@ class Settings(BaseSettings):
     coverage_candidate_limit: int = Field(default=20, ge=1, le=100)
     coverage_synthesis_limit: int = Field(default=10, ge=1, le=50)
     coverage_evidence_chars: int = Field(default=2400, ge=400, le=12000)
+    corpus_ledger_per_paper_limit: int = Field(default=5, ge=1, le=50)
+    corpus_ledger_total_limit: int = Field(default=30, ge=1, le=200)
     extraction_unit_max_chars: int = Field(default=12000, ge=1000, le=100000)
     extraction_evidence_batch_size: int = Field(default=16, ge=1, le=100)
 

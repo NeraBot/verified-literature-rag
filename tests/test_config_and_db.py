@@ -1,19 +1,19 @@
 from __future__ import annotations
 
-import sqlite3
 import json
+import sqlite3
 
 import pytest
 from pydantic import SecretStr, ValidationError
 
 from verified_rag.config import Settings
 from verified_rag.db import Database
+from verified_rag.policy import stage_policy_fingerprint
 from verified_rag.providers import (
     ProviderPolicyError,
     model_endpoint,
     provider_provenance,
 )
-from verified_rag.policy import stage_policy_fingerprint
 
 
 def test_initialize_is_idempotent_and_seeds_active_config(database: Database) -> None:
@@ -50,6 +50,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (10, "0010_tei_fidelity.sql"),
         (11, "0011_full_m35_utilization.sql"),
         (12, "0012_resilient_review_acceleration.sql"),
+        (13, "0013_answer_review_revisions.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -92,6 +93,9 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "parser_review_items",
         "parser_review_events",
         "docling_segment_checkpoints",
+        "answer_review_runs",
+        "answer_statement_reviews",
+        "answer_revisions",
     }.issubset(tables)
 
 

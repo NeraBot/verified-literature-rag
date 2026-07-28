@@ -1,13 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
+from collections import defaultdict
 from typing import Literal
 
 from verified_rag.config import canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
-
 
 ReviewDecision = Literal["accepted", "edited", "rejected", "resolved"]
 
@@ -209,6 +210,15 @@ class ParserReviewService:
             "decided_at": timestamp,
         }
 
+    def list_batches(
+        self, *, status: str = "pending", limit: int = 200
+    ) -> list[dict[str, object]]:
+        """Return reviewer-facing work units without hiding source signals."""
+        if limit < 1 or limit > 1000:
+            raise ParserReviewError("Parser review limit must be 1 to 1000.")
+        items = self.list_items(status=status, limit=1000)
+        return _batch_review_items(items)[:limit]
+
     def summary(self, *, run_id: str | None = None) -> dict[str, object]:
         where = "WHERE run_id = ?" if run_id else ""
         parameters = (run_id,) if run_id else ()
@@ -245,3 +255,107 @@ class ParserReviewService:
             json.loads(decision_json) if decision_json is not None else None
         )
         return item
+
+
+def _batch_review_items(
+    items: list[dict[str, object]],
+) -> list[dict[str, object]]:
+    grouped: dict[
+        tuple[str, str], list[dict[str, object]]
+    ] = defaultdict(list)
+    for item in items:
+        evidence = item.get("evidence")
+        evidence_map = evidence if isinstance(evidence, dict) else {}
+        batch_key = str(
+            evidence_map.get("review_batch_key")
+            or f"review-item:{item['review_item_id']}"
+        )
+        grouped[
+            (str(item["document_version_id"]), batch_key)
+        ].append(item)
+
+    severity_rank = {
+        "critical": 0,
+        "high": 1,
+        "medium": 2,
+        "low": 3,
+    }
+    batches: list[dict[str, object]] = []
+    for (document_version_id, batch_key), batch_items in grouped.items():
+        ordered_items = sorted(
+            batch_items,
+            key=lambda item: (
+                severity_rank.get(str(item.get("severity")), 4),
+                str(item.get("created_at") or ""),
+                str(item["review_item_id"]),
+            ),
+        )
+        first = ordered_items[0]
+        pages = sorted(
+            {
+                page
+                for item in ordered_items
+                for page in _review_item_pages(item)
+            }
+        )
+        identity = (
+            f"{document_version_id}:{batch_key}".encode()
+        )
+        batches.append(
+            {
+                "review_batch_id": (
+                    "rb_" + hashlib.sha256(identity).hexdigest()[:24]
+                ),
+                "review_batch_key": batch_key,
+                "document_version_id": document_version_id,
+                "run_id": first["run_id"],
+                "parse_id": first["parse_id"],
+                "title": first["title"],
+                "status": first["status"],
+                "highest_severity": ordered_items[0]["severity"],
+                "pages": pages,
+                "item_count": len(ordered_items),
+                "reason_codes": sorted(
+                    {
+                        str(item["reason_code"])
+                        for item in ordered_items
+                    }
+                ),
+                "items": ordered_items,
+            }
+        )
+    return sorted(
+        batches,
+        key=lambda batch: (
+            severity_rank.get(str(batch["highest_severity"]), 4),
+            str(batch["title"]),
+            list(batch["pages"]),
+            str(batch["review_batch_id"]),
+        ),
+    )
+
+
+def _review_item_pages(item: dict[str, object]) -> list[int]:
+    evidence = item.get("evidence")
+    if not isinstance(evidence, dict):
+        return []
+    pages = evidence.get("pages")
+    if isinstance(pages, list):
+        return sorted(
+            {
+                page
+                for page in pages
+                if isinstance(page, int) and not isinstance(page, bool)
+            }
+        )
+    boxes = evidence.get("boxes")
+    if not isinstance(boxes, list):
+        return []
+    return sorted(
+        {
+            int(box["page"])
+            for box in boxes
+            if isinstance(box, dict)
+            and isinstance(box.get("page"), int)
+        }
+    )

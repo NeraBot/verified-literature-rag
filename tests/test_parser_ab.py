@@ -220,24 +220,35 @@ def test_parser_ab_uses_one_structure_parse_per_pair_and_writes_audit_artifacts(
         "formulas": 0,
         "figures_and_charts": 0,
     }
-    assert effective["review_candidates"] == [
-        {
-            "object_kind": "formula",
-            "review_dimension": "object_detection",
-            "object_key": "specialist:0",
-            "pages": [1],
-            "reason_code": "formula_insufficient",
-            "severity": "medium",
-            "evidence": {
-                "verdict": "insufficient",
-                "structure_ordinal": None,
-                "bbox_containment": 0.0,
-                "symbol_precision": None,
-                "symbol_recall": None,
-                "symbol_f1": None,
-            },
-        }
+    assert len(effective["review_candidates"]) == 1
+    review_candidate = effective["review_candidates"][0]
+    assert {
+        key: review_candidate[key]
+        for key in (
+            "object_kind",
+            "review_dimension",
+            "object_key",
+            "target_scope",
+            "pages",
+            "reason_code",
+            "severity",
+            "queue_disposition",
+        )
+    } == {
+        "object_kind": "formula",
+        "review_dimension": "object_detection",
+        "object_key": "specialist:0",
+        "target_scope": "canonical_object",
+        "pages": [1],
+        "reason_code": "formula_insufficient",
+        "severity": "high",
+        "queue_disposition": "active",
+    }
+    assert review_candidate["evidence"]["risk_signals"] == [
+        "parser_disagreement_unaligned_formula",
+        "mathematical_operator_present",
     ]
+    assert review_candidate["evidence"]["boxes"] == [BOX.model_dump()]
     assert attempt["specialist"]["table_reconciliation"] == {
         "policy_version": "table-cell-v3",
         "specialist_table_count": 1,
@@ -294,7 +305,7 @@ def test_parser_ab_reports_symbol_verified_formula_metrics(settings, tmp_path: P
         "exact": 1
     }
     assert attempt["specialist"]["formula_reconciliation"] == {
-        "policy_version": "formula-symbol-v2",
+        "policy_version": "formula-symbol-v4",
         "compared_count": 1,
         "mean_symbol_precision": 1.0,
         "mean_symbol_recall": 1.0,
@@ -356,11 +367,13 @@ def test_parser_ab_reviews_a_routed_math_page_with_no_formula_candidate(
     assert candidates == [
         {
             "object_kind": "formula",
-            "review_dimension": "object_detection",
-            "object_key": "page:1",
-            "pages": [1],
+                "review_dimension": "object_detection",
+                "object_key": "page:1",
+                "target_scope": "missing_object_page",
+                "pages": [1],
             "reason_code": "formula_candidate_absent",
             "severity": "high",
+            "queue_disposition": "active",
             "evidence": {
                 "routing_reasons": [
                     "mathematical_text_region",
@@ -370,6 +383,53 @@ def test_parser_ab_reviews_a_routed_math_page_with_no_formula_candidate(
             },
         }
     ]
+
+
+def test_parser_ab_prioritizes_structure_specialist_formula_coverage_gap(
+    settings, tmp_path: Path
+) -> None:
+    document = _document(specialist_signal=False).model_copy(
+        update={
+            "chunks": [
+                ParsedChunk(
+                    ordinal=0,
+                    text="Equation (1) defines the objective.",
+                    boxes=[BOX],
+                )
+            ],
+            "formulas": [
+                ParsedFormula(ordinal=0, latex="L = -log(p)", boxes=[BOX]),
+            ],
+        }
+    )
+    specialist = replace(
+        _specialist(),
+        tables=[],
+        formulas=[],
+        figures=[],
+    )
+
+    report = run_parser_ab(
+        settings,
+        [_pdf(tmp_path)],
+        output_root=tmp_path / "evaluations",
+        structure_client=_Structure(document),
+        layout_client=_Layout(specialist),
+        probe=_probe,
+    )
+
+    candidates = report["cases"][0]["attempts"][0]["specialist"][
+        "effective_selection"
+    ]["review_candidates"]
+    gap = next(
+        item
+        for item in candidates
+        if item["reason_code"] == "formula_coverage_gap"
+    )
+    assert gap["queue_disposition"] == "active"
+    assert gap["object_key"] == "page:1"
+    assert gap["evidence"]["structure_formula_count"] == 1
+    assert gap["evidence"]["specialist_formula_count"] == 0
 
 
 def test_parser_ab_records_specialist_failure_without_discarding_baseline(

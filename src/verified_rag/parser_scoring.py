@@ -33,6 +33,7 @@ class StrictScoringModel(BaseModel):
 class ItemJudgement(StrictScoringModel):
     detected: bool
     predicted_pages: list[int] = Field(default_factory=list)
+    predicted_object_keys: list[str] = Field(default_factory=list)
     content_exact: bool | None = None
     coordinates_correct: bool | None = None
     checks: dict[str, bool] = Field(default_factory=dict)
@@ -42,6 +43,8 @@ class ItemJudgement(StrictScoringModel):
     def detection_controls_details(self) -> ItemJudgement:
         if self.predicted_pages != sorted(set(self.predicted_pages)):
             raise ValueError("predicted pages must be sorted and unique")
+        if self.predicted_object_keys != sorted(set(self.predicted_object_keys)):
+            raise ValueError("predicted object keys must be sorted and unique")
         if self.detected:
             if not self.predicted_pages:
                 raise ValueError("a detected item requires predicted pages")
@@ -51,6 +54,7 @@ class ItemJudgement(StrictScoringModel):
                 )
         elif (
             self.predicted_pages
+            or self.predicted_object_keys
             or self.content_exact is not None
             or self.coordinates_correct is not None
             or self.checks
@@ -91,12 +95,15 @@ class FalsePositive(StrictScoringModel):
     arm: ArmName
     kind: ItemKind
     predicted_pages: list[int] = Field(min_length=1)
+    predicted_object_keys: list[str] = Field(default_factory=list)
     reason: str = Field(min_length=1)
 
     @model_validator(mode="after")
     def pages_are_unique(self) -> FalsePositive:
         if self.predicted_pages != sorted(set(self.predicted_pages)):
             raise ValueError("false-positive pages must be sorted and unique")
+        if self.predicted_object_keys != sorted(set(self.predicted_object_keys)):
+            raise ValueError("predicted object keys must be sorted and unique")
         return self
 
 

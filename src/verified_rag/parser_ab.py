@@ -23,6 +23,7 @@ from verified_rag.docling import (
     DoclingClient,
     DoclingParse,
     apply_specialist_region_routing,
+    formula_tokens,
     parse_docling_envelope,
     reconcile_formulas,
     reconcile_tables,
@@ -37,6 +38,10 @@ from verified_rag.parsing import (
     parse_grobid_tei,
     select_specialist_pages,
     validate_source_anchors,
+)
+from verified_rag.review_routing import (
+    grobid_coordinate_review_candidates,
+    review_identity_manifest,
 )
 from verified_rag.worker import StepFailure
 
@@ -780,6 +785,10 @@ def _specialist_summary(
         "routed_pages": specialist.routed_pages,
         "routing_filter": specialist.routing_filter,
         "item_diagnostics": specialist.item_diagnostics,
+        "formula_relationships": [
+            relationship.model_dump()
+            for relationship in specialist.formula_relationships
+        ],
         "item_diagnostic_counts": dict(
             sorted(
                 Counter(
@@ -876,6 +885,9 @@ def _comparison(
             item.get("status") == "recovered"
             for item in specialist.item_diagnostics
         ),
+        "specialist_formula_relationships_resolved": len(
+            specialist.formula_relationships
+        ),
         "effective_selection_policy": selection.policy_version,
         "effective_counts": {
             "tables": len(selection.grobid_table_ordinals)
@@ -900,6 +912,14 @@ def _conditional_selection_summary(
         table.ordinal: table for table in specialist.tables
     }
     grobid_tables = {table.ordinal: table for table in parsed.tables}
+    review_candidates = _review_candidate_summary(
+        parsed,
+        specialist,
+        selection,
+        table_reconciliations,
+        formula_reconciliations,
+        routing,
+    )
     return {
         "policy_version": selection.policy_version,
         "prose_source": "grobid",
@@ -970,6 +990,26 @@ def _conditional_selection_summary(
                     "sequence_similarity": item.details.get(
                         "sequence_similarity"
                     ),
+                    "recommended_payload": item.details.get(
+                        "recommended_payload"
+                    ),
+                    "payload_reason": item.details.get("payload_reason"),
+                    "specialist_source_symbol_f1": item.details.get(
+                        "specialist_source_symbol_f1"
+                    ),
+                    "specialist_source_sequence_similarity": item.details.get(
+                        "specialist_source_sequence_similarity"
+                    ),
+                    "payload_symbol_count_ratio": item.details.get(
+                        "payload_symbol_count_ratio"
+                    ),
+                    "pathological_filler": item.details.get(
+                        "pathological_filler"
+                    ),
+                    "merge_imbalance": item.details.get("merge_imbalance"),
+                    "critical_symbol_conflict": item.details.get(
+                        "critical_symbol_conflict"
+                    ),
                 }
                 for item in formula_reconciliations
             },
@@ -1003,17 +1043,19 @@ def _conditional_selection_summary(
             "figures_and_charts": len(parsed.figures)
             - len(selection.grobid_figure_ordinals),
         },
-        "review_candidates": _review_candidate_summary(
-            specialist,
-            selection,
-            table_reconciliations,
-            formula_reconciliations,
-            routing,
+        "review_identity_manifest": review_identity_manifest(
+            review_candidates
         ),
+        "review_candidates": review_candidates,
+        "formula_relationships": [
+            relationship.model_dump()
+            for relationship in specialist.formula_relationships
+        ],
     }
 
 
 def _review_candidate_summary(
+    structure: ParsedDocument,
     specialist: DoclingParse,
     selection: ConditionalHybridSelection,
     table_reconciliations: Sequence[Any],
@@ -1021,10 +1063,26 @@ def _review_candidate_summary(
     routing: SpecialistPageSelection,
 ) -> list[dict[str, object]]:
     """Emit deterministic benchmark counterparts of production review items."""
-    candidates: list[dict[str, object]] = []
+    candidates = grobid_coordinate_review_candidates(structure)
+    formula_ambiguity_pages: set[int] = set()
+    visual_ambiguity_pages: set[int] = set()
     tables = {item.ordinal: item for item in specialist.tables}
     formulas = {item.ordinal: item for item in specialist.formulas}
     figures = {item.ordinal: item for item in specialist.figures}
+    for relationship in specialist.formula_relationships:
+        candidates.append(
+            {
+                "object_kind": "formula",
+                "review_dimension": "object_detection",
+                "object_key": relationship.relationship_key,
+                "target_scope": "formula_relationship",
+                "pages": relationship.pages,
+                "reason_code": "formula_split_merge_relationship_resolved",
+                "severity": "low",
+                "queue_disposition": "telemetry",
+                "evidence": relationship.model_dump(),
+            }
+        )
     for diagnostic in specialist.item_diagnostics:
         if not diagnostic.get("requires_review"):
             continue
@@ -1035,6 +1093,7 @@ def _review_candidate_summary(
                 "object_key": (
                     f"docling-raw:{diagnostic.get('raw_ordinal', 'unknown')}"
                 ),
+                "target_scope": "specialist_raw_object",
                 "pages": sorted(
                     {
                         int(page)
@@ -1051,6 +1110,7 @@ def _review_candidate_summary(
                     if diagnostic.get("status") == "quarantined"
                     else "medium"
                 ),
+                "queue_disposition": "active",
                 "evidence": dict(diagnostic),
             }
         )
@@ -1066,6 +1126,7 @@ def _review_candidate_summary(
                 "object_kind": "table",
                 "review_dimension": "content_fidelity",
                 "object_key": f"specialist:{decision.specialist_ordinal}",
+                "target_scope": "canonical_object",
                 "pages": sorted(
                     {
                         box.page
@@ -1078,6 +1139,9 @@ def _review_candidate_summary(
                     else "table_soft_omission_or_conflict"
                 ),
                 "severity": "high" if hard_veto else "medium",
+                "queue_disposition": (
+                    "active" if hard_veto else "telemetry"
+                ),
                 "evidence": {
                     "verdict": decision.verdict,
                     "structure_ordinal": decision.structure_ordinal,
@@ -1086,12 +1150,48 @@ def _review_candidate_summary(
                     ),
                     "bbox_containment": round(decision.overlap, 6),
                     "omission_assessment": assessment,
+                    "boxes": [
+                        box.model_dump()
+                        for box in tables[decision.specialist_ordinal].boxes
+                    ],
                 },
             }
         )
+        if decision.structure_ordinal is not None and decision.overlap < 0.50:
+            candidates.append(
+                {
+                    "object_kind": "table",
+                    "review_dimension": "coordinate_fidelity",
+                    "object_key": f"specialist:{decision.specialist_ordinal}",
+                    "target_scope": "canonical_object",
+                    "pages": sorted(
+                        {
+                            box.page
+                            for box in tables[
+                                decision.specialist_ordinal
+                            ].boxes
+                        }
+                    ),
+                    "reason_code": "table_coordinate_disagreement",
+                    "severity": "high",
+                    "queue_disposition": "active",
+                    "evidence": {
+                        "structure_ordinal": decision.structure_ordinal,
+                        "bbox_containment": round(decision.overlap, 6),
+                        "boxes": [
+                            box.model_dump()
+                            for box in tables[
+                                decision.specialist_ordinal
+                            ].boxes
+                        ],
+                    },
+                }
+            )
     for decision in formula_reconciliations:
         if decision.verdict not in {"material_conflict", "insufficient"}:
             continue
+        formula = formulas[decision.specialist_ordinal]
+        formula_risk = _formula_review_risk(formula, decision)
         candidates.append(
             {
                 "object_kind": "formula",
@@ -1101,18 +1201,18 @@ def _review_candidate_summary(
                     else "content_fidelity"
                 ),
                 "object_key": f"specialist:{decision.specialist_ordinal}",
+                "target_scope": "canonical_object",
                 "pages": sorted(
                     {
                         box.page
-                        for box in formulas[decision.specialist_ordinal].boxes
+                        for box in formula.boxes
                     }
                 ),
                 "reason_code": f"formula_{decision.verdict}",
                 "severity": (
-                    "high"
-                    if decision.verdict == "material_conflict"
-                    else "medium"
+                    formula_risk["severity"]
                 ),
+                "queue_disposition": "active",
                 "evidence": {
                     "verdict": decision.verdict,
                     "structure_ordinal": decision.structure_ordinal,
@@ -1122,9 +1222,54 @@ def _review_candidate_summary(
                     ),
                     "symbol_recall": decision.details.get("symbol_recall"),
                     "symbol_f1": decision.details.get("symbol_f1"),
+                    "operator_f1": decision.details.get("operator_f1"),
+                    "number_f1": decision.details.get("number_f1"),
+                    "signed_number_f1": decision.details.get(
+                        "signed_number_f1"
+                    ),
+                    "risk_signals": formula_risk["signals"],
+                    "boxes": [box.model_dump() for box in formula.boxes],
                 },
             }
         )
+        symbol_precision = float(
+            decision.details.get("symbol_precision") or 0.0
+        )
+        symbol_recall = float(
+            decision.details.get("symbol_recall") or 0.0
+        )
+        operator_f1 = float(
+            decision.details.get("operator_f1") or 0.0
+        )
+        if (
+            decision.verdict == "material_conflict"
+            and decision.structure_ordinal is not None
+            and (
+                abs(symbol_precision - symbol_recall) >= 0.25
+                or operator_f1 < 0.50
+            )
+        ):
+            formula_ambiguity_pages.update(box.page for box in formula.boxes)
+        if decision.structure_ordinal is not None and decision.overlap < 0.50:
+            candidates.append(
+                {
+                    "object_kind": "formula",
+                    "review_dimension": "coordinate_fidelity",
+                    "object_key": f"specialist:{decision.specialist_ordinal}",
+                    "target_scope": "canonical_object",
+                    "pages": sorted({box.page for box in formula.boxes}),
+                    "reason_code": "formula_coordinate_disagreement",
+                    "severity": "high",
+                    "queue_disposition": "active",
+                    "evidence": {
+                        "structure_ordinal": decision.structure_ordinal,
+                        "bbox_containment": round(decision.overlap, 6),
+                        "boxes": [
+                            box.model_dump() for box in formula.boxes
+                        ],
+                    },
+                }
+            )
     for specialist_ordinal, structure_ordinal in sorted(
         selection.figure_grobid_payload_by_specialist.items()
     ):
@@ -1134,6 +1279,7 @@ def _review_candidate_summary(
                 "object_kind": figure.kind if figure is not None else "figure",
                 "review_dimension": "content_fidelity",
                 "object_key": f"specialist:{specialist_ordinal}",
+                "target_scope": "canonical_object",
                 "pages": (
                     sorted({box.page for box in figure.boxes})
                     if figure is not None
@@ -1141,22 +1287,113 @@ def _review_candidate_summary(
                 ),
                 "reason_code": "figure_payload_fallback",
                 "severity": "medium",
+                "queue_disposition": "active",
                 "evidence": {
                     "selected_payload": "structure",
                     "structure_ordinal": structure_ordinal,
+                    "boxes": (
+                        [box.model_dump() for box in figure.boxes]
+                        if figure is not None
+                        else []
+                    ),
                 },
             }
         )
+        if figure is not None:
+            visual_ambiguity_pages.update(box.page for box in figure.boxes)
     formula_pages = {
         box.page for formula in specialist.formulas for box in formula.boxes
     }
     visual_pages = {
         box.page for figure in specialist.figures for box in figure.boxes
     }
+    structure_formula_counts = Counter(
+        box.page
+        for formula in structure.formulas
+        for box in {box.page: box for box in formula.boxes}.values()
+    )
+    specialist_formula_counts = Counter(
+        box.page
+        for formula in specialist.formulas
+        for box in {box.page: box for box in formula.boxes}.values()
+    )
+    structure_visual_counts = Counter(
+        box.page
+        for figure in structure.figures
+        for box in {box.page: box for box in figure.boxes}.values()
+    )
+    specialist_visual_counts = Counter(
+        box.page
+        for figure in specialist.figures
+        for box in {box.page: box for box in figure.boxes}.values()
+    )
     for page in routing.pages:
         reasons = set(routing.reasons.get(page, []))
         allowed = set(routing.allowed_kinds.get(page, []))
-        if (
+        if page in formula_ambiguity_pages:
+            candidates.append(
+                {
+                    "object_kind": "formula",
+                    "review_dimension": "object_detection",
+                    "object_key": f"page:{page}",
+                    "target_scope": "missing_object_page",
+                    "pages": [page],
+                    "reason_code": "formula_region_ambiguity",
+                    "severity": "high",
+                    "queue_disposition": "active",
+                    "evidence": {
+                        "routing_reasons": sorted(reasons),
+                        "basis": (
+                            "aligned_formula_symbol_or_operator_asymmetry"
+                        ),
+                    },
+                }
+            )
+        if page in visual_ambiguity_pages:
+            candidates.append(
+                {
+                    "object_kind": "figure",
+                    "review_dimension": "object_detection",
+                    "object_key": f"page:{page}",
+                    "target_scope": "missing_object_page",
+                    "pages": [page],
+                    "reason_code": "visual_region_ambiguity",
+                    "severity": "high",
+                    "queue_disposition": "active",
+                    "evidence": {
+                        "routing_reasons": sorted(reasons),
+                        "basis": "specialist_region_with_structure_payload_fallback",
+                    },
+                }
+            )
+        formula_coverage_gap = (
+            "formula" in allowed
+            and structure_formula_counts[page]
+            > specialist_formula_counts[page]
+        )
+        if formula_coverage_gap:
+            candidates.append(
+                {
+                    "object_kind": "formula",
+                    "review_dimension": "object_detection",
+                    "object_key": f"page:{page}",
+                    "target_scope": "missing_object_page",
+                    "pages": [page],
+                    "reason_code": "formula_coverage_gap",
+                    "severity": "high",
+                    "queue_disposition": "active",
+                    "evidence": {
+                        "routing_reasons": sorted(reasons),
+                        "structure_formula_count": (
+                            structure_formula_counts[page]
+                        ),
+                        "specialist_formula_count": (
+                            specialist_formula_counts[page]
+                        ),
+                    },
+                }
+            )
+        elif (
             "formula" in allowed
             and page not in formula_pages
             and reasons.intersection(
@@ -1172,16 +1409,45 @@ def _review_candidate_summary(
                     "object_kind": "formula",
                     "review_dimension": "object_detection",
                     "object_key": f"page:{page}",
+                    "target_scope": "missing_object_page",
                     "pages": [page],
                     "reason_code": "formula_candidate_absent",
                     "severity": "high",
+                    "queue_disposition": "active",
                     "evidence": {
                         "routing_reasons": sorted(reasons),
                         "specialist_formula_count": 0,
                     },
                 }
             )
-        if (
+        visual_coverage_gap = (
+            bool(allowed.intersection({"figure", "chart"}))
+            and structure_visual_counts[page]
+            > specialist_visual_counts[page]
+        )
+        if visual_coverage_gap:
+            candidates.append(
+                {
+                    "object_kind": "figure",
+                    "review_dimension": "object_detection",
+                    "object_key": f"page:{page}",
+                    "target_scope": "missing_object_page",
+                    "pages": [page],
+                    "reason_code": "visual_coverage_gap",
+                    "severity": "high",
+                    "queue_disposition": "active",
+                    "evidence": {
+                        "routing_reasons": sorted(reasons),
+                        "structure_visual_count": (
+                            structure_visual_counts[page]
+                        ),
+                        "specialist_visual_count": (
+                            specialist_visual_counts[page]
+                        ),
+                    },
+                }
+            )
+        elif (
             allowed.intersection({"figure", "chart"})
             and page not in visual_pages
             and reasons.intersection(
@@ -1197,9 +1463,11 @@ def _review_candidate_summary(
                     "object_kind": "figure",
                     "review_dimension": "object_detection",
                     "object_key": f"page:{page}",
+                    "target_scope": "missing_object_page",
                     "pages": [page],
                     "reason_code": "visual_candidate_absent",
-                    "severity": "high",
+                    "severity": "medium",
+                    "queue_disposition": "telemetry",
                     "evidence": {
                         "routing_reasons": sorted(reasons),
                         "specialist_visual_count": 0,
@@ -1207,6 +1475,74 @@ def _review_candidate_summary(
                 }
             )
     return candidates
+
+
+def _formula_review_risk(
+    formula: Any,
+    decision: Any,
+) -> dict[str, object]:
+    """Prioritize formula review using independent semantic risk signals."""
+    tokens = formula_tokens(formula)
+    operators = {
+        token
+        for token in tokens
+        if token
+        in {
+            "=",
+            "+",
+            "-",
+            "*",
+            "/",
+            "^",
+            "_",
+            "<",
+            ">",
+            "<=",
+            ">=",
+            "!=",
+            ":=",
+            "->",
+        }
+    }
+    signals: list[str] = []
+    if decision.structure_ordinal is None:
+        signals.append("parser_disagreement_unaligned_formula")
+    if formula.equation_label:
+        signals.append("equation_label_present")
+    if len(tokens) >= 5:
+        signals.append("substantive_symbol_sequence")
+    if operators:
+        signals.append("mathematical_operator_present")
+    symbol_f1 = float(decision.details.get("symbol_f1") or 0.0)
+    if (
+        decision.details.get("signed_number_f1") not in {None, 1}
+        and symbol_f1 >= 0.70
+    ):
+        signals.append("signed_number_conflict")
+    if (
+        decision.details.get("number_f1") not in {None, 1}
+        and symbol_f1 >= 0.70
+    ):
+        signals.append("numeric_conflict")
+    if (
+        decision.details.get("operator_f1") not in {None, 1}
+        and symbol_f1 >= 0.75
+    ):
+        signals.append("operator_conflict")
+    if decision.verdict == "material_conflict" and any(
+        signal in signals
+        for signal in (
+            "signed_number_conflict",
+            "numeric_conflict",
+            "operator_conflict",
+        )
+    ):
+        severity = "critical"
+    elif decision.verdict == "material_conflict" or len(signals) >= 2:
+        severity = "high"
+    else:
+        severity = "medium"
+    return {"severity": severity, "signals": signals}
 
 
 def _table_reconciliation_summary(

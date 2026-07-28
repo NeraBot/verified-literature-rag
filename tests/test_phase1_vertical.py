@@ -1,15 +1,21 @@
 from __future__ import annotations
 
+import hashlib
 import json
+import sqlite3
 from io import BytesIO
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
-
 from conftest import make_pdf
+from fastapi.testclient import TestClient
 from test_parsing import grobid_transport
+
 from verified_rag.activation import I6ActivationHandler
+from verified_rag.answer_review import (
+    AnswerReviewService,
+    AnswerRevisionRequest,
+)
 from verified_rag.api import create_app
 from verified_rag.ask import (
     AnswerClaimDraft,
@@ -19,32 +25,35 @@ from verified_rag.ask import (
     CitationReference,
     OpenAICompatibleAnswerProvider,
 )
+from verified_rag.config import canonical_json
 from verified_rag.db import Database
 from verified_rag.extraction import (
     AttributeProposal,
     ClaimProposal,
-    EvidenceSource,
     EvidenceProposal,
     EvidenceSelection,
-    ExtractionRejected,
+    EvidenceSource,
     ExtractionDocument,
     ExtractionPayload,
+    ExtractionRejected,
+    I2ExtractHandler,
     ModelClaimProposal,
     ModelExtractionPayload,
-    I2ExtractHandler,
     OpenAICompatibleExtractionProvider,
     resolve_evidence,
 )
 from verified_rag.feedback import HumanFeedbackService
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.lookup import LookupService, PaperNotFound
-from verified_rag.review import ManualReviewService, ReviewError
+from verified_rag.parsing import GrobidClient, I1ParseHandler
 from verified_rag.retrieval import (
     CorpusCoverageService,
     CorpusIndexBuilder,
+    CorpusIndexUnavailable,
     CorpusRetrievalService,
+    CoverageCheckInvalidResponse,
 )
-from verified_rag.parsing import GrobidClient, I1ParseHandler
+from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.uploads import UploadService
 from verified_rag.verification import (
     I3VerifyHandler,
@@ -316,6 +325,50 @@ class CrossPaperAnswerProvider:
         )
 
 
+class FirstPaperOnlyAnswerProvider:
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        source = next(item for item in ledger if item["claim_kind"] == "method")
+        return AnswerDraft(
+            answer_claims=[
+                AnswerClaimDraft(
+                    statement=(
+                        f"{source['paper_title']} reports that the authors "
+                        "tested the system."
+                    ),
+                    citations=[
+                        CitationReference(
+                            claim_id=str(source["claim_id"]),
+                            span_id=str(source["evidence"][0]["span_id"]),
+                        )
+                    ],
+                )
+            ]
+        )
+
+
+class QualifiedAccuracyAnswerProvider:
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        selected: dict[str, dict[str, object]] = {}
+        for item in ledger:
+            if item["claim_kind"] == "key_result":
+                selected.setdefault(str(item["paper_id"]), item)
+        return AnswerDraft(
+            answer_claims=[
+                AnswerClaimDraft(
+                    statement=f"{item['paper_title']} reports an accuracy of 0.95.",
+                    qualification="The value is explicitly reported by the paper.",
+                    citations=[
+                        CitationReference(
+                            claim_id=str(item["claim_id"]),
+                            span_id=str(item["evidence"][0]["span_id"]),
+                        )
+                    ],
+                )
+                for item in selected.values()
+            ]
+        )
+
+
 class InvalidCitationProvider:
     def answer(self, *, question, paper, ledger) -> AnswerDraft:
         return AnswerDraft(
@@ -371,6 +424,26 @@ class FixtureRelevanceProvider:
             }
             for candidate in candidates
         ]
+
+
+class DuplicateRelevanceProvider:
+    model_name = "test-relevance-duplicate"
+
+    def judge(self, *, question: str, candidates: list[dict[str, object]]):
+        if not candidates:
+            return []
+        decision = {
+            "paper_id": candidates[0]["paper_id"],
+            "relevant": True,
+            "confidence": "high",
+            "reason": "Duplicate fixture decision.",
+        }
+        return [dict(decision) for _candidate in candidates]
+
+
+class MustNotAnswerProvider:
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        raise AssertionError("The answer model must not run for incomplete coverage")
 
 
 def run_i1_i2_i3_i6(
@@ -610,9 +683,10 @@ def test_numeric_mismatch_fails_before_contextual_verification(
     assert tuple(run) == ("failed", "verification_blocked")
     assert numeric_result["verdict"] == "failed"
     assert "numeric values" in numeric_result["reason"]
-    assert json.loads(numeric_result["details_json"])["numeric_validation"][
-        "status"
-    ] == "missing"
+    assert (
+        json.loads(numeric_result["details_json"])["numeric_validation"]["status"]
+        == "missing"
+    )
     assert not any("accuracy" in statement.lower() for statement in verifier.statements)
 
 
@@ -627,6 +701,9 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
     result = CorpusRetrievalService(database, configured, embeddings).search(
         "What accuracy result did the paper report?"
     )
+    repeated = CorpusRetrievalService(database, configured, embeddings).search(
+        "What accuracy result did the paper report?"
+    )
     coverage = CorpusCoverageService(
         CorpusRetrievalService(database, configured, embeddings),
         configured,
@@ -634,6 +711,7 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
     )
     relevant = coverage.check("What accuracy result did the paper report?")
     unrelated = coverage.check("What does this say about photosynthesis?")
+    repeated_relevant = coverage.check("What accuracy result did the paper report?")
 
     assert built["backend"] == "lancedb"
     assert built["embedding_dimension"] == 4
@@ -641,14 +719,33 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
     assert built["summary_count"] == 2
     assert built["evidence_record_count"] >= 3
     assert result["strategy"] == "corpus_hybrid_rrf_v1"
+    assert result["policy_version"] == "corpus-hybrid-rrf-v2"
     assert result["generation_current"] is True
     assert result["active_corpus_papers"] == 1
     assert result["candidates"][0]["paper_id"] == registration.paper_id
     assert relevant["judged_relevant_count"] == 1
+    assert relevant["coverage_status"] == "complete"
+    assert relevant["synthesis_eligible"] is True
     assert relevant["selected_candidates"][0]["paper_id"] == registration.paper_id
     assert unrelated["retrieved_candidate_count"] == 1
     assert unrelated["judged_relevant_count"] == 0
+    assert unrelated["coverage_status"] == "no_relevant_papers"
+    assert unrelated["synthesis_eligible"] is False
     assert unrelated["selected_candidates"] == []
+    assert (
+        result["retrieval_manifest"]["manifest_sha256"]
+        == repeated["retrieval_manifest"]["manifest_sha256"]
+    )
+    assert (
+        relevant["coverage_manifest"]["manifest_sha256"]
+        == repeated_relevant["coverage_manifest"]["manifest_sha256"]
+    )
+    evidence_roles = {
+        item["record_kind"]: item["evidence_role"]
+        for item in result["candidates"][0]["evidence"]
+    }
+    assert evidence_roles["chunk"] == "nomination_only"
+    assert "factual" in evidence_roles.values()
     nominated = {item["channel"] for item in result["candidates"][0]["channels"]}
     assert {"chunk_dense", "summary_dense", "structured_claim"}.issubset(nominated)
     with database.connection() as connection:
@@ -672,10 +769,21 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
             "/api/retrieval/coverage",
             params={"q": "What accuracy result did the paper report?"},
         )
+        no_match_answer = client.post(
+            "/api/ask/corpus",
+            json={"question": "What does this say about photosynthesis?"},
+        )
     assert preview.status_code == 200
     assert preview.json()["candidates"][0]["paper_id"] == registration.paper_id
     assert coverage_preview.status_code == 200
     assert coverage_preview.json()["judged_relevant_count"] == 1
+    assert coverage_preview.json()["coverage_manifest"]["manifest_sha256"]
+    assert no_match_answer.status_code == 200
+    assert no_match_answer.json()["abstained"] is True
+    assert no_match_answer.json()["coverage"]["coverage_status"] == (
+        "no_relevant_papers"
+    )
+    assert no_match_answer.json()["retrieval"]["coverage_manifest_sha256"]
 
     with database.connection() as connection, connection:
         connection.execute(
@@ -687,12 +795,89 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
             """,
             (registration.paper_id,),
         )
-    after_tombstone = CorpusRetrievalService(database, configured, embeddings).search(
-        "What accuracy result did the paper report?"
+    with pytest.raises(CorpusIndexUnavailable, match="stale"):
+        CorpusRetrievalService(database, configured, embeddings).search(
+            "What accuracy result did the paper report?"
+        )
+    with TestClient(
+        create_app(
+            configured,
+            embedding_provider=embeddings,
+            relevance_provider=FixtureRelevanceProvider(),
+        )
+    ) as client:
+        stale_preview = client.get(
+            "/api/retrieval/preview",
+            params={"q": "What accuracy result did the paper report?"},
+        )
+    assert stale_preview.status_code == 409
+    assert stale_preview.json()["detail"]["code"] == "corpus_index_unavailable"
+
+
+def test_phase2_coverage_blocks_partial_synthesis_and_duplicate_decisions(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="phase two coverage paper",
+        title="Second Coverage Paper",
+        doi="10.1000/phase2-coverage",
     )
-    assert after_tombstone["generation_current"] is False
-    assert after_tombstone["active_corpus_papers"] == 0
-    assert after_tombstone["candidates"] == []
+    configured = settings.model_copy(update={"embedding_model": "test-bge-m3"})
+    embeddings = FixtureEmbeddingProvider()
+    CorpusIndexBuilder(database, configured, embeddings).build()
+    retrieval = CorpusRetrievalService(database, configured, embeddings)
+    coverage_service = CorpusCoverageService(
+        retrieval,
+        configured,
+        FixtureRelevanceProvider(),
+    )
+
+    coverage = coverage_service.check(
+        "What method did these papers test?",
+        candidate_limit=10,
+        selection_limit=1,
+    )
+
+    assert coverage["judged_relevant_count"] == 2
+    assert coverage["selected_count"] == 1
+    assert coverage["relevant_but_unselected_count"] == 1
+    assert coverage["coverage_status"] == "incomplete_selection_budget"
+    assert coverage["synthesis_eligible"] is False
+    assert {
+        coverage["selected_candidates"][0]["paper_id"],
+        coverage["relevant_but_unselected"][0]["paper_id"],
+    } == {first.paper_id, second.paper_id}
+    assert coverage["coverage_manifest"]["manifest_sha256"]
+
+    answer = AskService(database, configured, MustNotAnswerProvider()).ask_corpus(
+        question="What method did these papers test?",
+        coverage=coverage,
+    )
+
+    assert answer["abstained"] is True
+    assert answer["papers"] == []
+    assert "selection budget" in answer["abstention_reason"]
+    assert answer["retrieval"]["synthesis_eligible"] is False
+    assert (
+        answer["retrieval"]["coverage_manifest_sha256"]
+        == coverage["coverage_manifest"]["manifest_sha256"]
+    )
+    persisted = AskService(database, configured).query_detail(answer["query_run_id"])
+    assert (
+        persisted["coverage"]["coverage_manifest"]["manifest_sha256"]
+        == coverage["coverage_manifest"]["manifest_sha256"]
+    )
+
+    duplicate_coverage = CorpusCoverageService(
+        retrieval,
+        configured,
+        DuplicateRelevanceProvider(),
+    )
+    with pytest.raises(CoverageCheckInvalidResponse, match="duplicate"):
+        duplicate_coverage.check("What method did these papers test?")
 
 
 def test_single_paper_upload_to_cited_answer_and_abstention_loop(
@@ -854,6 +1039,8 @@ def test_multi_paper_ask_synthesizes_only_selected_verified_ledgers(
         "strategy": "corpus_coverage_v1",
         "corpus_index_generation_id": "corpus-generation-test",
         "active_corpus_papers": 2,
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
         "selected_count": 2,
         "selected_candidates": [
             {"paper_id": first.paper_id, "title": "Phase One Paper"},
@@ -880,12 +1067,25 @@ def test_multi_paper_ask_synthesizes_only_selected_verified_ledgers(
     }
     assert cited_papers == {first.paper_id, second.paper_id}
     assert result["retrieval"]["corpus_boundary"] == ("coverage_selected_active_papers")
+    evidence_ledger = result["retrieval"]["evidence_ledger"]
+    assert evidence_ledger["format"] == "verified-rag-corpus-evidence-ledger-v1"
+    assert evidence_ledger["policy_version"] == "corpus-evidence-ledger-v1"
+    assert evidence_ledger["status"] == "complete"
+    assert evidence_ledger["synthesis_eligible"] is True
+    assert evidence_ledger["manifest_sha256"]
+    assert {paper["status"] for paper in evidence_ledger["papers"]} == {
+        "selected_with_verified_evidence"
+    }
+    assert {
+        relationship["relationship_type"]
+        for relationship in evidence_ledger["relationship_candidates"]
+    } == {"exact_statement_agreement"}
 
     with database.connection() as connection:
         query = connection.execute(
             """
             SELECT route, status, paper_id, document_version_id, extraction_id,
-                   coverage_json
+                   coverage_json, retrieval_json
             FROM query_runs WHERE query_run_id = ?
             """,
             (result["query_run_id"],),
@@ -899,6 +1099,10 @@ def test_multi_paper_ask_synthesizes_only_selected_verified_ledgers(
         ).fetchone()
     assert tuple(query[:5]) == ("synthesis", "completed", None, None, None)
     assert json.loads(query["coverage_json"])["selected_count"] == 2
+    assert (
+        json.loads(query["retrieval_json"])["ledger_manifest_sha256"]
+        == evidence_ledger["manifest_sha256"]
+    )
     assert tuple(step) == ("Q_synthesis_answer", "completed")
 
     with TestClient(create_app(settings)) as client:
@@ -906,6 +1110,820 @@ def test_multi_paper_ask_synthesizes_only_selected_verified_ledgers(
     assert page.status_code == 200
     assert "All active papers (multi-paper)" in page.text
     assert "/api/ask/corpus" in page.text
+
+
+def test_p2_2_ledger_preserves_qualification_table_cells_and_relationship_candidates(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="phase two relationship paper",
+        title="Second Relationship Paper",
+        doi="10.1000/phase2-relationships",
+    )
+    with database.connection() as connection, connection:
+        connection.execute(
+            """
+            UPDATE claims
+            SET verification_status = 'qualified', hedges = 'possibly',
+                conditions_json = '["limited setting"]'
+            WHERE paper_id = ? AND claim_kind = 'method'
+            """,
+            (first.paper_id,),
+        )
+        connection.execute(
+            """
+            UPDATE claims
+            SET claim_text = 'The reported accuracy was 0.80.',
+                value_json = '0.8'
+            WHERE paper_id = ? AND claim_kind = 'key_result'
+            """,
+            (second.paper_id,),
+        )
+    coverage = {
+        "strategy": "corpus_coverage_v1",
+        "corpus_index_generation_id": "corpus-generation-test",
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_count": 2,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Second Relationship Paper"},
+        ],
+    }
+    service = AskService(database, settings, CrossPaperAnswerProvider())
+    resolved = [
+        service.lookup.lookup(first.paper_id),
+        service.lookup.lookup(second.paper_id),
+    ]
+
+    method_ledger = service.corpus_ledger.build(
+        question="What approach did these papers use?",
+        coverage=coverage,
+        resolved_papers=resolved,
+    )
+    repeated_method_ledger = service.corpus_ledger.build(
+        question="What approach did these papers use?",
+        coverage=coverage,
+        resolved_papers=resolved,
+    )
+    result_ledger = service.corpus_ledger.build(
+        question="What accuracy result did these papers report?",
+        coverage=coverage,
+        resolved_papers=resolved,
+    )
+    attribute_ledger = service.corpus_ledger.build(
+        question="What validation test did these papers use?",
+        coverage=coverage,
+        resolved_papers=resolved,
+    )
+
+    assert method_ledger["manifest_sha256"] == repeated_method_ledger["manifest_sha256"]
+    qualified = next(
+        item
+        for item in method_ledger["synthesis_claims"]
+        if item["paper_id"] == first.paper_id
+    )
+    assert qualified["verification_status"] == "qualified"
+    assert qualified["hedges"] == "possibly"
+    assert qualified["conditions"] == ["limited setting"]
+    assert (
+        method_ledger["relationship_candidates"][0]["relationship_type"]
+        == "unresolved_comparison"
+    )
+    assert (
+        method_ledger["relationship_candidates"][0]["resolution_status"]
+        == "candidate_only"
+    )
+    assert {
+        relationship["relationship_type"]
+        for relationship in result_ledger["relationship_candidates"]
+    } == {"unresolved_numeric_tension"}
+    table_cells = [
+        item for paper in result_ledger["papers"] for item in paper["table_cells"]
+    ]
+    assert len(table_cells) == 2
+    assert all(item["record_type"] == "table_cell" for item in table_cells)
+    assert all(item["evidence_role"] == "factual" for item in table_cells)
+    assert all(item["parent_claim_ids"] for item in table_cells)
+    attributes = [
+        item
+        for paper in attribute_ledger["papers"]
+        for item in paper["study_attributes"]
+    ]
+    assert len(attributes) == 2
+    assert all(item["record_type"] == "study_attribute" for item in attributes)
+    assert all(item["evidence_role"] == "factual" for item in attributes)
+
+    numeric_relationship = result_ledger["relationship_candidates"][0]
+    numeric_difference = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="The papers report different accuracy values.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(item["claim_id"]),
+                        span_id=str(item["evidence"][0]["span_id"]),
+                    )
+                    for item in result_ledger["synthesis_claims"]
+                ],
+                statement_type="cross_paper_difference",
+                qualification="The values are reported under their source conditions.",
+                relationship_id=numeric_relationship["relationship_id"],
+            )
+        ]
+    )
+    validated_difference = AskService._validate_and_assemble(
+        numeric_difference,
+        result_ledger["synthesis_claims"],
+        relationships=result_ledger["relationship_candidates"],
+    )
+    assert validated_difference[0]["statement_type"] == ("cross_paper_difference")
+
+    false_agreement = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="The papers report the same accuracy.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(item["claim_id"]),
+                        span_id=str(item["evidence"][0]["span_id"]),
+                    )
+                    for item in result_ledger["synthesis_claims"]
+                ],
+                statement_type="cross_paper_agreement",
+                qualification="The values are reported under their source conditions.",
+                relationship_id=numeric_relationship["relationship_id"],
+            )
+        ]
+    )
+    with pytest.raises(AnswerValidationError, match="agreement requires"):
+        AskService._validate_and_assemble(
+            false_agreement,
+            result_ledger["synthesis_claims"],
+            relationships=result_ledger["relationship_candidates"],
+        )
+
+
+def test_p2_2_ledger_blocks_unsupported_papers_and_unfair_total_budget(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="phase two budget paper",
+        title="Second Budget Paper",
+        doi="10.1000/phase2-budget",
+    )
+    coverage = {
+        "strategy": "corpus_coverage_v1",
+        "corpus_index_generation_id": "corpus-generation-test",
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_count": 2,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Second Budget Paper"},
+        ],
+    }
+
+    unsupported = AskService(database, settings, MustNotAnswerProvider()).ask_corpus(
+        question="What did these papers report about photosynthesis?",
+        coverage=coverage,
+    )
+
+    assert unsupported["abstained"] is True
+    assert unsupported["retrieval"]["ledger_status"] == ("incomplete_verified_evidence")
+    assert unsupported["retrieval"]["synthesis_eligible"] is False
+    assert set(
+        unsupported["retrieval"]["evidence_ledger"]["unsupported_paper_ids"]
+    ) == {first.paper_id, second.paper_id}
+
+    constrained = settings.model_copy(update={"corpus_ledger_total_limit": 1})
+    budget_blocked = AskService(
+        database,
+        constrained,
+        MustNotAnswerProvider(),
+    ).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+
+    assert budget_blocked["abstained"] is True
+    assert budget_blocked["retrieval"]["ledger_status"] == ("insufficient_total_budget")
+    assert budget_blocked["retrieval"]["evidence_ledger"]["synthesis_claims"] == []
+    assert "at least one verified claim" in budget_blocked["abstention_reason"]
+
+    fair_settings = settings.model_copy(update={"corpus_ledger_total_limit": 2})
+    fair_service = AskService(
+        database,
+        fair_settings,
+        CrossPaperAnswerProvider(),
+    )
+    fair_ledger = fair_service.corpus_ledger.build(
+        question="What method and accuracy result did these papers report?",
+        coverage=coverage,
+        resolved_papers=[
+            fair_service.lookup.lookup(first.paper_id),
+            fair_service.lookup.lookup(second.paper_id),
+        ],
+    )
+
+    assert fair_ledger["status"] == "complete"
+    assert {claim["paper_id"] for claim in fair_ledger["synthesis_claims"]} == {
+        first.paper_id,
+        second.paper_id,
+    }
+    assert len(fair_ledger["synthesis_claims"]) == 2
+    assert len(fair_ledger["total_budget_omitted_claim_ids"]) == 2
+
+
+def test_p2_3_schema_synthesis_persists_trace_and_rejects_unsafe_aggregation(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="phase two synthesis paper",
+        title="Second Synthesis Paper",
+        doi="10.1000/phase2-synthesis",
+    )
+    coverage = {
+        "strategy": "corpus_coverage_v1",
+        "corpus_index_generation_id": "corpus-generation-test",
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_count": 2,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Second Synthesis Paper"},
+        ],
+    }
+    raw_output = json.dumps(
+        {
+            "abstained": False,
+            "abstention_reason": None,
+            "answer_claims": [
+                {
+                    "statement": "Both papers report that the authors tested the system.",
+                    "citations": [
+                        {"citation_key": "citation-1"},
+                        {"citation_key": "citation-2"},
+                    ],
+                    "statement_type": "cross_paper_agreement",
+                    "qualification": None,
+                    "relationship_key": "relationship-1",
+                }
+            ],
+        }
+    )
+    requests: list[dict[str, object]] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.read()))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": raw_output}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30},
+            },
+        )
+
+    configured = settings.model_copy(update={"answer_model": "local-answer"})
+    provider = OpenAICompatibleAnswerProvider(
+        configured,
+        transport=httpx.MockTransport(transport),
+    )
+    result = AskService(database, configured, provider).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+
+    assert result["abstained"] is False
+    assert len(result["answer_claims"]) == 1
+    statement = result["answer_claims"][0]
+    assert statement["statement_type"] == "cross_paper_agreement"
+    assert statement["relationship_id"].startswith("relationship-")
+    assert statement["answer_claim_key"].startswith("answer-")
+    trace = result["retrieval"]["synthesis_trace"]
+    assert trace["format"] == "verified-rag-synthesis-trace-v1"
+    assert trace["policy_version"] == "corpus-schema-synthesis-v1"
+    assert trace["provider"]["model"] == "local-answer"
+    assert trace["raw_output"] == raw_output
+    assert trace["usage"] == {"prompt_tokens": 100, "completion_tokens": 30}
+    assert trace["prompt_sha256"]
+    assert trace["response_schema_sha256"]
+    assert trace["manifest_sha256"]
+    assert "Do not calculate new statistics" in trace["prompt"]
+    assert requests[0]["response_format"]["json_schema"]["name"] == (
+        "corpus_grounded_answer"
+    )
+    final_manifest = result["retrieval"]["final_answer_manifest"]
+    assert final_manifest["format"] == "verified-rag-final-answer-manifest-v1"
+    assert (
+        final_manifest["ledger_manifest_sha256"]
+        == (result["retrieval"]["ledger_manifest_sha256"])
+    )
+    assert (
+        final_manifest["statements"][0]["answer_claim_key"]
+        == (statement["answer_claim_key"])
+    )
+
+    ledger = result["retrieval"]["evidence_ledger"]["synthesis_claims"]
+    relationships = result["retrieval"]["evidence_ledger"]["relationship_candidates"]
+    unsafe_aggregation = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="The papers jointly prove a broader conclusion.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(item["claim_id"]),
+                        span_id=str(item["evidence"][0]["span_id"]),
+                    )
+                    for item in ledger
+                ],
+            )
+        ]
+    )
+    with pytest.raises(AnswerValidationError, match="cannot aggregate"):
+        AskService._validate_and_assemble(
+            unsafe_aggregation,
+            ledger,
+            relationships=relationships,
+        )
+
+    qualified_item = {**ledger[0], "verification_status": "qualified"}
+    missing_qualification = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="The paper reports a result.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(qualified_item["claim_id"]),
+                        span_id=str(qualified_item["evidence"][0]["span_id"]),
+                    )
+                ],
+            )
+        ]
+    )
+    with pytest.raises(AnswerValidationError, match="qualification"):
+        AskService._validate_and_assemble(
+            missing_qualification,
+            [qualified_item],
+            relationships=[],
+        )
+
+    unsupported_causality = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="The tested system caused the improvement.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(ledger[0]["claim_id"]),
+                        span_id=str(ledger[0]["evidence"][0]["span_id"]),
+                    )
+                ],
+            )
+        ]
+    )
+    with pytest.raises(AnswerValidationError, match="causal"):
+        AskService._validate_and_assemble(
+            unsupported_causality,
+            [ledger[0]],
+            relationships=[],
+        )
+
+    unsupported_number = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement="The paper reports 42 successful trials.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(ledger[0]["claim_id"]),
+                        span_id=str(ledger[0]["evidence"][0]["span_id"]),
+                    )
+                ],
+            )
+        ]
+    )
+    with pytest.raises(AnswerValidationError, match="numeric value"):
+        AskService._validate_and_assemble(
+            unsupported_number,
+            [ledger[0]],
+            relationships=[],
+        )
+
+
+def test_p2_4_review_passes_complete_answer_and_persists_immutable_history(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="p2.4 second paper",
+        title="Review Second Paper",
+        doi="10.1000/p2-4-second",
+    )
+    coverage = {
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Review Second Paper"},
+        ],
+    }
+    result = AskService(
+        database,
+        settings,
+        CrossPaperAnswerProvider(),
+    ).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+
+    review = AnswerReviewService(database).review(result["query_run_id"])
+
+    assert review["format"] == "verified-rag-answer-review-v1"
+    assert review["policy_version"] == "answer-review-v1"
+    assert review["status"] == "passed"
+    assert review["issues"] == []
+    assert all(item["verdict"] == "supported" for item in review["statement_reviews"])
+    detail = AskService(database, settings).query_detail(result["query_run_id"])
+    assert detail["reviewer_status"] == "answer_review_passed"
+    assert (
+        detail["answer_reviews"][0]["review_manifest"]["manifest_sha256"]
+        == (review["manifest_sha256"])
+    )
+    with TestClient(create_app(settings)) as client:
+        api_review = client.post(f"/api/query-runs/{result['query_run_id']}/review")
+        api_history = client.get(
+            f"/api/query-runs/{result['query_run_id']}/review-history"
+        )
+        api_detail = client.get(f"/api/query-runs/{result['query_run_id']}")
+    assert api_review.status_code == 200
+    assert api_review.json()["status"] == "passed"
+    assert len(api_history.json()["reviews"]) == 2
+    assert len(api_detail.json()["answer_review_history"]["reviews"]) == 2
+    with (
+        database.connection() as connection,
+        pytest.raises(sqlite3.IntegrityError, match="immutable"),
+    ):
+        connection.execute(
+            """
+            UPDATE answer_review_runs SET status = 'blocked'
+            WHERE answer_review_run_id = ?
+            """,
+            (review["answer_review_run_id"],),
+        )
+
+
+def test_p2_4_routes_coverage_gap_and_accepts_linked_revision_without_rewrite(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="p2.4 omitted paper",
+        title="Omitted Review Paper",
+        doi="10.1000/p2-4-omitted",
+    )
+    coverage = {
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Omitted Review Paper"},
+        ],
+    }
+    result = AskService(
+        database,
+        settings,
+        FirstPaperOnlyAnswerProvider(),
+    ).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+    service = AnswerReviewService(database)
+    review = service.review(result["query_run_id"])
+
+    assert review["status"] == "needs_review"
+    assert {item["code"] for item in review["issues"]} == {"answer_level_coverage_gap"}
+    original_answer = result["answer_text"]
+    original_mapping_count = len(result["answer_claims"])
+    ledger = result["retrieval"]["evidence_ledger"]["synthesis_claims"]
+    method_by_paper = {
+        str(item["paper_id"]): item for item in ledger if item["claim_kind"] == "method"
+    }
+    revised = AnswerDraft(
+        answer_claims=[
+            AnswerClaimDraft(
+                statement=f"{item['paper_title']} reports that the authors tested the system.",
+                citations=[
+                    CitationReference(
+                        claim_id=str(item["claim_id"]),
+                        span_id=str(item["evidence"][0]["span_id"]),
+                    )
+                ],
+            )
+            for item in method_by_paper.values()
+        ]
+    )
+    revision = service.create_accepted_revision(
+        result["query_run_id"],
+        AnswerRevisionRequest(
+            answer_review_run_id=review["answer_review_run_id"],
+            reason="Restore the omitted coverage-selected paper.",
+            accepted_by="p2.4 fixture reviewer",
+            draft=revised,
+        ),
+    )
+
+    assert revision["status"] == "accepted"
+    assert revision["answer_review_run_id"] == review["answer_review_run_id"]
+    assert (
+        revision["source_ledger_manifest_sha256"]
+        == (result["retrieval"]["ledger_manifest_sha256"])
+    )
+    with database.connection() as connection:
+        query = connection.execute(
+            "SELECT answer_text FROM query_runs WHERE query_run_id = ?",
+            (result["query_run_id"],),
+        ).fetchone()
+        mappings = connection.execute(
+            "SELECT count(DISTINCT answer_claim_key) FROM answer_claims "
+            "WHERE query_run_id = ?",
+            (result["query_run_id"],),
+        ).fetchone()[0]
+        stored_revision = connection.execute(
+            "SELECT answer_json FROM answer_revisions WHERE answer_revision_id = ?",
+            (revision["answer_revision_id"],),
+        ).fetchone()
+    assert query["answer_text"] == original_answer
+    assert mappings == original_mapping_count
+    assert len(json.loads(stored_revision["answer_json"])["answer_claims"]) == 2
+
+
+def test_p2_4_blocks_dropped_qualification_miscitation_and_stale_source(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="p2.4 qualification paper",
+        title="Qualification Review Paper",
+        doi="10.1000/p2-4-qualified",
+    )
+    coverage = {
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Qualification Review Paper"},
+        ],
+    }
+    result = AskService(
+        database,
+        settings,
+        QualifiedAccuracyAnswerProvider(),
+    ).ask_corpus(
+        question="What accuracy result did these papers report?",
+        coverage=coverage,
+    )
+    original_retrieval = json.loads(canonical_json(result["retrieval"]))
+    retrieval = json.loads(canonical_json(original_retrieval))
+    final = retrieval["final_answer_manifest"]
+    final["statements"][0]["qualification"] = None
+    final_payload = {
+        key: value for key, value in final.items() if key != "manifest_sha256"
+    }
+    final["manifest_sha256"] = hashlib.sha256(
+        canonical_json(final_payload).encode("utf-8")
+    ).hexdigest()
+    retrieval["final_answer_manifest"] = final
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE query_runs SET retrieval_json = ? WHERE query_run_id = ?",
+            (canonical_json(retrieval), result["query_run_id"]),
+        )
+
+    review = AnswerReviewService(database).review(result["query_run_id"])
+
+    assert review["status"] == "blocked"
+    codes = {item["code"] for item in review["issues"]}
+    assert "qualification_dropped" in codes
+    assert "answer_claim_identity_mismatch" in codes
+
+    miscited = json.loads(canonical_json(original_retrieval))
+    miscited_final = miscited["final_answer_manifest"]
+    miscited_final["statements"][1]["citations"][0]["span_id"] = miscited_final[
+        "statements"
+    ][0]["citations"][0]["span_id"]
+    miscited_payload = {
+        key: value for key, value in miscited_final.items() if key != "manifest_sha256"
+    }
+    miscited_final["manifest_sha256"] = hashlib.sha256(
+        canonical_json(miscited_payload).encode("utf-8")
+    ).hexdigest()
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE query_runs SET retrieval_json = ? WHERE query_run_id = ?",
+            (canonical_json(miscited), result["query_run_id"]),
+        )
+    miscitation_review = AnswerReviewService(database).review(result["query_run_id"])
+    assert miscitation_review["status"] == "blocked"
+    assert "citation_outside_evidence_ledger" in {
+        item["code"] for item in miscitation_review["issues"]
+    }
+
+    aggregated = json.loads(canonical_json(original_retrieval))
+    aggregated_final = aggregated["final_answer_manifest"]
+    aggregated_final["statements"][0]["statement"] = (
+        "The papers' combined average accuracy was 0.95."
+    )
+    aggregated_final["statements"][0]["citations"] = [
+        statement["citations"][0]
+        for statement in aggregated_final["statements"]
+    ]
+    aggregated_payload = {
+        key: value
+        for key, value in aggregated_final.items()
+        if key != "manifest_sha256"
+    }
+    aggregated_final["manifest_sha256"] = hashlib.sha256(
+        canonical_json(aggregated_payload).encode("utf-8")
+    ).hexdigest()
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE query_runs SET retrieval_json = ? WHERE query_run_id = ?",
+            (canonical_json(aggregated), result["query_run_id"]),
+        )
+    aggregation_review = AnswerReviewService(database).review(
+        result["query_run_id"]
+    )
+    assert aggregation_review["status"] == "blocked"
+    assert "unsupported_cross_paper_aggregation" in {
+        item["code"] for item in aggregation_review["issues"]
+    }
+
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE query_runs SET retrieval_json = ? WHERE query_run_id = ?",
+            (canonical_json(original_retrieval), result["query_run_id"]),
+        )
+        connection.execute(
+            """
+            UPDATE papers
+            SET status = 'tombstoned', tombstoned_at = ?,
+                tombstone_reason = 'P2.4 stale source fixture'
+            WHERE paper_id = ?
+            """,
+            ("2026-07-28T00:00:00+00:00", second.paper_id),
+        )
+    stale_review = AnswerReviewService(database).review(result["query_run_id"])
+    assert stale_review["status"] == "blocked"
+    assert "citation_not_active" in {item["code"] for item in stale_review["issues"]}
+
+
+def test_end_to_end_phase2_database_prompt_and_answer_review(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="end to end second paper",
+        title="End to End Second Paper",
+        doi="10.1000/end-to-end-second",
+    )
+    configured = settings.model_copy(
+        update={
+            "answer_model": "e2e-local-answer",
+            "embedding_model": "test-bge-m3",
+        }
+    )
+    embeddings = FixtureEmbeddingProvider()
+    CorpusIndexBuilder(database, configured, embeddings).build()
+    raw_output = json.dumps(
+        {
+            "abstained": False,
+            "abstention_reason": None,
+            "answer_claims": [
+                {
+                    "statement": (
+                        "Both papers report that the authors tested the system."
+                    ),
+                    "citations": [
+                        {"citation_key": "citation-1"},
+                        {"citation_key": "citation-2"},
+                    ],
+                    "statement_type": "cross_paper_agreement",
+                    "qualification": None,
+                    "relationship_key": "relationship-1",
+                }
+            ],
+        }
+    )
+    model_requests: list[dict[str, object]] = []
+
+    def transport(request: httpx.Request) -> httpx.Response:
+        model_requests.append(json.loads(request.read()))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": raw_output}}],
+                "usage": {"prompt_tokens": 144, "completion_tokens": 34},
+            },
+        )
+
+    provider = OpenAICompatibleAnswerProvider(
+        configured,
+        transport=httpx.MockTransport(transport),
+    )
+    with TestClient(
+        create_app(
+            configured,
+            answer_provider=provider,
+            embedding_provider=embeddings,
+            relevance_provider=FixtureRelevanceProvider(),
+        )
+    ) as client:
+        answer_response = client.post(
+            "/api/ask/corpus",
+            json={"question": "What approach did these papers use?"},
+        )
+        assert answer_response.status_code == 200
+        answer = answer_response.json()
+        review_response = client.post(
+            f"/api/query-runs/{answer['query_run_id']}/review"
+        )
+        detail_response = client.get(f"/api/query-runs/{answer['query_run_id']}")
+
+    assert {item["paper_id"] for item in answer["papers"]} == {
+        first.paper_id,
+        second.paper_id,
+    }
+    assert answer["coverage"]["coverage_status"] == "complete"
+    assert answer["retrieval"]["ledger_status"] == "complete"
+    assert answer["abstained"] is False
+    assert answer["answer_claims"][0]["statement_type"] == (
+        "cross_paper_agreement"
+    )
+    assert model_requests
+    assert (
+        "verified claim/evidence ledger"
+        in model_requests[0]["messages"][1]["content"]
+    )
+    assert model_requests[0]["response_format"]["json_schema"]["name"] == (
+        "corpus_grounded_answer"
+    )
+    assert review_response.status_code == 200
+    assert review_response.json()["status"] == "passed"
+    detail = detail_response.json()
+    assert detail["status"] == "completed"
+    assert detail["reviewer_status"] == "answer_review_passed"
+    assert detail["retrieval"]["synthesis_trace"]["provider"]["model"] == (
+        "e2e-local-answer"
+    )
+    assert detail["retrieval"]["synthesis_trace"]["usage"] == {
+        "prompt_tokens": 144,
+        "completion_tokens": 34,
+    }
+    assert detail["answer_claims"][0]["citations"]
+    assert len(detail["answer_reviews"]) == 1
+    with database.connection() as connection:
+        completed_query = connection.execute(
+            """
+            SELECT q.status, q.answer_text, q.reviewer_status, p.status
+            FROM query_runs q
+            JOIN pipeline_runs p ON p.run_id = q.pipeline_run_id
+            WHERE q.query_run_id = ?
+            """,
+            (answer["query_run_id"],),
+        ).fetchone()
+        active_papers = connection.execute(
+            "SELECT count(*) FROM papers WHERE status = 'active'"
+        ).fetchone()[0]
+        active_index = connection.execute(
+            """
+            SELECT count(*) FROM corpus_index_generations
+            WHERE status = 'active'
+            """
+        ).fetchone()[0]
+    assert tuple(completed_query) == (
+        "completed",
+        "Both papers report that the authors tested the system.",
+        "answer_review_passed",
+        "completed",
+    )
+    assert active_papers == 2
+    assert active_index == 1
 
 
 def test_answer_cannot_cite_outside_retrieved_verified_ledger(

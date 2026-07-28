@@ -573,6 +573,35 @@ but combining “correct” and “needs review” into one accuracy number woul
 quality regressions. Keeping strict and operational metrics side by side
 measures both parser quality and workflow safety.
 
+### ADR-031 amendment: review targets are objects, not pages
+
+**Decision:** `review-routing-evaluation-v3` requires an object-specific review
+candidate to match the canonical prediction key recorded by adjudication.
+Kind-plus-page overlap is not sufficient. Page matching is allowed only for an
+explicit missing-object alert and only against an undetected gold object.
+Prediction keys are optional scorer-annotation metadata, not additions to gold.
+They are applied by `parser-review-apply-links` to a separate annotation copy
+after validating the source/replay evaluation IDs, item identities, arms, and
+object kinds. A merged canonical region may link to multiple already-existing
+detected judgements, but an undetected gold item cannot be assigned a
+prediction key.
+
+Review outcomes are evaluated independently for object detection, content
+fidelity, coordinate fidelity, and parser-system integrity. The historical
+detection score remains available, while `review-aware-quality-v2` also reports
+the combined risk rows and deduplicated review-task precision and burden.
+An exact object-key alert on a reviewed false positive captures that
+object-detection error even when the alert originated in the content or
+coordinate dimension. Page-level missing-object searches with no corresponding
+strict miss are completed false alarms, not unresolved links.
+Entering review never changes any strict judgement.
+
+**Why:** Dense mathematical pages can contain many correct formulas beside one
+uncertain region. Page fan-out made one real review task look like numerous
+false alarms and could still miss the exact bad object. Canonical prediction
+links measure the workflow a reviewer actually sees, preserve the frozen gold
+boundary, and make routing failures actionable.
+
 ## ADR-032 — Docling work is segmented, resumable, and hardware-audited
 
 **Decision:** Routed Docling pages are divided into bounded contiguous segments.
@@ -612,6 +641,25 @@ hardware parity.
 silently leaking bad objects. One promotion report makes those tradeoffs
 visible without allowing any operational metric to overwrite strict accuracy.
 
+**M4.1 clarification:** The operational capture, escape, coverage, and burden
+gates apply to object detection plus parser-system integrity. Applying the same
+95%/20% pair to every content and coordinate check row can be mathematically
+infeasible even before false alarms. `review-routing-evaluation-v4` therefore
+publishes an explicit `promotion_score`, retains all dimensions in
+`risk_score`, and deduplicates them in `review_unit_score`. The latter two are
+strict diagnostics and may block a content/coordinate milestone independently;
+review routing never changes their correctness.
+
+**M4.2 clarification:** GROBID front-matter fields and prose spans receive
+deterministic review identities backed by content and anchor hashes. Metadata
+fields without dedicated boxes, selected page-boundary spans, and
+footnote-adjacent cross-page spans may enter the coordinate-review queue.
+Routine cross-page continuations remain telemetry. Review tasks carry
+`review-region-batch-v1` keys so multiple auditable signals can be presented as
+one document/page/region work unit. Undetected objects remain failed coordinate
+rows even when the detection router quarantines them; routing never fabricates
+a coordinate prediction or changes strict correctness.
+
 ## ADR-030 — Reuse is policy-bound and feedback is evaluation input
 
 **Decision:** Cross-run extraction and verification reuse requires both an
@@ -650,3 +698,22 @@ differences inspectable.
 fixtures may be exported to broader evaluation suites. A learned routing or
 ranking policy must preserve telemetry provenance, pass the disjoint unseen
 promotion set, and create a new policy fingerprint.
+
+## ADR-034 — Answer review and correction history is append-only
+
+**Decision:** Schema-constrained generation and answer review are separate
+passes. The reviewer reloads persisted coverage, ledger, final-answer, and
+statement-citation artifacts; verifies their hashes and active-run boundary;
+and independently checks qualification, numeric, causal, aggregation,
+relationship, and answer-coverage safety.
+
+Review runs and per-statement decisions are immutable. A correction is an
+accepted answer revision linked to the original final-answer hash, evidence
+ledger hash, and reviewer decision. It passes both the generation guard and
+independent reviewer before insertion. It does not update the original query
+answer, answer-claim mappings, verified claims, or evidence.
+
+**Why:** Overwriting a bad answer would erase the exact failure needed for
+audit and evaluation. Keeping source and revision separately addressable makes
+review outcomes reproducible and prevents answer feedback from silently
+becoming evidence authority.

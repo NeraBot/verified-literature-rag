@@ -52,6 +52,14 @@ superscript/subscript markers. Exact and symbolically equivalent specialist
 formulas remain structured; material conflicts are marked failed; unmatched
 specialist formulas remain partial and require later verification.
 
+`inline-formula-consensus-v1` recovers equations that Docling preserved inside
+ordinary body-text items instead of labelling as formulas. Recovery requires an
+explicit equation-introducing cue plus symbol-dense mathematical syntax;
+variable-heavy prose alone is not promoted. Related score/decision fragments on
+one page are kept as a compound formula, source prose and PDF geometry remain
+attached, and unresolved or conflicting recovery enters the review queue
+without changing strict correctness.
+
 The `tei-prose-fidelity-v1` adapter preserves more of the GROBID response instead
 of flattening it: front-matter metadata, sentence boundaries and coordinates,
 nested section paths, TEI identifiers, citation targets, notes, table spans,
@@ -104,12 +112,12 @@ post-review quality, crash recovery, checkpoint integrity, compute, and
 CPU/GPU canonical parity. Strict scoring is never weakened: “usable ingestion”
 means either strictly correct or safely quarantined for review.
 
-The first query loop is intentionally narrow: select one active paper, retrieve
-matching verified claims lexically, generate a schema-constrained answer over
-that ledger, and persist every answer statement's exact claim/span citations.
-Questions with no matching verified claim abstain before the answer model is
-called. Multi-paper synthesis and the answer reviewer remain later increments;
-trial answers are explicitly marked `unreviewed_trial`.
+The first query loop remains available for one active paper. Phase 2 also
+supports coverage-gated multi-paper synthesis over a deterministic verified
+evidence ledger. Questions with no matching verified claim abstain before the
+answer model is called. Every generated answer begins as
+`unreviewed_trial`; P2.4 can then append an independent review decision and,
+when needed, an accepted linked revision without rewriting the original answer.
 
 Phase 2 has begun with a versioned embedded LanceDB corpus index. The first
 increment builds dense and full-text chunk, verified-evidence, and summary
@@ -123,6 +131,30 @@ is `GET /api/retrieval/preview?q=...`. Paper-level coverage then uses a bounded
 local model call to distinguish a retrieved candidate from a paper judged
 relevant. `GET /api/retrieval/coverage?q=...` reports candidates, relevance
 decisions, the selection budget, and relevant-but-unselected papers separately.
+P2.1 adds SHA-256-addressed retrieval and coverage manifests, labels
+unverified chunks and navigation summaries as nomination-only, rejects stale
+active-run/index boundaries, and blocks corpus synthesis when a relevant paper
+falls outside the selection budget. Negative controls and incomplete coverage
+therefore abstain before the answer model is called.
+P2.2 then builds a canonical multi-paper evidence ledger containing verified
+claims, relevant study attributes, linked table cells, complete source
+provenance, explicit omissions, and candidate-only cross-paper relationships.
+Fair budgeting preserves at least one verified claim per supported paper;
+unsupported or budget-excluded papers block partial synthesis.
+P2.3 constrains generation to that ledger with typed paper, agreement, and
+numeric-difference statements; explicit qualification and relationship
+requirements; deterministic guards against invented numbers, causality, and
+aggregation; and persisted prompt, model, schema, raw-output, and final-answer
+manifests.
+P2.4 independently rechecks manifest and citation identity, active-run
+integrity, support, qualification, comparison safety, and answer-level
+coverage. Review decisions and corrected answer revisions are immutable;
+accepted corrections remain linked to the original answer and evidence ledger.
+Parser feature development is paused at development-validated M4.5 until the
+checksum-disjoint human-gold set is adjudicated. Phase 2 now proceeds through a
+deterministic multi-paper evidence ledger, schema-constrained synthesis, and an
+independent answer reviewer; the staged plan and component gates are tracked in
+[`docs/phase2-roadmap.md`](docs/phase2-roadmap.md).
 
 An isolated health corpus provides a stable retrieval regression check without
 appearing in the Library, Review queue, or normal Ask index. Five checksum-pinned
@@ -202,6 +234,27 @@ verified-rag parser-ab-score `
   --annotations .\annotations.json
 ```
 
+Apply reviewed canonical-object links to a separate annotation copy, then score
+review routing without modifying promoted gold:
+
+```powershell
+verified-rag parser-review-apply-links `
+  --annotations .\source-annotations.json `
+  --adjudication .\review-object-link-adjudication.json `
+  --output .\linked-annotations.json
+
+verified-rag parser-review-outcomes `
+  --report .\data\evaluations\parser-ab\<evaluation-id>\report.json `
+  --annotations .\linked-annotations.json `
+  --output .\review-outcomes.json
+```
+
+Review outcomes expose separate `promotion_score`, `risk_score`, and
+`review_unit_score` views. Promotion covers detection and parser-system
+integrity; strict content and coordinate diagnostics remain visible in
+`risk_score`. Candidates marked `queue_disposition=telemetry` are retained for
+calibration evidence but do not enter the active human-review queue.
+
 Validate the promoted five-paper human gold and all five immutable source PDFs:
 
 ```powershell
@@ -223,8 +276,9 @@ annotations as provenance. Human adjudication resolves the crosswalk, adopts
 approved object splits and additions, and gives captioned pseudocode floats
 their own `algorithm` kind.
 
-The staged parser-improvement sequence, including the implemented M3.5 package
-for existing-process utilization and better use of GROBID TEI structure, is tracked in
+The staged parser-improvement sequence, including the implemented M3.5
+utilization package and M4.2 canonical GROBID prose/metadata coordinate-review
+routing, is tracked in
 [`docs/parser-improvement-roadmap.md`](docs/parser-improvement-roadmap.md).
 
 The annotation protocol records each expected table, formula, algorithm,

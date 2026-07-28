@@ -232,6 +232,465 @@ def test_docling_adapter_quarantines_empty_formula_without_losing_table() -> Non
     ]
 
 
+def test_docling_adapter_recovers_cued_inline_formula_for_review() -> None:
+    payload = json.loads(_envelope())
+    _document(payload)["texts"].append(
+        {
+            "self_ref": "#/texts/2",
+            "label": "text",
+            "text": (
+                "We compute a standard classification loss with C and W, "
+                "i.e., log(softmax(CW T))."
+            ),
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 300,
+                        "t": 520,
+                        "r": 520,
+                        "b": 470,
+                        "coord_origin": "BOTTOMLEFT",
+                    },
+                }
+            ],
+        }
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert len(parsed.formulas) == 2
+    assert parsed.formulas[1].latex == "log(softmax(C W^T))"
+    assert parsed.formulas[1].equation_label == "inline-formula-consensus-v2"
+    assert parsed.formulas[1].confidence == 0.70
+    assert parsed.item_diagnostics[-1] == {
+        "kind": "formula",
+        "raw_ordinal": 1,
+        "adapted_ordinal": 1,
+        "status": "inferred",
+        "reason_code": "formula_inferred_from_equation_bearing_prose",
+        "policy_version": "inline-formula-consensus-v2",
+        "pages": [1],
+        "source_item_refs": ["#/texts/2"],
+        "segment_page_start": 1,
+        "segment_page_end": 1,
+        "requires_review": True,
+    }
+
+
+def test_docling_adapter_groups_related_inline_formula_fragments() -> None:
+    payload = json.loads(_envelope())
+    _document(payload)["texts"].extend(
+        [
+            {
+                "self_ref": "#/texts/2",
+                "label": "text",
+                "text": (
+                    "For prediction, we compare the score of the no-answer "
+                    "span: s null = S · C + E · C to the score of the best "
+                    "non-null span"
+                ),
+                "prov": [
+                    {
+                        "page_no": 1,
+                        "bbox": {
+                            "l": 70,
+                            "t": 220,
+                            "r": 290,
+                            "b": 150,
+                            "coord_origin": "BOTTOMLEFT",
+                        },
+                    }
+                ],
+            },
+            {
+                "self_ref": "#/texts/3",
+                "label": "text",
+                "text": (
+                    "ŝ i,j = max j ≥ i S · T i + E · T j. We predict a "
+                    "non-null answer when ŝ i,j > s null + τ, where the "
+                    "threshold τ is selected on the dev set."
+                ),
+                "prov": [
+                    {
+                        "page_no": 1,
+                        "bbox": {
+                            "l": 307,
+                            "t": 320,
+                            "r": 525,
+                            "b": 240,
+                            "coord_origin": "BOTTOMLEFT",
+                        },
+                    }
+                ],
+            },
+        ]
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload, ensure_ascii=False).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert len(parsed.formulas) == 2
+    recovered = parsed.formulas[1]
+    assert recovered.latex.splitlines() == [
+        "s_null = S·C + E·C",
+        "ŝ_{i,j} = max_{j≥i} (S·T_i + E·T_j)",
+        "ŝ_{i,j} > s_null + τ",
+    ]
+    assert len(recovered.boxes) == 2
+
+
+def test_docling_adapter_recovers_compound_softmax_span_formula() -> None:
+    payload = json.loads(_envelope())
+    _document(payload)["texts"].append(
+        {
+            "self_ref": "#/texts/2",
+            "label": "text",
+            "text": (
+                "The probability of word i being the start of the answer "
+                "span is computed as a dot product between T i and S followed "
+                "by a softmax over all words: P i = e S · T i ∑ j e S · T j. "
+                "The analogous formula is used for the end of the answer span. "
+                "The score of a candidate span from position i to position j "
+                "is defined as S · T i + E · T j, and the maximum scoring span "
+                "where j ≥ i is used as a prediction."
+            ),
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 307,
+                        "t": 560,
+                        "r": 525,
+                        "b": 315,
+                        "coord_origin": "BOTTOMLEFT",
+                    },
+                }
+            ],
+        }
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload, ensure_ascii=False).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[1].latex.splitlines() == [
+        "P_i = e^{S·T_i} / (∑_j e^{S·T_j})",
+        "S·T_i + E·T_j",
+        "j ≥ i",
+    ]
+
+
+def test_docling_adapter_suppresses_native_display_handoff_formula() -> None:
+    payload = json.loads(_envelope())
+    _document(payload)["texts"].append(
+        {
+            "self_ref": "#/texts/2",
+            "label": "text",
+            "text": (
+                "Lemma 10.3. The score is defined as "
+                "s null = S * C + E * C. Then,"
+            ),
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 60,
+                        "t": 540,
+                        "r": 300,
+                        "b": 505,
+                        "coord_origin": "BOTTOMLEFT",
+                    },
+                }
+            ],
+        }
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert len(parsed.formulas) == 1
+    assert parsed.item_diagnostics == [
+        {
+            "kind": "formula",
+            "raw_ordinal": 1,
+            "status": "suppressed",
+            "reason_code": (
+                "formula_inline_native_display_handoff_suppressed"
+            ),
+            "policy_version": "inline-formula-consensus-v2",
+            "pages": [1],
+            "source_item_refs": ["#/texts/2"],
+            "segment_page_start": 1,
+            "segment_page_end": 1,
+            "requires_review": True,
+        }
+    ]
+
+
+def test_docling_adapter_records_cross_display_formula_relationship() -> None:
+    payload = json.loads(_envelope())
+    first_document = _document(payload)
+    first_document["tables"] = []
+    first_document["texts"] = [
+        {
+            "self_ref": "#/texts/0",
+            "label": "text",
+            "text": (
+                "Diffusion maps define a diffusion distance using Gaussian "
+                "emission probabilities."
+            ),
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 50,
+                        "t": 650,
+                        "r": 500,
+                        "b": 600,
+                        "coord_origin": "BOTTOMLEFT",
+                    },
+                }
+            ],
+        },
+        {
+            "self_ref": "#/texts/1",
+            "label": "formula",
+            "text": (
+                r"D^{(t)}(x_i,x_j)=\sqrt{\sum_k "
+                r"(p_{ik}^{(t)}-p_{jk}^{(t)})^2}"
+            ),
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 180,
+                        "t": 580,
+                        "r": 430,
+                        "b": 530,
+                        "coord_origin": "BOTTOMLEFT",
+                    },
+                }
+            ],
+        },
+    ]
+    payload["segments"].append(
+        {
+            "page_start": 2,
+            "page_end": 2,
+            "document": {
+                "groups": [],
+                "pictures": [],
+                "tables": [],
+                "texts": [
+                    {
+                        "self_ref": "#/texts/0",
+                        "label": "text",
+                        "text": "Mathematically, diffusion maps minimize",
+                        "prov": [
+                            {
+                                "page_no": 2,
+                                "bbox": {
+                                    "l": 50,
+                                    "t": 700,
+                                    "r": 400,
+                                    "b": 660,
+                                    "coord_origin": "BOTTOMLEFT",
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "self_ref": "#/texts/1",
+                        "label": "formula",
+                        "text": (
+                            r"C=\sum_i\sum_j"
+                            r"(D^{(t)}(x_i,x_j)-\|y_i-y_j\|)^2"
+                        ),
+                        "prov": [
+                            {
+                                "page_no": 2,
+                                "bbox": {
+                                    "l": 180,
+                                    "t": 640,
+                                    "r": 430,
+                                    "b": 590,
+                                    "coord_origin": "BOTTOMLEFT",
+                                },
+                            }
+                        ],
+                    },
+                ],
+            },
+            "markdown": "Diffusion objective",
+        }
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [
+            PageSurface(page=1, width=612, height=792),
+            PageSurface(page=2, width=612, height=792),
+        ],
+    )
+
+    assert len(parsed.formulas) == 2
+    assert len(parsed.formula_relationships) == 1
+    relationship = parsed.formula_relationships[0]
+    assert relationship.relationship_key == (
+        "formula-relationship:diffusion-map:1-2:0-1"
+    )
+    assert relationship.relationship_type == "partial_overlap"
+    assert relationship.member_formula_ordinals == [0, 1]
+    assert relationship.pages == [1, 2]
+    assert relationship.policy_version == "formula-relationship-v1"
+    assert relationship.evidence["canonical_formula_count_delta"] == 0
+
+
+def test_docling_adapter_trims_pathological_intertext_filler() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = (
+        r"\sum_{t=1}^{T} x_t \leq y "
+        r"\\ \intertext { s u m } "
+        + " ".join([r"\colon & \quad"] * 12)
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[0].latex == r"\sum_{t=1}^{T} x_t \leq y"
+    assert parsed.formulas[0].source_text.startswith(r"\sum_{t=1}^{T}")
+
+
+def test_docling_adapter_trims_repeated_and_terminal_prose_filler() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = (
+        r"D[x] = \frac{1}{2}x^TLx "
+        r"\\ \text { subject } "
+        + " ".join([r"\intertext { s u b s c r i p t }"] * 10)
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[0].latex == r"D[x] = \frac{1}{2}x^TLx"
+
+    formula["text"] = r"q_{ij} = Z^{-1} \\ \intertext { trailing prose }"
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+    assert parsed.formulas[0].latex == r"q_{ij} = Z^{-1}"
+
+
+def test_docling_adapter_trims_formula_edge_prose_but_keeps_internal_text() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = (
+        r"& \text { replace the last lines with } \\ "
+        r"& \alpha_t = \alpha \cdot m_t \, \text {and} \, "
+        r"\theta_t \leftarrow \theta_{t-1} - \alpha_t \\ "
+        r"& 2.1 \quad \text { UPDATE RULE }"
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[0].latex == (
+        r"& \alpha_t = \alpha \cdot m_t \, \text {and} \, "
+        r"\theta_t \leftarrow \theta_{t-1} - \alpha_t"
+    )
+    assert parsed.formulas[0].confidence == 0.85
+
+
+def test_docling_adapter_trims_spaced_ocr_heading_before_formula_core() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = (
+        r"\text {Definition} \, 1 0 . 1 . "
+        r"\ A f u c t i o n \, f \colon R^d \to R \\ "
+        r"\lambda f(x) + (1-\lambda)f(y) "
+        r"\geq f(\lambda x + (1-\lambda)y)"
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[0].latex == (
+        r"\lambda f(x) + (1-\lambda)f(y) "
+        r"\geq f(\lambda x + (1-\lambda)y)"
+    )
+
+
+def test_docling_adapter_trims_alignment_equation_number_from_payload() -> None:
+    payload = json.loads(_envelope())
+    formula = _document(payload)["texts"][1]
+    formula["text"] = (
+        r"\mathbb{E}[v_t] = \sum_{i=1}^{t} g_i^2 & & ( 2 ) \\"
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert parsed.formulas[0].latex == (
+        r"\mathbb{E}[v_t] = \sum_{i=1}^{t} g_i^2"
+    )
+
+
+def test_docling_adapter_does_not_promote_uncued_variable_prose() -> None:
+    payload = json.loads(_envelope())
+    _document(payload)["texts"].append(
+        {
+            "self_ref": "#/texts/2",
+            "label": "text",
+            "text": (
+                "The high-dimensional data set X = {x1, x2, ..., xn} is "
+                "converted into Y = {y1, y2, ..., yn} for visualization."
+            ),
+            "prov": [
+                {
+                    "page_no": 1,
+                    "bbox": {
+                        "l": 70,
+                        "t": 220,
+                        "r": 520,
+                        "b": 180,
+                        "coord_origin": "BOTTOMLEFT",
+                    },
+                }
+            ],
+        }
+    )
+
+    parsed = parse_docling_envelope(
+        json.dumps(payload).encode(),
+        [PageSurface(page=1, width=612, height=792)],
+    )
+
+    assert len(parsed.formulas) == 1
+    assert parsed.item_diagnostics == []
+
+
 def test_docling_adapter_preserves_figures_and_noncontiguous_source_ranges() -> None:
     payload = json.loads(_envelope())
     _add_picture(payload)
@@ -808,10 +1267,35 @@ def test_formula_reconciliation_preserves_mathml_script_structure_and_signs() ->
     decision = reconcile_formulas([structure], [specialist])[0]
 
     assert decision.verdict == "normalized_equivalent"
-    assert decision.details["policy_version"] == "formula-symbol-v2"
+    assert decision.details["policy_version"] == "formula-symbol-v4"
     assert decision.details["script_f1"] == 1.0
     assert decision.details["delimiter_f1"] == 1.0
     assert decision.details["signed_number_f1"] == 1.0
+
+
+def test_formula_reconciliation_expands_latex_fraction_semantics() -> None:
+    box = SourceBox(page=1, x=10, y=10, width=200, height=30)
+    structure = ParsedFormula(
+        ordinal=0,
+        mathml=(
+            '<math xmlns="http://www.w3.org/1998/Math/MathML">'
+            "<mfrac><msub><mi>x</mi><mi>i</mi></msub><mi>t</mi></mfrac>"
+            "</math>"
+        ),
+        boxes=[box],
+    )
+    specialist = ParsedFormula(
+        ordinal=0,
+        latex=r"\frac{x_i}{t}",
+        boxes=[box],
+    )
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert formula_tokens(structure) == formula_tokens(specialist)
+    assert decision.verdict == "normalized_equivalent"
+    assert decision.details["operator_f1"] == 1.0
+    assert decision.details["sequence_similarity"] == 1.0
 
 
 def test_formula_reconciliation_rejects_symbol_and_operator_changes() -> None:
@@ -824,6 +1308,103 @@ def test_formula_reconciliation_rejects_symbol_and_operator_changes() -> None:
     assert decision.verdict == "material_conflict"
     assert decision.details["operator_f1"] < 1.0
     assert decision.details["number_f1"] < 1.0
+    assert decision.details["recommended_payload"] == "structure"
+    assert decision.details["payload_reason"] == (
+        "critical_symbol_conflict_without_independent_support"
+    )
+
+
+def test_formula_reconciliation_uses_independently_supported_specialist_symbols() -> None:
+    box = SourceBox(page=1, x=50, y=200, width=200, height=30)
+    structure = ParsedFormula(ordinal=0, latex="x_i = y^2", boxes=[box])
+    specialist = ParsedFormula(
+        ordinal=0,
+        latex=r"x_i + y^3",
+        source_text=r"x_i + y^3",
+        boxes=[box],
+    )
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert decision.verdict == "material_conflict"
+    assert decision.details["critical_symbol_conflict"] is True
+    assert decision.details["recommended_payload"] == "specialist"
+    assert decision.details["payload_reason"] == "specialist_source_consistency"
+
+
+def test_formula_reconciliation_retains_structure_for_pathology_or_merge() -> None:
+    box = SourceBox(page=1, x=50, y=200, width=300, height=60)
+    structure = ParsedFormula(
+        ordinal=0,
+        latex=r"x_i = y_i",
+        boxes=[box],
+    )
+    pathological = ParsedFormula(
+        ordinal=0,
+        latex=(
+            r"x_i = y_i \\ "
+            + " ".join([r"\intertext { filler }"] * 8)
+        ),
+        source_text=r"x_i = y_i",
+        boxes=[box],
+    )
+    merged = ParsedFormula(
+        ordinal=0,
+        latex=(
+            r"x_i = y_i + a + b + c + d + e + f + g + h + i + j + k"
+        ),
+        source_text=(
+            r"x_i = y_i + a + b + c + d + e + f + g + h + i + j + k"
+        ),
+        boxes=[box],
+    )
+
+    pathology_decision = reconcile_formulas([structure], [pathological])[0]
+    merge_decision = reconcile_formulas([structure], [merged])[0]
+
+    assert pathology_decision.details["recommended_payload"] == "structure"
+    assert pathology_decision.details["payload_reason"] == (
+        "specialist_pathological_filler_guard"
+    )
+    assert merge_decision.details["merge_imbalance"] is True
+    assert merge_decision.details["recommended_payload"] == "structure"
+    assert merge_decision.details["payload_reason"] == (
+        "formula_split_merge_imbalance_guard"
+    )
+
+
+def test_formula_reconciliation_retains_structure_after_weak_boundary_repair() -> None:
+    box = SourceBox(page=1, x=50, y=200, width=300, height=60)
+    structure = ParsedFormula(
+        ordinal=0,
+        latex=(
+            "q i j = 1 + y i - y j 2 -1 "
+            "sum k != l (1 + y k - y l 2) -1 . (4)"
+        ),
+        boxes=[box],
+    )
+    specialist = ParsedFormula(
+        ordinal=0,
+        latex=(
+            r"q_{ij} = \frac{(1 + \|y_i-y_j\|^2)^{-1}}"
+            r"{\sum_{k \neq l}(1 + \|y_k-y_l\|^2)^{-1}} ."
+        ),
+        source_text=(
+            "q i j = (1 + y i - y j 2) -1 / "
+            "sum k != l (1 + y k - y l 2) -1"
+        ),
+        confidence=0.85,
+        boxes=[box],
+    )
+
+    decision = reconcile_formulas([structure], [specialist])[0]
+
+    assert decision.verdict == "material_conflict"
+    assert 2.0 <= decision.details["payload_symbol_count_ratio"] < 2.25
+    assert decision.details["recommended_payload"] == "structure"
+    assert decision.details["payload_reason"] == (
+        "formula_boundary_repair_weak_support_guard"
+    )
 
 
 def test_formula_reconciliation_keeps_unmatched_specialist_formula_unverified() -> None:
@@ -843,8 +1424,10 @@ def test_formula_reconciliation_keeps_unmatched_specialist_formula_unverified() 
     assert decision.verdict == "insufficient"
     assert decision.structure_ordinal is None
     assert decision.details == {
-        "policy_version": "formula-symbol-v2",
+        "policy_version": "formula-symbol-v4",
         "reason": "no_overlapping_structure_formula",
+        "recommended_payload": "specialist",
+        "payload_reason": "specialist_only_detection",
     }
 
 
@@ -1257,7 +1840,7 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
             SELECT verdict, policy_version
             FROM parser_reconciliations pr
             JOIN document_parses dp ON dp.parse_id = pr.parse_id
-                WHERE dp.run_id = ? AND policy_version = 'formula-symbol-v2'
+                WHERE dp.run_id = ? AND policy_version = 'formula-symbol-v4'
             """,
             (registration.run_id,),
         ).fetchone()
@@ -1287,7 +1870,7 @@ def test_i1_combines_grobid_and_docling_formula_and_figure_regions(
     assert figure_status == "partial"
     assert tuple(formula_reconciliation) == (
         "normalized_equivalent",
-        "formula-symbol-v2",
+        "formula-symbol-v4",
     )
 
 

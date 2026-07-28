@@ -19,6 +19,15 @@ from verified_rag.providers import ProviderPolicyError, model_endpoint
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 RRF_K = 60
+CORPUS_RETRIEVAL_POLICY_VERSION = "corpus-hybrid-rrf-v2"
+CORPUS_COVERAGE_POLICY_VERSION = "corpus-coverage-manifest-v1"
+FACTUAL_RECORD_KINDS = {
+    "claim",
+    "verified_claim",
+    "verified_summary",
+    "table_cell",
+    "study_attribute",
+}
 
 
 class CorpusIndexError(RuntimeError):
@@ -286,6 +295,15 @@ class OpenAICompatibleRelevanceProvider:
 
 def _tokens(value: str) -> set[str]:
     return set(TOKEN_RE.findall(value.casefold()))
+
+
+def _manifest_with_hash(payload: dict[str, object]) -> dict[str, object]:
+    return {
+        **payload,
+        "manifest_sha256": hashlib.sha256(
+            canonical_json(payload).encode("utf-8")
+        ).hexdigest(),
+    }
 
 
 class CorpusIndexBuilder:
@@ -556,7 +574,16 @@ class CorpusRetrievalService:
         query = question.strip()
         if not query:
             raise ValueError("A retrieval question is required")
-        generation, active_runs, active_paper_count = self._active_state()
+        generation, active_run_map = self._active_state()
+        active_runs = set(active_run_map.values())
+        active_paper_count = len(active_run_map)
+        generation_manifest = self._json(generation["manifest_json"])
+        generation_runs = set(generation_manifest.get("active_run_ids", []))
+        if generation_runs != active_runs:
+            raise CorpusIndexUnavailable(
+                "The active corpus index is stale for the current active paper runs; "
+                "rebuild it before searching"
+            )
         if generation["embedding_model"] != self.embeddings.model_name:
             raise CorpusIndexUnavailable(
                 "The active corpus index uses a different embedding model; rebuild it first"
@@ -593,16 +620,55 @@ class CorpusRetrievalService:
                 evidence_table, vector, "vector", active_runs, channel_limit
             )
         candidates = self._fuse_by_paper(channels, limit)
-        manifest = self._json(generation["manifest_json"])
-        generation_runs = set(manifest.get("active_run_ids", []))
+        retrieval_manifest = _manifest_with_hash(
+            {
+                "format": "verified-rag-retrieval-manifest-v1",
+                "policy_version": CORPUS_RETRIEVAL_POLICY_VERSION,
+                "corpus_index_generation_id": generation["corpus_index_generation_id"],
+                "corpus_index_manifest_sha256": hashlib.sha256(
+                    canonical_json(generation_manifest).encode("utf-8")
+                ).hexdigest(),
+                "embedding_model": generation["embedding_model"],
+                "question_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest(),
+                "requested_limit": limit,
+                "channel_limit": channel_limit,
+                "rrf_k": RRF_K,
+                "active_runs": [
+                    {"paper_id": paper_id, "run_id": run_id}
+                    for paper_id, run_id in active_run_map.items()
+                ],
+                "channels": {
+                    name: len(items) for name, items in sorted(channels.items())
+                },
+                "candidate_order": [
+                    {
+                        "paper_id": candidate["paper_id"],
+                        "active_run_id": candidate["active_run_id"],
+                        "channels": candidate["channels"],
+                        "evidence": [
+                            {
+                                "record_id": evidence["record_id"],
+                                "record_kind": evidence["record_kind"],
+                                "evidence_role": evidence["evidence_role"],
+                                "channel": evidence["channel"],
+                            }
+                            for evidence in candidate["evidence"]
+                        ],
+                    }
+                    for candidate in candidates
+                ],
+            }
+        )
         return {
             "strategy": "corpus_hybrid_rrf_v1",
+            "policy_version": CORPUS_RETRIEVAL_POLICY_VERSION,
             "corpus_index_generation_id": generation["corpus_index_generation_id"],
             "embedding_model": generation["embedding_model"],
             "active_corpus_papers": active_paper_count,
-            "generation_current": generation_runs == active_runs,
+            "generation_current": True,
             "channels": {name: len(items) for name, items in channels.items()},
             "candidates": candidates,
+            "retrieval_manifest": retrieval_manifest,
         }
 
     def _active_state(self):
@@ -623,11 +689,9 @@ class CorpusRetrievalService:
             raise CorpusIndexUnavailable(
                 "Build the Phase 2 corpus index before searching"
             )
-        return (
-            dict(generation),
-            {row["active_run_id"] for row in active_rows},
-            len(active_rows),
-        )
+        return dict(generation), {
+            str(row["paper_id"]): str(row["active_run_id"]) for row in active_rows
+        }
 
     @staticmethod
     def _lance_search(table, query, query_type, active_runs: set[str], limit: int):
@@ -686,6 +750,7 @@ class CorpusRetrievalService:
                     paper_id,
                     {
                         "paper_id": paper_id,
+                        "active_run_id": str(item["run_id"]),
                         "title": item["title"],
                         "rrf_score": 0.0,
                         "channels": [],
@@ -698,16 +763,23 @@ class CorpusRetrievalService:
                 )
                 candidate["channels"].append({"channel": channel, "rank": rank})
                 if len(candidate["evidence"]) < 5:
+                    verification_status = item.get("verification_status")
+                    record_kind = str(item["record_kind"])
+                    factual = record_kind in FACTUAL_RECORD_KINDS and (
+                        verification_status in {"verified", "qualified"}
+                        or channel == "structured_claim"
+                    )
                     candidate["evidence"].append(
                         {
                             "record_id": item["record_id"],
-                            "record_kind": item["record_kind"],
+                            "record_kind": record_kind,
                             "text": item["text"],
                             "page_start": item.get("page_start"),
                             "span_id": item.get("span_id"),
                             "channel": channel,
-                            "verification_status": item.get(
-                                "verification_status"
+                            "verification_status": verification_status,
+                            "evidence_role": (
+                                "factual" if factual else "nomination_only"
                             ),
                             "metadata": (
                                 json.loads(item["metadata_json"])
@@ -758,6 +830,11 @@ class CorpusCoverageService:
             raise CoverageCheckInvalidResponse(
                 "Coverage provider returned a different number of decisions than candidates"
             )
+        decision_paper_ids = [str(decision["paper_id"]) for decision in decisions]
+        if len(set(decision_paper_ids)) != len(decision_paper_ids):
+            raise CoverageCheckInvalidResponse(
+                "Coverage provider returned duplicate decisions for a candidate paper"
+            )
         by_paper = {str(decision["paper_id"]): decision for decision in decisions}
         if set(by_paper) != {str(candidate["paper_id"]) for candidate in candidates}:
             raise CoverageCheckInvalidResponse(
@@ -779,8 +856,52 @@ class CorpusCoverageService:
                 for channel in candidate["channels"]
             }
         )
+        if unsynthesized:
+            coverage_status = "incomplete_selection_budget"
+            synthesis_eligible = False
+            abstention_reason = (
+                "Relevant papers exceeded the synthesis selection budget; "
+                "increase the budget before producing a corpus answer."
+            )
+        elif not relevant:
+            coverage_status = "no_relevant_papers"
+            synthesis_eligible = False
+            abstention_reason = (
+                "No retrieved active paper was judged substantively relevant."
+            )
+        else:
+            coverage_status = "complete"
+            synthesis_eligible = True
+            abstention_reason = None
+        coverage_manifest = _manifest_with_hash(
+            {
+                "format": "verified-rag-coverage-manifest-v1",
+                "policy_version": CORPUS_COVERAGE_POLICY_VERSION,
+                "retrieval_manifest_sha256": retrieval["retrieval_manifest"][
+                    "manifest_sha256"
+                ],
+                "corpus_index_generation_id": retrieval["corpus_index_generation_id"],
+                "relevance_model": self.relevance.model_name,
+                "candidate_limit": broad_limit,
+                "selection_limit": budget,
+                "coverage_status": coverage_status,
+                "synthesis_eligible": synthesis_eligible,
+                "decisions": [
+                    {
+                        "paper_id": candidate["paper_id"],
+                        **candidate["relevance"],
+                    }
+                    for candidate in judged
+                ],
+                "selected_paper_ids": [candidate["paper_id"] for candidate in selected],
+                "relevant_but_unselected_paper_ids": [
+                    candidate["paper_id"] for candidate in unsynthesized
+                ],
+            }
+        )
         return {
             "strategy": "corpus_coverage_v1",
+            "policy_version": CORPUS_COVERAGE_POLICY_VERSION,
             "relevance_model": self.relevance.model_name,
             "corpus_index_generation_id": retrieval["corpus_index_generation_id"],
             "generation_current": retrieval["generation_current"],
@@ -790,8 +911,13 @@ class CorpusCoverageService:
             "selection_budget": budget,
             "selected_count": len(selected),
             "relevant_but_unselected_count": len(unsynthesized),
+            "coverage_status": coverage_status,
+            "synthesis_eligible": synthesis_eligible,
+            "abstention_reason": abstention_reason,
             "retrieval_channels": channel_names,
             "candidates": judged,
             "selected_candidates": selected,
             "relevant_but_unselected": unsynthesized,
+            "retrieval_manifest": retrieval["retrieval_manifest"],
+            "coverage_manifest": coverage_manifest,
         }

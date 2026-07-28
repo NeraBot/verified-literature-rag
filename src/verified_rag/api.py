@@ -13,6 +13,11 @@ from fastapi.responses import (
     Response,
 )
 
+from verified_rag.answer_review import (
+    AnswerReviewError,
+    AnswerReviewService,
+    AnswerRevisionRequest,
+)
 from verified_rag.ask import (
     AnswerGenerationError,
     AnswerProvider,
@@ -23,18 +28,17 @@ from verified_rag.ask import (
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
-from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.feedback import FeedbackError, HumanFeedbackService
+from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
+from verified_rag.parser_review import ParserReviewError, ParserReviewService
 from verified_rag.pdf_rendering import (
     PdfRenderError,
     render_pdf_page_isolated,
     render_source_region_isolated,
 )
-from verified_rag.parser_review import ParserReviewError, ParserReviewService
-from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.retrieval import (
     CorpusCoverageService,
     CorpusIndexError,
@@ -45,6 +49,7 @@ from verified_rag.retrieval import (
     OpenAICompatibleRelevanceProvider,
     RelevanceProvider,
 )
+from verified_rag.review import ManualReviewService, ReviewError
 from verified_rag.timing import estimate_run_timing
 from verified_rag.ui import (
     ask_view,
@@ -52,8 +57,8 @@ from verified_rag.ui import (
     evidence_view,
     help_view,
     library_view,
-    pdf_page_view,
     paper_view,
+    pdf_page_view,
     review_archive_view,
     review_view,
     upload_view,
@@ -108,6 +113,7 @@ def create_app(
         app.state.uploads = UploadService(database, resolved_settings)
         app.state.lookup = LookupService(database)
         app.state.ask = AskService(database, resolved_settings, answer_provider)
+        app.state.answer_review = AnswerReviewService(database)
         app.state.review = ManualReviewService(database, resolved_settings)
         app.state.parser_review = ParserReviewService(database)
         app.state.retrieval = CorpusRetrievalService(
@@ -143,6 +149,15 @@ def create_app(
     @app.exception_handler(AnswerGenerationError)
     async def handle_answer_error(
         _request: Request, exc: AnswerGenerationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(AnswerReviewError)
+    async def handle_answer_review_error(
+        _request: Request, exc: AnswerReviewError
     ) -> JSONResponse:
         return JSONResponse(
             status_code=exc.http_status,
@@ -712,6 +727,24 @@ def create_app(
     ) -> dict[str, object]:
         return request.app.state.parser_review.summary(run_id=run_id)
 
+    @app.get("/api/parser-review/batches")
+    def list_parser_review_batches(
+        request: Request,
+        status: str = Query(default="pending"),
+        limit: int = Query(default=200, ge=1, le=1000),
+    ) -> dict[str, object]:
+        batches = request.app.state.parser_review.list_batches(
+            status=status, limit=limit
+        )
+        return {
+            "policy_version": "review-region-batch-v1",
+            "batches": batches,
+            "count": len(batches),
+            "item_count": sum(
+                int(batch["item_count"]) for batch in batches
+            ),
+        }
+
     @app.post("/api/parser-review/{review_item_id}/decision")
     def decide_parser_review(
         request: Request,
@@ -1032,7 +1065,41 @@ def create_app(
     @app.get("/api/query-runs/{query_run_id}")
     def query_detail(request: Request, query_run_id: str) -> dict[str, object]:
         try:
-            return request.app.state.ask.query_detail(query_run_id)
+            detail = request.app.state.ask.query_detail(query_run_id)
+            detail["answer_review_history"] = (
+                request.app.state.answer_review.history(query_run_id)
+            )
+            return detail
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Query run not found")
+
+    @app.post("/api/query-runs/{query_run_id}/review")
+    def review_answer(request: Request, query_run_id: str) -> dict[str, object]:
+        try:
+            return request.app.state.answer_review.review(query_run_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Query run not found")
+
+    @app.get("/api/query-runs/{query_run_id}/review-history")
+    def answer_review_history(
+        request: Request, query_run_id: str
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.answer_review.history(query_run_id)
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Query run not found")
+
+    @app.post("/api/query-runs/{query_run_id}/revisions", status_code=201)
+    def create_answer_revision(
+        request: Request,
+        query_run_id: str,
+        revision: AnswerRevisionRequest,
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.answer_review.create_accepted_revision(
+                query_run_id,
+                revision,
+            )
         except KeyError:
             raise HTTPException(status_code=404, detail="Query run not found")
 

@@ -63,12 +63,23 @@ def build_milestone_report(
     strict = aggregate.get("overall_micro", {}).get(CANONICAL_ARM)
     if strict is None:
         strict = aggregate["micro"][CANONICAL_ARM]["overall"]
-    review_rows = (
-        review_outcomes.get("rows", [])
-        if isinstance(review_outcomes, Mapping)
-        else review_outcomes
+    if isinstance(review_outcomes, Mapping):
+        review_rows = review_outcomes.get(
+            "promotion_rows", review_outcomes.get("rows", [])
+        )
+        supplied_score = review_outcomes.get(
+            "promotion_score", review_outcomes.get("score")
+        )
+    else:
+        review_rows = review_outcomes
+        supplied_score = None
+    operational = (
+        dict(supplied_score)
+        if isinstance(supplied_score, Mapping)
+        else score_review_routing(review_rows)
+        if review_rows
+        else None
     )
-    operational = score_review_routing(review_rows) if review_rows else None
     parity = (
         compare_hardware_canonical_parity(cpu_report, accelerated_report)
         if cpu_report is not None and accelerated_report is not None
@@ -156,8 +167,10 @@ def build_milestone_report(
             "gates": gates,
             "note": (
                 "Strict accuracy is unchanged by review routing. Operational "
-                "coverage counts an error only when it is safely quarantined "
-                "for review; unresolved items never become strict successes."
+                "promotion covers object detection and parser-system integrity. "
+                "Content and coordinate fidelity remain separately reported "
+                "strict diagnostics and never become correct merely because "
+                "an item entered review."
             ),
         },
     }
@@ -189,8 +202,10 @@ def _hardware_canonical_selection(value: object) -> object:
 
     CPU and CUDA can differ by a few millionths when calculating the derived
     table-box containment diagnostic. Raw artifacts retain those measurements.
-    The parity signature rounds only that named diagnostic; selected ordinals,
-    payload choices, verdicts, counts, and every other value remain exact.
+    The parity signature rounds only that named diagnostic and excludes the
+    independently versioned review-candidate and identity-manifest diagnostics.
+    Selected ordinals, payload choices, verdicts, counts, and every other
+    canonical value remain exact.
     """
     if isinstance(value, Mapping):
         return {
@@ -202,6 +217,7 @@ def _hardware_canonical_selection(value: object) -> object:
                 else _hardware_canonical_selection(item)
             )
             for key, item in value.items()
+            if key not in {"review_candidates", "review_identity_manifest"}
         }
     if isinstance(value, Sequence) and not isinstance(
         value, (str, bytes, bytearray)

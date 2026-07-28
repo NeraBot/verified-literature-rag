@@ -10,6 +10,7 @@ from pathlib import Path
 
 import uvicorn
 
+from verified_rag.activation import I6ActivationHandler
 from verified_rag.api import create_app
 from verified_rag.benchmark_manifest import (
     load_benchmark_manifest,
@@ -17,7 +18,19 @@ from verified_rag.benchmark_manifest import (
 )
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
-from verified_rag.parsing import I1ParseHandler
+from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
+from verified_rag.goldens import Phase1GoldenHarness
+from verified_rag.health_corpus import (
+    HealthCorpusManager,
+    HealthFixtureIndexBuilder,
+    HealthFixtureRetrievalService,
+    Phase2HealthHarness,
+)
+from verified_rag.milestone_benchmark import (
+    build_milestone_report,
+    compare_hardware_canonical_parity,
+)
+from verified_rag.operational_quality import build_detection_review_outcomes
 from verified_rag.parser_ab import (
     parser_ab_cli_summary,
     replay_parser_ab,
@@ -32,29 +45,20 @@ from verified_rag.parser_scoring import (
     score_parser_ab,
     select_evaluation_cases,
 )
-from verified_rag.milestone_benchmark import (
-    build_milestone_report,
-    compare_hardware_canonical_parity,
-)
-from verified_rag.operational_quality import build_detection_review_outcomes
-from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
-from verified_rag.verification import (
-    I3VerifyHandler,
-    OpenAICompatibleVerificationProvider,
-)
-from verified_rag.activation import I6ActivationHandler
-from verified_rag.goldens import Phase1GoldenHarness
-from verified_rag.health_corpus import (
-    HealthCorpusManager,
-    HealthFixtureIndexBuilder,
-    HealthFixtureRetrievalService,
-    Phase2HealthHarness,
-)
+from verified_rag.parsing import I1ParseHandler
 from verified_rag.retrieval import (
     CorpusCoverageService,
     CorpusIndexBuilder,
     OpenAICompatibleEmbeddingProvider,
     OpenAICompatibleRelevanceProvider,
+)
+from verified_rag.review_linking import (
+    ReviewObjectLinkAdjudication,
+    apply_review_object_links,
+)
+from verified_rag.verification import (
+    I3VerifyHandler,
+    OpenAICompatibleVerificationProvider,
 )
 from verified_rag.worker import PipelineWorker, WorkerRepository
 
@@ -210,8 +214,9 @@ def build_parser() -> argparse.ArgumentParser:
     review_outcomes = subparsers.add_parser(
         "parser-review-outcomes",
         help=(
-            "Map deterministic parser uncertainty to reviewed detection "
-            "judgements without changing strict correctness"
+            "Map deterministic parser uncertainty to object-linked detection, "
+            "content, coordinate, and system judgements without changing "
+            "strict correctness"
         ),
     )
     review_outcomes.add_argument("--report", type=Path, required=True)
@@ -221,6 +226,20 @@ def build_parser() -> argparse.ArgumentParser:
         default="grobid_plus_selective_docling",
     )
     review_outcomes.add_argument("--output", type=Path, required=True)
+    review_links = subparsers.add_parser(
+        "parser-review-apply-links",
+        help=(
+            "Apply adjudicated canonical-object links to a separate scorer "
+            "annotation copy without modifying promoted gold"
+        ),
+    )
+    review_links.add_argument("--annotations", type=Path, required=True)
+    review_links.add_argument("--adjudication", type=Path, required=True)
+    review_links.add_argument(
+        "--arm",
+        default="grobid_plus_selective_docling",
+    )
+    review_links.add_argument("--output", type=Path, required=True)
     milestone = subparsers.add_parser(
         "parser-milestone-report",
         help=(
@@ -505,6 +524,39 @@ def main(argv: list[str] | None = None) -> None:
                 {
                     "output": str(args.output.resolve()),
                     **outcomes["score"],
+                    "promotion_score": outcomes["promotion_score"],
+                    "risk_score": outcomes["risk_score"],
+                    "review_unit_score": outcomes["review_unit_score"],
+                    "task_score": outcomes["task_score"],
+                    "link_adjudication_count": len(
+                        outcomes["link_adjudication_queue"]
+                    ),
+                }
+            )
+        )
+        return
+    if args.command == "parser-review-apply-links":
+        annotations = ParserScoringAnnotations.model_validate_json(
+            args.annotations.read_text(encoding="utf-8")
+        )
+        adjudication = ReviewObjectLinkAdjudication.model_validate_json(
+            args.adjudication.read_text(encoding="utf-8")
+        )
+        linked, summary = apply_review_object_links(
+            annotations,
+            adjudication,
+            arm=args.arm,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            linked.model_dump_json(indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            canonical_json(
+                {
+                    "output": str(args.output.resolve()),
+                    **summary,
                 }
             )
         )

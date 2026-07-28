@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-
 PREFIXES = {
     "paper": "p",
     "document_version": "dv",
@@ -38,6 +37,8 @@ PREFIXES = {
     "retrieval_refresh": "rrf",
     "citation_candidate": "cc",
     "answer_feedback": "af",
+    "answer_review": "arv",
+    "answer_revision": "avr",
     "fixture_candidate": "fc",
     "parser_review": "prv",
     "checkpoint": "ck",

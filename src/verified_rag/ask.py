@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Protocol
+from typing import Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -12,11 +14,17 @@ from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.extraction import DOCUMENT_BOUNDARY
 from verified_rag.ids import new_id
-from verified_rag.providers import ProviderPolicyError, model_endpoint
 from verified_rag.lookup import LookupService
-
+from verified_rag.providers import ProviderPolicyError, model_endpoint
 
 SINGLE_PAPER_RETRIEVAL_VERSION = "single_paper_plain_language_v2"
+CORPUS_EVIDENCE_LEDGER_VERSION = "corpus-evidence-ledger-v1"
+CORPUS_SYNTHESIS_POLICY_VERSION = "corpus-schema-synthesis-v1"
+SynthesisStatementType = Literal[
+    "paper_finding",
+    "cross_paper_agreement",
+    "cross_paper_difference",
+]
 STOPWORDS = {
     "about",
     "after",
@@ -113,6 +121,17 @@ class CitationReference(StrictModel):
 class AnswerClaimDraft(StrictModel):
     statement: str = Field(min_length=1)
     citations: list[CitationReference] = Field(min_length=1)
+    statement_type: SynthesisStatementType = "paper_finding"
+    qualification: str | None = None
+    relationship_id: str | None = None
+
+    @model_validator(mode="after")
+    def relationship_is_explicit(self) -> "AnswerClaimDraft":
+        if self.statement_type == "paper_finding" and self.relationship_id is not None:
+            raise ValueError("a paper finding cannot carry a cross-paper relationship")
+        if self.statement_type != "paper_finding" and not self.relationship_id:
+            raise ValueError("a cross-paper statement requires a relationship")
+        return self
 
 
 class AnswerDraft(StrictModel):
@@ -141,6 +160,17 @@ class ModelCitationReference(StrictModel):
 class ModelAnswerClaimDraft(StrictModel):
     statement: str = Field(min_length=1)
     citations: list[ModelCitationReference] = Field(min_length=1)
+    statement_type: SynthesisStatementType = "paper_finding"
+    qualification: str | None = None
+    relationship_key: str | None = None
+
+    @model_validator(mode="after")
+    def relationship_is_explicit(self) -> "ModelAnswerClaimDraft":
+        if self.statement_type == "paper_finding" and self.relationship_key is not None:
+            raise ValueError("a paper finding cannot carry a cross-paper relationship")
+        if self.statement_type != "paper_finding" and not self.relationship_key:
+            raise ValueError("a cross-paper statement requires a relationship")
+        return self
 
 
 class ModelAnswerDraft(StrictModel):
@@ -178,7 +208,25 @@ class AnswerProvider(Protocol):
         question: str,
         paper: dict[str, object],
         ledger: list[dict[str, object]],
-    ) -> AnswerDraft: ...
+    ) -> AnswerDraft | "AnswerGenerationResult": ...
+
+
+@dataclass(frozen=True)
+class AnswerGenerationResult:
+    draft: AnswerDraft
+    trace: dict[str, object]
+
+    @property
+    def answer_claims(self) -> list[AnswerClaimDraft]:
+        return self.draft.answer_claims
+
+    @property
+    def abstained(self) -> bool:
+        return self.draft.abstained
+
+    @property
+    def abstention_reason(self) -> str | None:
+        return self.draft.abstention_reason
 
 
 class AnswerGenerationError(RuntimeError):
@@ -217,7 +265,7 @@ class OpenAICompatibleAnswerProvider:
         question: str,
         paper: dict[str, object],
         ledger: list[dict[str, object]],
-    ) -> AnswerDraft:
+    ) -> AnswerGenerationResult:
         try:
             endpoint = model_endpoint(self.settings, "answer")
         except ProviderPolicyError as exc:
@@ -227,6 +275,7 @@ class OpenAICompatibleAnswerProvider:
                 "VRAG_ANSWER_MODEL or VRAG_EXTRACTION_MODEL must configure an answer model."
             )
         citation_pairs: dict[str, tuple[str, str]] = {}
+        relationship_pairs: dict[str, str] = {}
         model_ledger: list[dict[str, object]] = []
         for item in ledger:
             model_item = {
@@ -251,6 +300,22 @@ class OpenAICompatibleAnswerProvider:
                 )
             model_item["evidence"] = model_evidence
             model_ledger.append(model_item)
+        model_relationships: list[dict[str, object]] = []
+        for relationship in paper.get("relationship_candidates") or []:
+            relationship_key = f"relationship-{len(relationship_pairs) + 1}"
+            relationship_pairs[relationship_key] = str(
+                relationship["relationship_id"]
+            )
+            model_relationships.append(
+                {
+                    **{
+                        key: value
+                        for key, value in relationship.items()
+                        if key != "relationship_id"
+                    },
+                    "relationship_key": relationship_key,
+                }
+            )
         response_schema = ModelAnswerDraft.model_json_schema()
         response_schema["$defs"]["ModelCitationReference"]["properties"][
             "citation_key"
@@ -259,9 +324,19 @@ class OpenAICompatibleAnswerProvider:
             "Answer the question using only the supplied verified claim/evidence ledger. "
             "Every factual statement must cite one or more citation_key values exactly as "
             "supplied in the ledger. Preserve scope, conditions, and hedges. If the ledger is "
-            "insufficient, abstain. Do not use the navigation summary as evidence.\n\n"
+            "insufficient, abstain. Do not use the navigation summary as evidence. Do not "
+            "calculate new statistics, infer causality, or resolve an unresolved comparison. "
+            "A cross_paper_agreement statement may use only an exact_statement_agreement "
+            "relationship. A cross_paper_difference statement may use only an "
+            "unresolved_numeric_tension relationship and may state only that the supplied "
+            "values differ. Qualified cited claims require a concise qualification field.\n\n"
             + canonical_json(
-                {"question": question, "paper": paper, "ledger": model_ledger}
+                {
+                    "question": question,
+                    "paper": paper,
+                    "ledger": model_ledger,
+                    "relationship_candidates": model_relationships,
+                }
             )
         )
         url = endpoint.base_url + "/chat/completions"
@@ -284,7 +359,12 @@ class OpenAICompatibleAnswerProvider:
                         "response_format": {
                             "type": "json_schema",
                             "json_schema": {
-                                "name": "single_paper_grounded_answer",
+                                "name": (
+                                    "corpus_grounded_answer"
+                                    if paper.get("scope")
+                                    == "selected_active_papers"
+                                    else "single_paper_grounded_answer"
+                                ),
                                 "strict": True,
                                 "schema": response_schema,
                             },
@@ -308,12 +388,13 @@ class OpenAICompatibleAnswerProvider:
                 f"Answer response was not valid JSON: {exc}"
             ) from exc
         try:
-            content = envelope["choices"][0]["message"]["content"]
+            raw_content = envelope["choices"][0]["message"]["content"]
+            content = raw_content
             if isinstance(content, str):
                 content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
                 content = json.loads(content)
             model_draft = ModelAnswerDraft.model_validate(content)
-            return AnswerDraft(
+            draft = AnswerDraft(
                 abstained=model_draft.abstained,
                 abstention_reason=model_draft.abstention_reason,
                 answer_claims=[
@@ -326,10 +407,42 @@ class OpenAICompatibleAnswerProvider:
                             )
                             for citation in item.citations
                         ],
+                        statement_type=item.statement_type,
+                        qualification=item.qualification,
+                        relationship_id=(
+                            relationship_pairs[item.relationship_key]
+                            if item.relationship_key
+                            else None
+                        ),
                     )
                     for item in model_draft.answer_claims
                 ],
             )
+            trace = _canonical_manifest(
+                {
+                    "format": "verified-rag-synthesis-trace-v1",
+                    "policy_version": (
+                        CORPUS_SYNTHESIS_POLICY_VERSION
+                        if paper.get("scope") == "selected_active_papers"
+                        else "single-paper-schema-answer-v1"
+                    ),
+                    "provider": endpoint.public_provenance(),
+                    "temperature": 0,
+                    "max_output_tokens": self.settings.answer_max_output_tokens,
+                    "prompt": prompt,
+                    "prompt_sha256": hashlib.sha256(
+                        prompt.encode("utf-8")
+                    ).hexdigest(),
+                    "response_schema": response_schema,
+                    "response_schema_sha256": hashlib.sha256(
+                        canonical_json(response_schema).encode("utf-8")
+                    ).hexdigest(),
+                    "raw_output": raw_content,
+                    "parsed_output": content,
+                    "usage": envelope.get("usage"),
+                }
+            )
+            return AnswerGenerationResult(draft=draft, trace=trace)
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise AnswerValidationError(
                 f"Answer output failed its contract: {exc}"
@@ -431,11 +544,20 @@ class SinglePaperRetriever:
             )
             ledger_item = {
                 "claim_id": claim["claim_id"],
+                "lineage_id": claim["lineage_id"],
                 "claim_kind": claim["claim_kind"],
                 "claim_text": claim["claim_text"],
+                "population": claim["population"],
+                "intervention_or_system": claim["intervention_or_system"],
+                "outcome": claim["outcome"],
+                "metric": claim["metric"],
+                "value": claim["value"],
+                "unit": claim["unit"],
                 "conditions": claim["conditions"],
                 "hedges": claim["hedges"],
                 "verification_status": claim["verification_status"],
+                "verified_at": claim["verified_at"],
+                "verification": claim["verification"],
                 "score": round(score, 6),
                 "match_reasons": {
                     "claim": sorted(claim_overlap),
@@ -449,7 +571,11 @@ class SinglePaperRetriever:
                         "quote_text": span["quote_text"],
                         "page_start": span["page_start"],
                         "page_end": span["page_end"],
+                        "section": span["section"],
+                        "bbox": span["bbox"],
                         "source_kind": span["source_kind"],
+                        "source_locator_kind": span["source_locator_kind"],
+                        "source_locator_id": span["source_locator_id"],
                         "table_cell": span["table_cell"],
                     }
                     for span in claim["evidence"]
@@ -458,6 +584,409 @@ class SinglePaperRetriever:
             scored.append((score, ledger_item))
         scored.sort(key=lambda item: (-item[0], str(item[1]["claim_id"])))
         return [item for _, item in scored[:limit]]
+
+
+def _canonical_manifest(payload: dict[str, object]) -> dict[str, object]:
+    return {
+        **payload,
+        "manifest_sha256": hashlib.sha256(
+            canonical_json(payload).encode("utf-8")
+        ).hexdigest(),
+    }
+
+
+class CorpusEvidenceLedgerBuilder:
+    """Build a deterministic, source-resolvable ledger over selected papers."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        retriever: SinglePaperRetriever,
+    ) -> None:
+        self.settings = settings
+        self.retriever = retriever
+
+    def build(
+        self,
+        *,
+        question: str,
+        coverage: dict[str, object],
+        resolved_papers: list[dict[str, object]],
+    ) -> dict[str, object]:
+        coverage_eligible = coverage.get("synthesis_eligible") is True
+        if not coverage_eligible:
+            return _canonical_manifest(
+                {
+                    "format": "verified-rag-corpus-evidence-ledger-v1",
+                    "policy_version": CORPUS_EVIDENCE_LEDGER_VERSION,
+                    "status": "coverage_blocked",
+                    "synthesis_eligible": False,
+                    "abstention_reason": coverage.get("abstention_reason"),
+                    "question_sha256": hashlib.sha256(
+                        question.strip().encode("utf-8")
+                    ).hexdigest(),
+                    "coverage_manifest_sha256": (
+                        (coverage.get("coverage_manifest") or {}).get(
+                            "manifest_sha256"
+                        )
+                    ),
+                    "corpus_index_generation_id": coverage.get(
+                        "corpus_index_generation_id"
+                    ),
+                    "budgets": self._budgets(),
+                    "selected_paper_ids": [],
+                    "unsupported_paper_ids": [],
+                    "papers": [],
+                    "relationship_candidates": [],
+                    "synthesis_claims": [],
+                }
+            )
+
+        paper_candidates: list[dict[str, object]] = []
+        for resolved in resolved_papers:
+            paper = resolved["paper"]
+            all_claims = self.retriever.retrieve(
+                resolved,
+                question,
+                limit=10_000,
+            )
+            capped_claims = all_claims[
+                : self.settings.corpus_ledger_per_paper_limit
+            ]
+            claims = [
+                {
+                    **claim,
+                    "ledger_item_id": f"claim:{claim['claim_id']}",
+                    "record_type": "verified_claim",
+                    "evidence_role": "factual",
+                    "paper_id": paper["paper_id"],
+                    "paper_title": paper["title"],
+                    "active_run_id": paper["active_run_id"],
+                }
+                for claim in capped_claims
+            ]
+            attributes = self._attribute_items(
+                question,
+                resolved,
+                paper,
+            )
+            table_cells = self._table_cell_items(claims)
+            paper_candidates.append(
+                {
+                    "paper_id": paper["paper_id"],
+                    "title": paper["title"],
+                    "active_run_id": paper["active_run_id"],
+                    "document_version_id": resolved["extraction"][
+                        "document_version_id"
+                    ],
+                    "extraction_id": resolved["extraction"]["extraction_id"],
+                    "matched_claim_count": len(all_claims),
+                    "per_paper_omitted_claim_count": max(
+                        0,
+                        len(all_claims)
+                        - self.settings.corpus_ledger_per_paper_limit,
+                    ),
+                    "per_paper_omitted_claim_ids": [
+                        str(claim["claim_id"])
+                        for claim in all_claims[
+                            self.settings.corpus_ledger_per_paper_limit :
+                        ]
+                    ],
+                    "claims": claims,
+                    "study_attributes": attributes,
+                    "table_cells": table_cells,
+                }
+            )
+
+        supported = [paper for paper in paper_candidates if paper["claims"]]
+        unsupported = [
+            str(paper["paper_id"])
+            for paper in paper_candidates
+            if not paper["claims"]
+        ]
+        selected_claims, total_omitted = self._fair_claim_budget(supported)
+        selected_claim_ids = {
+            str(claim["claim_id"]) for claim in selected_claims
+        }
+        for paper in paper_candidates:
+            paper["claims"] = [
+                claim
+                for claim in paper["claims"]
+                if str(claim["claim_id"]) in selected_claim_ids
+            ]
+            paper["table_cells"] = [
+                item
+                for item in paper["table_cells"]
+                if any(
+                    str(claim_id) in selected_claim_ids
+                    for claim_id in item["parent_claim_ids"]
+                )
+            ]
+            paper["total_budget_omitted_claim_count"] = sum(
+                str(claim["paper_id"]) == str(paper["paper_id"])
+                for claim in total_omitted
+            )
+            if paper["claims"]:
+                paper["status"] = "selected_with_verified_evidence"
+            elif paper["matched_claim_count"]:
+                paper["status"] = "verified_evidence_budget_blocked"
+            else:
+                paper["status"] = "relevant_but_unsupported"
+
+        if unsupported:
+            status = "incomplete_verified_evidence"
+            synthesis_eligible = False
+            abstention_reason = (
+                "At least one coverage-selected paper had no question-matching "
+                "verified claim, so partial cross-paper synthesis was blocked."
+            )
+        elif len(supported) > self.settings.corpus_ledger_total_limit:
+            status = "insufficient_total_budget"
+            synthesis_eligible = False
+            abstention_reason = (
+                "The total ledger budget cannot retain at least one verified "
+                "claim for every selected paper."
+            )
+        elif not selected_claims:
+            status = "no_verified_evidence"
+            synthesis_eligible = False
+            abstention_reason = (
+                "The selected papers had no question-matching verified claims."
+            )
+        else:
+            status = "complete"
+            synthesis_eligible = True
+            abstention_reason = None
+
+        selected_claims.sort(
+            key=lambda item: (
+                -float(item["score"]),
+                str(item["paper_id"]),
+                str(item["claim_id"]),
+            )
+        )
+        relationship_candidates = self._relationship_candidates(selected_claims)
+        return _canonical_manifest(
+            {
+                "format": "verified-rag-corpus-evidence-ledger-v1",
+                "policy_version": CORPUS_EVIDENCE_LEDGER_VERSION,
+                "status": status,
+                "synthesis_eligible": synthesis_eligible,
+                "abstention_reason": abstention_reason,
+                "question_sha256": hashlib.sha256(
+                    question.strip().encode("utf-8")
+                ).hexdigest(),
+                "coverage_manifest_sha256": (
+                    (coverage.get("coverage_manifest") or {}).get(
+                        "manifest_sha256"
+                    )
+                ),
+                "corpus_index_generation_id": coverage.get(
+                    "corpus_index_generation_id"
+                ),
+                "budgets": self._budgets(),
+                "selected_paper_ids": [
+                    str(paper["paper_id"]) for paper in paper_candidates
+                ],
+                "unsupported_paper_ids": unsupported,
+                "total_budget_omitted_claim_ids": [
+                    str(claim["claim_id"]) for claim in total_omitted
+                ],
+                "papers": paper_candidates,
+                "relationship_candidates": relationship_candidates,
+                "synthesis_claims": selected_claims,
+            }
+        )
+
+    def _budgets(self) -> dict[str, int]:
+        return {
+            "per_paper_claim_limit": self.settings.corpus_ledger_per_paper_limit,
+            "total_claim_limit": self.settings.corpus_ledger_total_limit,
+        }
+
+    def _fair_claim_budget(
+        self,
+        supported: list[dict[str, object]],
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        total_limit = self.settings.corpus_ledger_total_limit
+        if len(supported) > total_limit:
+            return [], [
+                claim for paper in supported for claim in paper["claims"]
+            ]
+        selected: list[dict[str, object]] = [
+            paper["claims"][0] for paper in supported
+        ]
+        remaining = [
+            claim for paper in supported for claim in paper["claims"][1:]
+        ]
+        remaining.sort(
+            key=lambda item: (
+                -float(item["score"]),
+                str(item["paper_id"]),
+                str(item["claim_id"]),
+            )
+        )
+        slots = max(0, total_limit - len(selected))
+        selected.extend(remaining[:slots])
+        return selected, remaining[slots:]
+
+    @staticmethod
+    def _attribute_items(
+        question: str,
+        resolved: dict[str, object],
+        paper: dict[str, object],
+    ) -> list[dict[str, object]]:
+        question_tokens = lexical_tokens(question)
+        items: list[dict[str, object]] = []
+        for attribute in resolved.get("study_attributes") or []:
+            source_text = " ".join(
+                (
+                    str(attribute["name"]),
+                    canonical_json(attribute["value"]),
+                    str(attribute["quote_text"]),
+                )
+            )
+            overlap = sorted(question_tokens & lexical_tokens(source_text))
+            if not overlap:
+                continue
+            items.append(
+                {
+                    "ledger_item_id": f"attribute:{attribute['attribute_id']}",
+                    "record_type": "study_attribute",
+                    "evidence_role": "factual",
+                    "attribute_id": attribute["attribute_id"],
+                    "name": attribute["name"],
+                    "value": attribute["value"],
+                    "verification_status": attribute["verification_status"],
+                    "paper_id": paper["paper_id"],
+                    "paper_title": paper["title"],
+                    "active_run_id": paper["active_run_id"],
+                    "match_tokens": overlap,
+                    "evidence": [
+                        {
+                            "span_id": attribute["span_id"],
+                            "quote_text": attribute["quote_text"],
+                            "page_start": attribute["page_start"],
+                            "page_end": attribute["page_end"],
+                            "bbox": json.loads(attribute["bbox_json"]),
+                        }
+                    ],
+                }
+            )
+        items.sort(key=lambda item: str(item["attribute_id"]))
+        return items
+
+    @staticmethod
+    def _table_cell_items(
+        claims: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        items: dict[str, dict[str, object]] = {}
+        for claim in claims:
+            for span in claim["evidence"]:
+                if not span.get("table_cell"):
+                    continue
+                span_id = str(span["span_id"])
+                items.setdefault(
+                    span_id,
+                    {
+                        "ledger_item_id": f"table-cell:{span_id}",
+                        "record_type": "table_cell",
+                        "evidence_role": "factual",
+                        "paper_id": claim["paper_id"],
+                        "paper_title": claim["paper_title"],
+                        "active_run_id": claim["active_run_id"],
+                        "parent_claim_ids": [],
+                        "table_cell": span["table_cell"],
+                        "verification_status": claim["verification_status"],
+                        "evidence": [
+                            {
+                                key: value
+                                for key, value in span.items()
+                                if key != "table_cell"
+                            }
+                        ],
+                    },
+                )
+                items[span_id]["parent_claim_ids"].append(claim["claim_id"])
+        for item in items.values():
+            item["parent_claim_ids"] = sorted(set(item["parent_claim_ids"]))
+        return [items[key] for key in sorted(items)]
+
+    @staticmethod
+    def _relationship_candidates(
+        claims: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        groups: dict[tuple[str, str, str, str], list[dict[str, object]]] = {}
+        for claim in claims:
+            signature = (
+                str(claim["claim_kind"]),
+                str(claim.get("metric") or "").casefold(),
+                str(claim.get("unit") or "").casefold(),
+                str(claim.get("outcome") or "").casefold(),
+            )
+            groups.setdefault(signature, []).append(claim)
+        relationships: list[dict[str, object]] = []
+        for signature, items in sorted(groups.items()):
+            paper_ids = sorted({str(item["paper_id"]) for item in items})
+            if len(paper_ids) < 2:
+                continue
+            normalized_assertions = {
+                canonical_json(
+                    {
+                        "claim_text": " ".join(
+                            str(item["claim_text"]).casefold().split()
+                        ),
+                        "conditions": item.get("conditions"),
+                        "hedges": item.get("hedges"),
+                        "value": item.get("value"),
+                        "unit": item.get("unit"),
+                        "verification_status": item.get("verification_status"),
+                    }
+                )
+                for item in items
+            }
+            values = {
+                canonical_json(item["value"])
+                for item in items
+                if item.get("value") is not None
+            }
+            if len(normalized_assertions) == 1:
+                relationship_type = "exact_statement_agreement"
+                basis = (
+                    "Normalized verified claim statements and qualifications "
+                    "are identical."
+                )
+            elif len(values) > 1 and signature[1]:
+                relationship_type = "unresolved_numeric_tension"
+                basis = (
+                    "Verified claims share a metric signature but report "
+                    "different structured values."
+                )
+            else:
+                relationship_type = "unresolved_comparison"
+                basis = (
+                    "Verified claims share a comparison signature; agreement "
+                    "or contradiction has not been inferred."
+                )
+            claim_ids = sorted(str(item["claim_id"]) for item in items)
+            identity = {
+                "relationship_type": relationship_type,
+                "signature": list(signature),
+                "paper_ids": paper_ids,
+                "claim_ids": claim_ids,
+            }
+            relationships.append(
+                {
+                    "relationship_id": "relationship-"
+                    + hashlib.sha256(
+                        canonical_json(identity).encode("utf-8")
+                    ).hexdigest()[:20],
+                    **identity,
+                    "resolution_status": "candidate_only",
+                    "basis": basis,
+                }
+            )
+        return relationships
 
 
 class AskService:
@@ -472,6 +1001,10 @@ class AskService:
         self.settings = settings
         self.provider = provider or OpenAICompatibleAnswerProvider(settings)
         self.retriever = retriever or SinglePaperRetriever()
+        self.corpus_ledger = CorpusEvidenceLedgerBuilder(
+            settings,
+            self.retriever,
+        )
         self.lookup = LookupService(database)
 
     @staticmethod
@@ -511,7 +1044,7 @@ class AskService:
         try:
             if ledger:
                 try:
-                    draft = self.provider.answer(
+                    generated = self.provider.answer(
                         question=question,
                         paper={
                             "paper_id": resolved["paper"]["paper_id"],
@@ -520,6 +1053,11 @@ class AskService:
                         },
                         ledger=ledger,
                     )
+                    draft, trace = self._unwrap_generation(
+                        generated,
+                        self.provider,
+                    )
+                    retrieval["synthesis_trace"] = trace
                 except AnswerValidationError:
                     retrieval["answer_resolution"] = "invalid_model_output_abstained"
                     draft = AnswerDraft(
@@ -531,7 +1069,19 @@ class AskService:
                     abstained=True,
                     abstention_reason=self._no_match_message(guide),
                 )
+            retrieval.setdefault(
+                "synthesis_trace",
+                self._non_model_trace(
+                    "generation_not_completed",
+                    type(self.provider).__name__,
+                ),
+            )
             answer_claims = self._validate_and_assemble(draft, ledger)
+            retrieval["final_answer_manifest"] = self._final_answer_manifest(
+                draft=draft,
+                answer_claims=answer_claims,
+                ledger_manifest_sha256=None,
+            )
             answer_text = (
                 draft.abstention_reason
                 if draft.abstained
@@ -571,48 +1121,53 @@ class AskService:
         question: str,
         coverage: dict[str, object],
     ) -> dict[str, object]:
-        selected = list(coverage.get("selected_candidates") or [])
+        coverage_eligible = coverage.get("synthesis_eligible") is True
+        selected = (
+            list(coverage.get("selected_candidates") or [])
+            if coverage_eligible
+            else []
+        )
         resolved_papers: list[dict[str, object]] = []
-        ledger: list[dict[str, object]] = []
-        retrieval_candidates: list[dict[str, object]] = []
         for candidate in selected:
             paper_id = str(candidate["paper_id"])
-            resolved = self.lookup.lookup(paper_id)
-            resolved_papers.append(resolved)
-            paper = resolved["paper"]
-            paper_ledger = self.retriever.retrieve(resolved, question, limit=3)
-            for item in paper_ledger:
-                item = {
-                    **item,
-                    "paper_id": paper["paper_id"],
-                    "paper_title": paper["title"],
-                }
-                ledger.append(item)
-                retrieval_candidates.append(
-                    {
-                        "paper_id": paper["paper_id"],
-                        "claim_id": item["claim_id"],
-                        "score": item["score"],
-                        "span_ids": [span["span_id"] for span in item["evidence"]],
-                        "match_reasons": item["match_reasons"],
-                    }
-                )
-        ledger.sort(
-            key=lambda item: (
-                -float(item["score"]),
-                str(item["paper_id"]),
-                str(item["claim_id"]),
-            )
+            resolved_papers.append(self.lookup.lookup(paper_id))
+        evidence_ledger = self.corpus_ledger.build(
+            question=question,
+            coverage=coverage,
+            resolved_papers=resolved_papers,
         )
+        synthesis_eligible = evidence_ledger["synthesis_eligible"] is True
+        ledger = list(evidence_ledger["synthesis_claims"])
+        retrieval_candidates = [
+            {
+                "paper_id": item["paper_id"],
+                "claim_id": item["claim_id"],
+                "score": item["score"],
+                "span_ids": [span["span_id"] for span in item["evidence"]],
+                "match_reasons": item["match_reasons"],
+            }
+            for item in ledger
+        ]
         retrieval = {
-            "strategy": "corpus_selected_claim_ledger_v1",
+            "strategy": CORPUS_EVIDENCE_LEDGER_VERSION,
             "corpus_boundary": "coverage_selected_active_papers",
             "corpus_index_generation_id": coverage.get("corpus_index_generation_id"),
+            "coverage_manifest_sha256": (
+                (coverage.get("coverage_manifest") or {}).get("manifest_sha256")
+            ),
+            "retrieval_manifest_sha256": (
+                (coverage.get("retrieval_manifest") or {}).get("manifest_sha256")
+            ),
+            "coverage_status": coverage.get("coverage_status"),
+            "ledger_status": evidence_ledger["status"],
+            "ledger_manifest_sha256": evidence_ledger["manifest_sha256"],
+            "synthesis_eligible": synthesis_eligible,
             "question_tokens": sorted(lexical_tokens(question)),
             "selected_paper_ids": [
                 str(resolved["paper"]["paper_id"]) for resolved in resolved_papers
             ],
             "candidates": retrieval_candidates,
+            "evidence_ledger": evidence_ledger,
         }
         run_id, query_run_id = self._start_corpus_query(
             question=question,
@@ -622,10 +1177,13 @@ class AskService:
         try:
             if ledger:
                 try:
-                    draft = self.provider.answer(
+                    generated = self.provider.answer(
                         question=question,
                         paper={
                             "scope": "selected_active_papers",
+                            "ledger_manifest_sha256": evidence_ledger[
+                                "manifest_sha256"
+                            ],
                             "papers": [
                                 {
                                     "paper_id": resolved["paper"]["paper_id"],
@@ -634,9 +1192,17 @@ class AskService:
                                 }
                                 for resolved in resolved_papers
                             ],
+                            "relationship_candidates": evidence_ledger[
+                                "relationship_candidates"
+                            ],
                         },
                         ledger=ledger,
                     )
+                    draft, trace = self._unwrap_generation(
+                        generated,
+                        self.provider,
+                    )
+                    retrieval["synthesis_trace"] = trace
                 except AnswerValidationError:
                     retrieval["answer_resolution"] = "invalid_model_output_abstained"
                     draft = AnswerDraft(
@@ -647,6 +1213,18 @@ class AskService:
                             "a safely cited synthesis. Nothing was guessed."
                         ),
                     )
+            elif not synthesis_eligible:
+                draft = AnswerDraft(
+                    abstained=True,
+                    abstention_reason=(
+                        str(evidence_ledger.get("abstention_reason"))
+                        if evidence_ledger.get("abstention_reason")
+                        else (
+                            "Corpus synthesis was blocked because its verified "
+                            "evidence ledger was not complete."
+                        )
+                    ),
+                )
             else:
                 draft = AnswerDraft(
                     abstained=True,
@@ -655,7 +1233,25 @@ class AskService:
                         "selected by the corpus search."
                     ),
                 )
-            answer_claims = self._validate_and_assemble(draft, ledger)
+            retrieval.setdefault(
+                "synthesis_trace",
+                self._non_model_trace(
+                    "generation_not_completed",
+                    type(self.provider).__name__,
+                ),
+            )
+            answer_claims = self._validate_and_assemble(
+                draft,
+                ledger,
+                relationships=list(evidence_ledger["relationship_candidates"]),
+            )
+            retrieval["final_answer_manifest"] = self._final_answer_manifest(
+                draft=draft,
+                answer_claims=answer_claims,
+                ledger_manifest_sha256=str(
+                    evidence_ledger["manifest_sha256"]
+                ),
+            )
             answer_text = (
                 draft.abstention_reason
                 if draft.abstained
@@ -702,6 +1298,61 @@ class AskService:
                 "How do the papers differ?",
             ],
         }
+
+    @staticmethod
+    def _unwrap_generation(
+        generated: AnswerDraft | AnswerGenerationResult,
+        provider: AnswerProvider,
+    ) -> tuple[AnswerDraft, dict[str, object]]:
+        if isinstance(generated, AnswerGenerationResult):
+            return generated.draft, generated.trace
+        return generated, AskService._non_model_trace(
+            "provider_did_not_emit_trace",
+            type(provider).__name__,
+        )
+
+    @staticmethod
+    def _non_model_trace(
+        status: str,
+        provider_type: str,
+    ) -> dict[str, object]:
+        return _canonical_manifest(
+            {
+                "format": "verified-rag-synthesis-trace-v1",
+                "policy_version": CORPUS_SYNTHESIS_POLICY_VERSION,
+                "status": status,
+                "provider_type": provider_type,
+                "model_invoked": False,
+            }
+        )
+
+    @staticmethod
+    def _final_answer_manifest(
+        *,
+        draft: AnswerDraft,
+        answer_claims: list[dict[str, object]],
+        ledger_manifest_sha256: str | None,
+    ) -> dict[str, object]:
+        return _canonical_manifest(
+            {
+                "format": "verified-rag-final-answer-manifest-v1",
+                "policy_version": CORPUS_SYNTHESIS_POLICY_VERSION,
+                "ledger_manifest_sha256": ledger_manifest_sha256,
+                "abstained": draft.abstained,
+                "abstention_reason": draft.abstention_reason,
+                "statements": [
+                    {
+                        "answer_claim_key": item["answer_claim_key"],
+                        "statement": item["statement"],
+                        "statement_type": item["statement_type"],
+                        "qualification": item["qualification"],
+                        "relationship_id": item["relationship_id"],
+                        "citations": item["citations"],
+                    }
+                    for item in answer_claims
+                ],
+            }
+        )
 
     @staticmethod
     def _no_match_message(guide: dict[str, object]) -> str:
@@ -853,15 +1504,26 @@ class AskService:
 
     @staticmethod
     def _validate_and_assemble(
-        draft: AnswerDraft, ledger: list[dict[str, object]]
+        draft: AnswerDraft,
+        ledger: list[dict[str, object]],
+        *,
+        relationships: list[dict[str, object]] | None = None,
     ) -> list[dict[str, object]]:
         allowed = {
             (item["claim_id"], span["span_id"])
             for item in ledger
             for span in item["evidence"]
         }
+        claims_by_id = {
+            str(item["claim_id"]): item for item in ledger
+        }
+        relationships_by_id = {
+            str(item["relationship_id"]): item
+            for item in relationships or []
+        }
         answer_claims: list[dict[str, object]] = []
-        for index, item in enumerate(draft.answer_claims, start=1):
+        answer_claim_keys: set[str] = set()
+        for item in draft.answer_claims:
             citations = [citation.model_dump() for citation in item.citations]
             invalid = [
                 citation
@@ -872,11 +1534,151 @@ class AskService:
                 raise AnswerValidationError(
                     "Answer model cited a claim/span pair outside the retrieved verified ledger."
                 )
+            cited_claim_ids = {
+                str(citation["claim_id"]) for citation in citations
+            }
+            cited_items = [claims_by_id[claim_id] for claim_id in cited_claim_ids]
+            cited_paper_ids = {
+                str(claim.get("paper_id") or "") for claim in cited_items
+            }
+            cited_source_text = " ".join(
+                [
+                    str(claim.get("claim_text") or "")
+                    for claim in cited_items
+                ]
+                + [
+                    str(span.get("quote_text") or "")
+                    for claim in cited_items
+                    for span in claim["evidence"]
+                ]
+            ).casefold()
+            statement_text = item.statement.strip()
+            statement_lower = statement_text.casefold()
+            unsupported_numbers = set(
+                re.findall(r"(?<![a-z0-9])[-+]?\d+(?:\.\d+)?%?", statement_lower)
+            ) - set(
+                re.findall(
+                    r"(?<![a-z0-9])[-+]?\d+(?:\.\d+)?%?",
+                    cited_source_text,
+                )
+            )
+            if unsupported_numbers:
+                raise AnswerValidationError(
+                    "A synthesis statement introduced a numeric value that was "
+                    "not present in its cited verified evidence."
+                )
+            causal_patterns = (
+                r"\bcause\b",
+                r"\bcaused\b",
+                r"\bcausal\b",
+                r"\bleads to\b",
+                r"\bled to\b",
+                r"\bresults in\b",
+                r"\bresulted in\b",
+                r"\bproves\b",
+            )
+            if any(
+                re.search(pattern, statement_lower)
+                and not re.search(pattern, cited_source_text)
+                for pattern in causal_patterns
+            ):
+                raise AnswerValidationError(
+                    "A synthesis statement introduced an unsupported causal claim."
+                )
+            aggregation_markers = (
+                "pooled",
+                "combined average",
+                "average across",
+                "mean across",
+                "overall rate",
+            )
+            if len(cited_paper_ids) > 1 and any(
+                marker in statement_lower for marker in aggregation_markers
+            ):
+                raise AnswerValidationError(
+                    "A synthesis statement introduced an unsupported cross-paper "
+                    "calculation."
+                )
+            if relationships is not None and any(
+                claim["verification_status"] == "qualified"
+                or claim.get("conditions")
+                or str(claim.get("hedges") or "").strip()
+                for claim in cited_items
+            ) and not str(item.qualification or "").strip():
+                raise AnswerValidationError(
+                    "A corpus statement citing qualified evidence must preserve "
+                    "its qualification explicitly."
+                )
+            if item.statement_type == "paper_finding":
+                if len(cited_paper_ids) > 1:
+                    raise AnswerValidationError(
+                        "A paper_finding cannot aggregate citations across papers "
+                        "without an approved relationship candidate."
+                    )
+                relationship = None
+            else:
+                relationship = relationships_by_id.get(str(item.relationship_id))
+                if relationship is None:
+                    raise AnswerValidationError(
+                        "A cross-paper statement referenced an unknown relationship."
+                    )
+                expected_claim_ids = {
+                    str(claim_id) for claim_id in relationship["claim_ids"]
+                }
+                if cited_claim_ids != expected_claim_ids:
+                    raise AnswerValidationError(
+                        "A cross-paper statement must cite every claim in its "
+                        "relationship candidate and no others."
+                    )
+                if (
+                    item.statement_type == "cross_paper_agreement"
+                    and relationship["relationship_type"]
+                    != "exact_statement_agreement"
+                ):
+                    raise AnswerValidationError(
+                        "Cross-paper agreement requires an exact-statement "
+                        "agreement candidate."
+                    )
+                if (
+                    item.statement_type == "cross_paper_difference"
+                    and relationship["relationship_type"]
+                    != "unresolved_numeric_tension"
+                ):
+                    raise AnswerValidationError(
+                        "Cross-paper difference requires a deterministic numeric "
+                        "tension candidate."
+                    )
+            stable_payload = {
+                "statement": statement_text,
+                "statement_type": item.statement_type,
+                "qualification": (
+                    str(item.qualification).strip()
+                    if item.qualification is not None
+                    else None
+                ),
+                "relationship_id": (
+                    relationship["relationship_id"] if relationship else None
+                ),
+                "citations": sorted(
+                    citations,
+                    key=lambda citation: (
+                        str(citation["claim_id"]),
+                        str(citation["span_id"]),
+                    ),
+                ),
+            }
+            answer_claim_key = "answer-" + hashlib.sha256(
+                canonical_json(stable_payload).encode("utf-8")
+            ).hexdigest()[:20]
+            if answer_claim_key in answer_claim_keys:
+                raise AnswerValidationError(
+                    "Answer model returned a duplicate factual statement."
+                )
+            answer_claim_keys.add(answer_claim_key)
             answer_claims.append(
                 {
-                    "answer_claim_key": f"answer-{index}",
-                    "statement": item.statement.strip(),
-                    "citations": citations,
+                    "answer_claim_key": answer_claim_key,
+                    **stable_payload,
                 }
             )
         return answer_claims
@@ -1004,6 +1806,27 @@ class AskService:
                 """,
                 (query_run_id,),
             ).fetchall()
+            review_rows = connection.execute(
+                """
+                SELECT answer_review_run_id, policy_version, status,
+                       source_final_answer_manifest_sha256,
+                       source_ledger_manifest_sha256, issue_count,
+                       review_manifest_json, created_at
+                FROM answer_review_runs WHERE query_run_id = ?
+                ORDER BY created_at, answer_review_run_id
+                """,
+                (query_run_id,),
+            ).fetchall()
+            revision_rows = connection.execute(
+                """
+                SELECT answer_revision_id, answer_review_run_id,
+                       parent_answer_revision_id, status, answer_text,
+                       revision_manifest_json, reason, accepted_by, created_at
+                FROM answer_revisions WHERE query_run_id = ?
+                ORDER BY created_at, answer_revision_id
+                """,
+                (query_run_id,),
+            ).fetchall()
         grouped: dict[str, dict[str, object]] = {}
         for row in rows:
             item = grouped.setdefault(
@@ -1028,4 +1851,26 @@ class AskService:
             )
         result["abstained"] = bool(result["abstained"])
         result["answer_claims"] = list(grouped.values())
+        result["answer_reviews"] = [
+            {
+                **{
+                    key: value
+                    for key, value in dict(row).items()
+                    if key != "review_manifest_json"
+                },
+                "review_manifest": json.loads(row["review_manifest_json"]),
+            }
+            for row in review_rows
+        ]
+        result["answer_revisions"] = [
+            {
+                **{
+                    key: value
+                    for key, value in dict(row).items()
+                    if key != "revision_manifest_json"
+                },
+                "revision_manifest": json.loads(row["revision_manifest_json"]),
+            }
+            for row in revision_rows
+        ]
         return result

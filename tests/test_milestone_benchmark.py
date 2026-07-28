@@ -80,6 +80,21 @@ def test_hardware_parity_normalizes_only_insignificant_bbox_diagnostics() -> Non
     assert material_mismatch["passed"] is False
 
 
+def test_hardware_parity_ignores_review_routing_diagnostics() -> None:
+    cpu = _parser_report()
+    accelerated = _parser_report()
+    cpu["cases"][0]["attempts"][0]["specialist"][
+        "effective_selection"
+    ]["review_candidates"] = [{"reason_code": "old"}]
+    accelerated["cases"][0]["attempts"][0]["specialist"][
+        "effective_selection"
+    ]["review_candidates"] = [{"reason_code": "new"}]
+
+    parity = compare_hardware_canonical_parity(cpu, accelerated)
+
+    assert parity["passed"] is True
+
+
 def test_milestone_report_requires_strict_operational_reliability_and_parity() -> None:
     score = {
         "aggregate": {
@@ -168,3 +183,59 @@ def test_milestone_report_rejects_unaudited_reliability_mapping() -> None:
 
     assert report["promotion"]["gates"]["reliability"]["passed"] is False
     assert report["promotion"]["passed"] is False
+
+
+def test_milestone_prefers_explicit_promotion_score_over_risk_diagnostics() -> None:
+    score = {
+        "aggregate": {
+            "micro": {
+                "grobid_plus_selective_docling": {
+                    "overall": {
+                        "precision": 1.0,
+                        "recall": 1.0,
+                        "f1": 1.0,
+                    }
+                }
+            }
+        }
+    }
+    passing = {
+        "counts": {
+            "objects": 10,
+            "strict_errors": 1,
+            "routed_to_review": 1,
+            "captured_errors": 1,
+            "unsafe_escapes": 0,
+            "auto_accepted": 9,
+            "reviewed_objects": 0,
+        },
+        "review_capture_recall": 1.0,
+        "unsafe_escape_rate": 0.0,
+        "usable_ingestion_coverage": 1.0,
+        "review_burden": 0.1,
+    }
+    report = build_milestone_report(
+        score,
+        review_outcomes={
+            "promotion_score": passing,
+            "risk_score": {
+                **passing,
+                "review_capture_recall": 0.0,
+                "unsafe_escape_rate": 1.0,
+                "review_burden": 1.0,
+            },
+        },
+        reliability={
+            "pause_resume": {"passed": True, "evidence": ["test"]},
+            "crash_recovery": {"passed": True, "evidence": ["test"]},
+            "checkpoint_integrity": {
+                "passed": True,
+                "evidence": ["test"],
+            },
+        },
+        cpu_report=_parser_report(),
+        accelerated_report=_parser_report(),
+    )
+
+    assert report["operational_quality"]["review_capture_recall"] == 1.0
+    assert report["promotion"]["passed"] is True

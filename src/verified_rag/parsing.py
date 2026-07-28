@@ -19,6 +19,11 @@ from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
 from verified_rag.parser_review import insert_parser_review_item
 from verified_rag.policy import stage_policy_fingerprint
+from verified_rag.review_routing import (
+    grobid_coordinate_review_candidates,
+    production_review_items,
+    review_identity_manifest,
+)
 from verified_rag.worker import (
     PermanentStepFailure,
     RetryableStepFailure,
@@ -1748,7 +1753,15 @@ class I1ParseHandler:
                 "grobid_token_count": total,
                 "markdown_token_count": sum(markdown_tokens.values()),
             }
-        parser_review_items: list[dict[str, object]] = []
+        grobid_coordinate_candidates = grobid_coordinate_review_candidates(
+            parsed
+        )
+        grobid_review_identity_manifest = review_identity_manifest(
+            grobid_coordinate_candidates
+        )
+        parser_review_items = production_review_items(
+            grobid_coordinate_candidates
+        )
         if layout_failure is not None:
             parser_review_items.append(
                 {
@@ -1778,6 +1791,27 @@ class I1ParseHandler:
                 }
             )
         if layout is not None:
+            formula_ambiguity_pages: set[int] = set()
+            visual_ambiguity_pages: set[int] = set()
+            for relationship in layout.formula_relationships:
+                parser_review_items.append(
+                    {
+                        "object_kind": "formula",
+                        "object_key": relationship.relationship_key,
+                        "reason_code": (
+                            "formula_split_merge_relationship_resolved"
+                        ),
+                        "severity": "low",
+                        "queue_disposition": "telemetry",
+                        "recommended_action": "inspect_relationship",
+                        "source_region_id": None,
+                        "evidence": {
+                            **relationship.model_dump(),
+                            "review_dimension": "object_detection",
+                            "target_scope": "formula_relationship",
+                        },
+                    }
+                )
             for diagnostic in layout.item_diagnostics:
                 if not diagnostic.get("requires_review"):
                     continue
@@ -1796,13 +1830,18 @@ class I1ParseHandler:
                             if diagnostic.get("status") == "quarantined"
                             else "medium"
                         ),
+                        "queue_disposition": "active",
                         "recommended_action": (
                             "retry_extraction"
                             if diagnostic.get("status") == "quarantined"
                             else "correct_transcription"
                         ),
                         "source_region_id": None,
-                        "evidence": diagnostic,
+                        "evidence": {
+                            **diagnostic,
+                            "review_dimension": "object_detection",
+                            "target_scope": "specialist_raw_object",
+                        },
                     }
                 )
             layout_record_by_ordinal = {
@@ -1825,17 +1864,28 @@ class I1ParseHandler:
                             else "table_soft_omission_or_conflict"
                         ),
                         "severity": "high" if hard_veto else "medium",
+                        "queue_disposition": (
+                            "active" if hard_veto else "telemetry"
+                        ),
                         "recommended_action": "compare_payloads",
                         "source_region_id": layout_record_by_ordinal[
                             decision.specialist_ordinal
                         ]["source_region_id"],
                         "evidence": {
+                            "review_dimension": "content_fidelity",
+                            "target_scope": "canonical_object",
                             "verdict": decision.verdict,
                             "selected_payload": decision.details.get(
                                 "recommended_payload"
                             ),
                             "overlap": decision.overlap,
                             "omission_assessment": assessment,
+                            "boxes": [
+                                box.model_dump()
+                                for box in layout_record_by_ordinal[
+                                    decision.specialist_ordinal
+                                ]["table"].boxes
+                            ],
                         },
                     }
                 )
@@ -1845,27 +1895,156 @@ class I1ParseHandler:
             for decision in formula_reconciliations:
                 if decision.verdict not in {"material_conflict", "insufficient"}:
                     continue
+                formula = formula_record_by_ordinal[
+                    decision.specialist_ordinal
+                ]["formula"]
+                formula_symbols = formula_tokens(formula)
+                risk_signals = []
+                if decision.structure_ordinal is None:
+                    risk_signals.append(
+                        "parser_disagreement_unaligned_formula"
+                    )
+                if formula.equation_label:
+                    risk_signals.append("equation_label_present")
+                if len(formula_symbols) >= 5:
+                    risk_signals.append("substantive_symbol_sequence")
+                if any(
+                    token
+                    in {
+                        "=",
+                        "+",
+                        "-",
+                        "*",
+                        "/",
+                        "^",
+                        "_",
+                        "<",
+                        ">",
+                        "<=",
+                        ">=",
+                        "!=",
+                        ":=",
+                        "->",
+                    }
+                    for token in formula_symbols
+                ):
+                    risk_signals.append("mathematical_operator_present")
+                symbol_f1 = float(decision.details.get("symbol_f1") or 0.0)
+                for metric, signal, minimum_symbol_f1 in (
+                    (
+                        "signed_number_f1",
+                        "signed_number_conflict",
+                        0.70,
+                    ),
+                    ("number_f1", "numeric_conflict", 0.70),
+                    ("operator_f1", "operator_conflict", 0.75),
+                ):
+                    if (
+                        decision.details.get(metric) not in {None, 1}
+                        and symbol_f1 >= minimum_symbol_f1
+                    ):
+                        risk_signals.append(signal)
+                critical_conflict = (
+                    decision.verdict == "material_conflict"
+                    and any(
+                        signal in risk_signals
+                        for signal in (
+                            "signed_number_conflict",
+                            "numeric_conflict",
+                            "operator_conflict",
+                        )
+                    )
+                )
                 parser_review_items.append(
                     {
                         "object_kind": "formula",
                         "object_key": f"specialist:{decision.specialist_ordinal}",
                         "reason_code": f"formula_{decision.verdict}",
                         "severity": (
-                            "high"
-                            if decision.verdict == "material_conflict"
+                            "critical"
+                            if critical_conflict
+                            else "high"
+                            if (
+                                decision.verdict == "material_conflict"
+                                or len(risk_signals) >= 2
+                            )
                             else "medium"
                         ),
+                        "queue_disposition": "active",
                         "recommended_action": "correct_transcription",
                         "source_region_id": formula_record_by_ordinal[
                             decision.specialist_ordinal
                         ]["source_region_id"],
                         "evidence": {
+                            "review_dimension": (
+                                "object_detection"
+                                if decision.verdict == "insufficient"
+                                else "content_fidelity"
+                            ),
+                            "target_scope": "canonical_object",
                             "verdict": decision.verdict,
                             "overlap": decision.overlap,
                             "details": decision.details,
+                            "risk_signals": risk_signals,
+                            "boxes": [
+                                box.model_dump() for box in formula.boxes
+                            ],
                         },
                     }
                 )
+                symbol_precision = float(
+                    decision.details.get("symbol_precision") or 0.0
+                )
+                symbol_recall = float(
+                    decision.details.get("symbol_recall") or 0.0
+                )
+                operator_f1 = float(
+                    decision.details.get("operator_f1") or 0.0
+                )
+                if (
+                    decision.verdict == "material_conflict"
+                    and decision.structure_ordinal is not None
+                    and (
+                        abs(symbol_precision - symbol_recall) >= 0.25
+                        or operator_f1 < 0.50
+                    )
+                ):
+                    formula_ambiguity_pages.update(
+                        box.page for box in formula.boxes
+                    )
+                if (
+                    decision.structure_ordinal is not None
+                    and decision.overlap < 0.50
+                ):
+                    parser_review_items.append(
+                        {
+                            "object_kind": "formula",
+                            "object_key": (
+                                f"specialist:{decision.specialist_ordinal}"
+                            ),
+                            "reason_code": (
+                                "formula_coordinate_disagreement"
+                            ),
+                            "severity": "high",
+                            "queue_disposition": "active",
+                            "recommended_action": "compare_payloads",
+                            "source_region_id": formula_record_by_ordinal[
+                                decision.specialist_ordinal
+                            ]["source_region_id"],
+                            "evidence": {
+                                "review_dimension": "coordinate_fidelity",
+                                "target_scope": "canonical_object",
+                                "structure_ordinal": (
+                                    decision.structure_ordinal
+                                ),
+                                "bbox_containment": decision.overlap,
+                                "boxes": [
+                                    box.model_dump()
+                                    for box in formula.boxes
+                                ],
+                            },
+                        }
+                    )
             figure_record_by_ordinal = {
                 record["figure"].ordinal: record for record in figure_records
             }
@@ -1880,16 +2059,222 @@ class I1ParseHandler:
                         "object_key": f"specialist:{specialist_ordinal}",
                         "reason_code": "figure_payload_fallback",
                         "severity": "medium",
+                        "queue_disposition": "active",
                         "recommended_action": "compare_payloads",
                         "source_region_id": figure_record_by_ordinal[
                             specialist_ordinal
                         ]["source_region_id"],
                         "evidence": {
+                            "review_dimension": "content_fidelity",
+                            "target_scope": "canonical_object",
                             "selected_payload": "structure",
                             "structure_ordinal": structure_ordinal,
+                            "boxes": [
+                                box.model_dump()
+                                for box in figure_record_by_ordinal[
+                                    specialist_ordinal
+                                ]["figure"].boxes
+                            ],
                         },
                     }
                 )
+                visual_ambiguity_pages.update(
+                    box.page
+                    for box in figure_record_by_ordinal[
+                        specialist_ordinal
+                    ]["figure"].boxes
+                )
+            formula_pages = {
+                box.page
+                for formula in layout.formulas
+                for box in formula.boxes
+            }
+            visual_pages = {
+                box.page
+                for figure in layout.figures
+                for box in figure.boxes
+            }
+            structure_formula_counts = Counter(
+                page
+                for formula in parsed.formulas
+                for page in {box.page for box in formula.boxes}
+            )
+            specialist_formula_counts = Counter(
+                page
+                for formula in layout.formulas
+                for page in {box.page for box in formula.boxes}
+            )
+            structure_visual_counts = Counter(
+                page
+                for figure in parsed.figures
+                for page in {box.page for box in figure.boxes}
+            )
+            specialist_visual_counts = Counter(
+                page
+                for figure in layout.figures
+                for page in {box.page for box in figure.boxes}
+            )
+            for page in routing.pages:
+                reasons = set(routing.reasons.get(page, []))
+                allowed = set(routing.allowed_kinds.get(page, []))
+                if page in formula_ambiguity_pages:
+                    parser_review_items.append(
+                        {
+                            "object_kind": "formula",
+                            "object_key": f"page:{page}",
+                            "reason_code": "formula_region_ambiguity",
+                            "severity": "high",
+                            "queue_disposition": "active",
+                            "recommended_action": "confirm_selection",
+                            "source_region_id": None,
+                            "evidence": {
+                                "review_dimension": "object_detection",
+                                "target_scope": "missing_object_page",
+                                "pages": [page],
+                                "routing_reasons": sorted(reasons),
+                                "basis": (
+                                    "aligned_formula_symbol_or_operator_asymmetry"
+                                ),
+                            },
+                        }
+                    )
+                if page in visual_ambiguity_pages:
+                    parser_review_items.append(
+                        {
+                            "object_kind": "figure",
+                            "object_key": f"page:{page}",
+                            "reason_code": "visual_region_ambiguity",
+                            "severity": "high",
+                            "queue_disposition": "active",
+                            "recommended_action": "confirm_selection",
+                            "source_region_id": None,
+                            "evidence": {
+                                "review_dimension": "object_detection",
+                                "target_scope": "missing_object_page",
+                                "pages": [page],
+                                "routing_reasons": sorted(reasons),
+                                "basis": (
+                                    "specialist_region_with_structure_payload_fallback"
+                                ),
+                            },
+                        }
+                    )
+                formula_coverage_gap = (
+                    "formula" in allowed
+                    and structure_formula_counts[page]
+                    > specialist_formula_counts[page]
+                )
+                if formula_coverage_gap:
+                    parser_review_items.append(
+                        {
+                            "object_kind": "formula",
+                            "object_key": f"page:{page}",
+                            "reason_code": "formula_coverage_gap",
+                            "severity": "high",
+                            "queue_disposition": "active",
+                            "recommended_action": "confirm_selection",
+                            "source_region_id": None,
+                            "evidence": {
+                                "review_dimension": "object_detection",
+                                "target_scope": "missing_object_page",
+                                "pages": [page],
+                                "routing_reasons": sorted(reasons),
+                                "structure_formula_count": (
+                                    structure_formula_counts[page]
+                                ),
+                                "specialist_formula_count": (
+                                    specialist_formula_counts[page]
+                                ),
+                            },
+                        }
+                    )
+                elif (
+                    "formula" in allowed
+                    and page not in formula_pages
+                    and reasons.intersection(
+                        {
+                            "equation_caption_text_region",
+                            "mathematical_text_region",
+                            "pdf_scan_likelihood",
+                        }
+                    )
+                ):
+                    parser_review_items.append(
+                        {
+                            "object_kind": "formula",
+                            "object_key": f"page:{page}",
+                            "reason_code": "formula_candidate_absent",
+                            "severity": "high",
+                            "queue_disposition": "active",
+                            "recommended_action": "confirm_selection",
+                            "source_region_id": None,
+                            "evidence": {
+                                "review_dimension": "object_detection",
+                                "target_scope": "missing_object_page",
+                                "pages": [page],
+                                "routing_reasons": sorted(reasons),
+                                "specialist_formula_count": 0,
+                            },
+                        }
+                    )
+                visual_coverage_gap = (
+                    bool(allowed.intersection({"figure", "chart"}))
+                    and structure_visual_counts[page]
+                    > specialist_visual_counts[page]
+                )
+                if visual_coverage_gap:
+                    parser_review_items.append(
+                        {
+                            "object_kind": "figure",
+                            "object_key": f"page:{page}",
+                            "reason_code": "visual_coverage_gap",
+                            "severity": "high",
+                            "queue_disposition": "active",
+                            "recommended_action": "confirm_selection",
+                            "source_region_id": None,
+                            "evidence": {
+                                "review_dimension": "object_detection",
+                                "target_scope": "missing_object_page",
+                                "pages": [page],
+                                "routing_reasons": sorted(reasons),
+                                "structure_visual_count": (
+                                    structure_visual_counts[page]
+                                ),
+                                "specialist_visual_count": (
+                                    specialist_visual_counts[page]
+                                ),
+                            },
+                        }
+                    )
+                elif (
+                    allowed.intersection({"figure", "chart"})
+                    and page not in visual_pages
+                    and reasons.intersection(
+                        {
+                            "figure_caption_text_region",
+                            "pdf_image_coverage",
+                            "pdf_scan_likelihood",
+                        }
+                    )
+                ):
+                    parser_review_items.append(
+                        {
+                            "object_kind": "figure",
+                            "object_key": f"page:{page}",
+                            "reason_code": "visual_candidate_absent",
+                            "severity": "medium",
+                            "queue_disposition": "telemetry",
+                            "recommended_action": "confirm_selection",
+                            "source_region_id": None,
+                            "evidence": {
+                                "review_dimension": "object_detection",
+                                "target_scope": "missing_object_page",
+                                "pages": [page],
+                                "routing_reasons": sorted(reasons),
+                                "specialist_visual_count": 0,
+                            },
+                        }
+                    )
         page_map = {
             "coordinate_system": COORDINATE_SYSTEM,
             "pages": [page.model_dump() for page in parsed.pages],
@@ -1898,6 +2283,7 @@ class I1ParseHandler:
             "prose_fidelity_policy": PROSE_FIDELITY_POLICY,
             "tei_feature_audit": parsed.tei_feature_audit,
             "machine_markdown_cross_check": markdown_cross_check,
+            "review_identity_manifest": grobid_review_identity_manifest,
         }
 
         def persist(connection: sqlite3.Connection) -> None:
@@ -2524,6 +2910,10 @@ class I1ParseHandler:
                         ),
                     )
                 for review_item in parser_review_items:
+                    if review_item.get(
+                        "queue_disposition", "active"
+                    ) != "active":
+                        continue
                     insert_parser_review_item(
                         connection,
                         run_id=claim.run_id,
@@ -2542,6 +2932,10 @@ class I1ParseHandler:
                     )
             elif parser_review_items:
                 for review_item in parser_review_items:
+                    if review_item.get(
+                        "queue_disposition", "active"
+                    ) != "active":
+                        continue
                     insert_parser_review_item(
                         connection,
                         run_id=claim.run_id,
@@ -2685,6 +3079,14 @@ class I1ParseHandler:
                 "specialist_item_diagnostics": (
                     layout.item_diagnostics if layout is not None else []
                 ),
+                "specialist_formula_relationships": (
+                    [
+                        relationship.model_dump()
+                        for relationship in layout.formula_relationships
+                    ]
+                    if layout is not None
+                    else []
+                ),
                 "docling_segment_directory": (
                     docling_segment_directory.relative_to(data_root).as_posix()
                     if docling_segment_directory.is_dir()
@@ -2746,8 +3148,21 @@ class I1ParseHandler:
                 "docling_path": relative_docling_path,
                 "machine_markdown_path": relative_markdown_path,
                 "reference_count": len(parsed.references),
-                "parser_review_queue_count": len(parser_review_items),
-                "parser_review_policy": "review-aware-quality-v1",
+                "parser_review_queue_count": sum(
+                    item.get("queue_disposition", "active") == "active"
+                    for item in parser_review_items
+                ),
+                "parser_review_telemetry_count": sum(
+                    item.get("queue_disposition") == "telemetry"
+                    for item in parser_review_items
+                ),
+                "parser_review_policy": "review-aware-quality-v2",
+                "review_identity_policy": (
+                    grobid_review_identity_manifest["policy_version"]
+                ),
+                "review_identity_manifest_sha256": (
+                    grobid_review_identity_manifest["manifest_sha256"]
+                ),
             },
             persist=persist,
         )

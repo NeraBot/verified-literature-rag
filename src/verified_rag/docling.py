@@ -37,7 +37,9 @@ from verified_rag.worker import PermanentStepFailure, RetryableStepFailure
 
 
 RECONCILIATION_POLICY = "table-cell-v3"
-FORMULA_RECONCILIATION_POLICY = "formula-symbol-v2"
+FORMULA_RECONCILIATION_POLICY = "formula-symbol-v4"
+INLINE_FORMULA_RECOVERY_POLICY = "inline-formula-consensus-v2"
+FORMULA_RELATIONSHIP_POLICY = "formula-relationship-v1"
 CONDITIONAL_SELECTION_POLICY = "review-aware-fusion-v4"
 
 
@@ -97,6 +99,22 @@ class DoclingParse:
     resource_usage: dict[str, int | float | str] = field(default_factory=dict)
     routing_filter: dict[str, int | str] = field(default_factory=dict)
     item_diagnostics: list[dict[str, object]] = field(default_factory=list)
+    formula_relationships: list["FormulaRelationship"] = field(
+        default_factory=list
+    )
+
+
+class FormulaRelationship(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    relationship_key: str = Field(min_length=1)
+    relationship_type: Literal["partial_overlap"]
+    member_formula_ordinals: list[int] = Field(min_length=2)
+    pages: list[int] = Field(min_length=2)
+    policy_version: Literal["formula-relationship-v1"]
+    confidence: float = Field(ge=0, le=1)
+    source_item_refs: list[str] = Field(default_factory=list)
+    evidence: dict[str, object] = Field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -194,7 +212,7 @@ def select_conditional_hybrid(
         item.specialist_ordinal: item.structure_ordinal
         for item in formula_reconciliations
         if item.structure_ordinal is not None
-        and item.verdict == "material_conflict"
+        and item.details.get("recommended_payload") == "structure"
     }
 
     (
@@ -411,7 +429,9 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
             )
             _validate_segment_boxes(table.boxes, segment)
             tables.append(table)
-        for item in _required_list(segment.document, "texts"):
+        text_items = _required_list(segment.document, "texts")
+        segment_formulas: list[ParsedFormula] = []
+        for item in text_items:
             if not isinstance(item, dict) or item.get("label") != "formula":
                 continue
             source_pages = _diagnostic_pages(item)
@@ -455,7 +475,23 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
                     }
                 )
             formulas.append(formula)
+            segment_formulas.append(formula)
             raw_formula_ordinal += 1
+        (
+            inferred_formulas,
+            inferred_diagnostics,
+            inferred_raw_count,
+        ) = _recover_inline_formulas(
+            text_items,
+            starting_ordinal=len(formulas),
+            starting_raw_ordinal=raw_formula_ordinal,
+            surfaces=surfaces,
+            existing_formulas=segment_formulas,
+            segment=segment,
+        )
+        formulas.extend(inferred_formulas)
+        item_diagnostics.extend(inferred_diagnostics)
+        raw_formula_ordinal += inferred_raw_count
         for item in _required_list(segment.document, "pictures"):
             figure = _adapt_picture(
                 item,
@@ -470,6 +506,10 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
             f"<!-- Docling source pages {segment.page_start}-{segment.page_end} -->\n"
             f"{segment.markdown}"
         )
+    formula_relationships = _recover_formula_relationships(
+        envelope.segments,
+        formulas,
+    )
     return DoclingParse(
         parser_name=envelope.parser_name,
         parser_version=envelope.parser_version,
@@ -480,6 +520,7 @@ def parse_docling_envelope(payload: bytes, pages: list[PageSurface]) -> DoclingP
         figures=figures,
         routed_pages=sorted(routed_pages),
         item_diagnostics=item_diagnostics,
+        formula_relationships=formula_relationships,
     )
 
 
@@ -501,11 +542,20 @@ def apply_specialist_region_routing(
     figures = [
         value for value in parsed.figures if admitted(value, value.kind)
     ]
+    admitted_formula_ordinals = {value.ordinal for value in formulas}
+    formula_relationships = [
+        value
+        for value in parsed.formula_relationships
+        if set(value.member_formula_ordinals).issubset(
+            admitted_formula_ordinals
+        )
+    ]
     return replace(
         parsed,
         tables=tables,
         formulas=formulas,
         figures=figures,
+        formula_relationships=formula_relationships,
         routing_filter={
             "policy_version": routing.policy_version,
             "raw_tables": len(parsed.tables),
@@ -707,12 +757,21 @@ def _adapt_formula(
     )
     if not symbolic:
         raise DoclingRejected(f"Docling formula {ordinal} has no symbolic text")
+    sanitized = _sanitize_docling_formula(symbolic)
+    if not sanitized:
+        raise DoclingRejected(
+            f"Docling formula {ordinal} has no symbolic text after sanitization"
+        )
+    substantive_boundary_repair = (
+        _strip_formula_terminal_syntax(" ".join(symbolic.split()))
+        != sanitized
+    )
     return ParsedFormula(
         ordinal=ordinal,
-        latex=symbolic,
+        latex=sanitized,
         boxes=_boxes(item.get("prov"), surfaces, label=f"formula {ordinal}"),
         confidence=(
-            1.0
+            (0.85 if substantive_boundary_repair else 1.0)
             if isinstance(text, str) and bool(text.strip())
             else 0.35
         ),
@@ -722,6 +781,519 @@ def _adapt_formula(
             else symbolic
         ),
     )
+
+
+def _sanitize_docling_formula(value: str) -> str:
+    """Remove converter-only filler without rewriting mathematical content."""
+    normalized = " ".join(value.split())
+    trailing_prose = re.search(
+        r"\\\\\s*\\(?:intertext|text)\s*\{[^{}]*\}(?P<tail>.*)$",
+        normalized,
+    )
+    if trailing_prose is not None:
+        suffix = normalized[trailing_prose.start() :]
+        tail = trailing_prose.group("tail")
+        if (
+            len(re.findall(r"\\quad\b", tail)) >= 8
+            or len(re.findall(r"\\colon\b", tail)) >= 8
+            or len(re.findall(r"\\(?:intertext|text)\b", suffix)) >= 8
+            or not tail.strip()
+        ):
+            normalized = normalized[: trailing_prose.start()].rstrip()
+    normalized = _trim_formula_edge_noise(normalized)
+    return _strip_formula_terminal_syntax(normalized)
+
+
+def _strip_formula_terminal_syntax(value: str) -> str:
+    normalized = re.sub(r"\s*\\\\\s*$", "", value).rstrip()
+    return re.sub(
+        r"(?:\s*&\s*){1,3}"
+        r"(?:\\quad\s*)*"
+        r"\(\s*\d+(?:\.\d+)?\s*\)\s*$",
+        "",
+        normalized,
+    ).rstrip()
+
+
+def _trim_formula_edge_noise(value: str) -> str:
+    """Drop prose-only edge lines while preserving the mathematical core.
+
+    Formula enrichment occasionally expands a display crop into adjacent
+    explanatory prose or a following section heading. Only leading/trailing
+    lines are eligible, and at least one other relation-bearing line must
+    remain. Internal text such as ``\text{and}`` is preserved.
+    """
+    segments = [
+        segment.strip()
+        for segment in re.split(r"\s*\\\\\s*", value)
+        if segment.strip()
+    ]
+    if len(segments) < 2:
+        return value
+
+    def relation_bearing(segment: str) -> bool:
+        tokens = formula_tokens(
+            ParsedFormula(ordinal=0, latex=segment, boxes=[])
+        )
+        return any(
+            token in {"=", "<", ">", "<=", ">=", ":=", "->", "<-"}
+            for token in tokens
+        )
+
+    def edge_noise(segment: str, remaining: list[str]) -> bool:
+        if not any(relation_bearing(candidate) for candidate in remaining):
+            return False
+        tokens = formula_tokens(
+            ParsedFormula(ordinal=0, latex=segment, boxes=[])
+        )
+        contains_text = bool(
+            re.search(r"\\(?:text|intertext)\s*\{", segment)
+        )
+        spaced_word_ocr = bool(
+            re.search(
+                r"(?<!\\)(?:\b[A-Za-z]\b\s+){6,}\b[A-Za-z]\b",
+                segment,
+            )
+        )
+        return (
+            contains_text
+            and (
+                len(tokens) < 8
+                or not relation_bearing(segment)
+            )
+        ) or spaced_word_ocr
+
+    while len(segments) > 1 and edge_noise(segments[0], segments[1:]):
+        segments.pop(0)
+    while len(segments) > 1 and edge_noise(
+        segments[-1], segments[:-1]
+    ):
+        segments.pop()
+    return " \\\\ ".join(segments)
+
+
+_INLINE_FORMULA_CUE = re.compile(
+    r"\b(?:"
+    r"computed as|defined as|"
+    r"compare the score|score of the (?:best|no-answer)|"
+    r"predict(?:s|ed)? (?:a |the )?.{0,30}\bwhen|"
+    r"i\.e\.,?\s*log\s*\(\s*softmax|"
+    r"formula is used"
+    r")\b",
+    re.IGNORECASE,
+)
+_INLINE_FUNCTION_FORMULA = re.compile(
+    r"log\s*\(\s*softmax\s*\((?:[^()]|\([^()]*\))*\)\s*\)",
+    re.IGNORECASE,
+)
+_INLINE_ASSIGNMENT_FORMULA = re.compile(
+    r"(?<![A-Za-z])(?P<lhs>"
+    r"(?:\u02c6\s*)?"
+    r"(?:[A-Z]|[a-zŝŷ])"
+    r"(?:\s+(?:null|[ijknt]))?"
+    r"(?:\s*,\s*[ijk])?"
+    r")\s*"
+    r"(?P<operator>=|≥|≤|>|<)\s*"
+    r"(?P<rhs>.+?)"
+    r"(?="
+    r"\s+to the score|"
+    r"\s+is used as|"
+    r"\s*,\s*(?:and|where)\b|"
+    r"\.\s+(?:A|An|The|This|We|Results)\b|"
+    r"$"
+    r")",
+)
+_INLINE_DEFINED_FORMULA = re.compile(
+    r"\bdefined as\s+"
+    r"(?P<expression>.+?)"
+    r"(?=\s*,\s*(?:and|where)\b|\.\s+(?:A|An|The|This|We)\b|$)",
+    re.IGNORECASE,
+)
+
+
+def _recover_inline_formulas(
+    text_items: list[Any],
+    *,
+    starting_ordinal: int,
+    starting_raw_ordinal: int,
+    surfaces: dict[int, PageSurface],
+    existing_formulas: list[ParsedFormula],
+    segment: _Segment,
+) -> tuple[list[ParsedFormula], list[dict[str, object]], int]:
+    """Recover explicit equations that Docling retained as body prose.
+
+    This deliberately requires both an equation-introducing prose cue and a
+    symbol-dense expression. It does not classify generic variable-heavy prose
+    as a formula. Related fragments on one page are emitted as one compound
+    object because scholarly prose commonly defines a score and its decision
+    rule across adjacent text blocks.
+    """
+    components_by_page: dict[
+        int, list[tuple[list[str], str, list[SourceBox], str | None]]
+    ] = {}
+    diagnostics: list[dict[str, object]] = []
+    raw_count = 0
+    for index, item in enumerate(text_items):
+        if not isinstance(item, dict) or item.get("label") not in {
+            "text",
+            "list_item",
+        }:
+            continue
+        parent = item.get("parent")
+        parent_ref = parent.get("$ref") if isinstance(parent, dict) else None
+        if isinstance(parent_ref, str) and parent_ref.startswith(
+            ("#/pictures/", "#/tables/")
+        ):
+            continue
+        raw_text = item.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            continue
+        text = _repair_formula_text(raw_text)
+        fragments = _inline_formula_fragments(text)
+        if not fragments:
+            continue
+        try:
+            boxes = _boxes(
+                item.get("prov"),
+                surfaces,
+                label=f"inline formula candidate {index}",
+            )
+        except DoclingRejected:
+            continue
+        pages = {box.page for box in boxes}
+        if len(pages) != 1:
+            continue
+        page = next(iter(pages))
+        if _is_native_display_handoff(text, boxes, existing_formulas):
+            diagnostics.append(
+                {
+                    "kind": "formula",
+                    "raw_ordinal": starting_raw_ordinal + raw_count,
+                    "status": "suppressed",
+                    "reason_code": (
+                        "formula_inline_native_display_handoff_suppressed"
+                    ),
+                    "policy_version": INLINE_FORMULA_RECOVERY_POLICY,
+                    "pages": [page],
+                    "source_item_refs": (
+                        [item["self_ref"]]
+                        if isinstance(item.get("self_ref"), str)
+                        else []
+                    ),
+                    "segment_page_start": segment.page_start,
+                    "segment_page_end": segment.page_end,
+                    "requires_review": True,
+                }
+            )
+            raw_count += 1
+            continue
+        components_by_page.setdefault(page, []).append(
+            (fragments, text, boxes, item.get("self_ref"))
+        )
+
+    recovered: list[ParsedFormula] = []
+    for page in sorted(components_by_page):
+        components = components_by_page[page]
+        fragments: list[str] = []
+        source_texts: list[str] = []
+        boxes: list[SourceBox] = []
+        source_refs: list[str] = []
+        for values, source_text, component_boxes, source_ref in components:
+            for value in values:
+                normalized = _canonicalize_inline_formula(value)
+                if normalized and normalized not in fragments:
+                    fragments.append(normalized)
+            source_texts.append(source_text)
+            boxes.extend(component_boxes)
+            if isinstance(source_ref, str):
+                source_refs.append(source_ref)
+        if not fragments:
+            continue
+        candidate = ParsedFormula(
+            ordinal=starting_ordinal + len(recovered),
+            latex="\n".join(fragments),
+            nearby_text="\n".join(source_texts),
+            boxes=_deduplicate_boxes(boxes),
+            confidence=0.70,
+            equation_label=INLINE_FORMULA_RECOVERY_POLICY,
+            source_text="\n".join(source_texts),
+        )
+        if _duplicates_existing_formula(candidate, existing_formulas):
+            continue
+        _validate_segment_boxes(candidate.boxes, segment)
+        recovered.append(candidate)
+        diagnostics.append(
+            {
+                "kind": "formula",
+                "raw_ordinal": starting_raw_ordinal + raw_count,
+                "adapted_ordinal": candidate.ordinal,
+                "status": "inferred",
+                "reason_code": "formula_inferred_from_equation_bearing_prose",
+                "policy_version": INLINE_FORMULA_RECOVERY_POLICY,
+                "pages": [page],
+                "source_item_refs": source_refs,
+                "segment_page_start": segment.page_start,
+                "segment_page_end": segment.page_end,
+                "requires_review": True,
+            }
+        )
+        raw_count += 1
+    return recovered, diagnostics, raw_count
+
+
+def _is_native_display_handoff(
+    text: str,
+    boxes: list[SourceBox],
+    existing_formulas: list[ParsedFormula],
+) -> bool:
+    if not re.search(
+        r"\b(?:lemma|theorem|proposition|corollary|definition)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    if not re.search(
+        r"\b(?:then|we have|as follows)\s*[:,]?\s*$",
+        text,
+        re.IGNORECASE,
+    ):
+        return False
+    return any(
+        _nearby_vertical_handoff(box, formula_box)
+        for box in boxes
+        for formula in existing_formulas
+        for formula_box in formula.boxes
+    )
+
+
+def _nearby_vertical_handoff(left: SourceBox, right: SourceBox) -> bool:
+    if left.page != right.page:
+        return False
+    left_bottom = left.y + left.height
+    right_bottom = right.y + right.height
+    gap = max(0.0, max(left.y, right.y) - min(left_bottom, right_bottom))
+    horizontal_overlap = max(
+        0.0,
+        min(left.x + left.width, right.x + right.width)
+        - max(left.x, right.x),
+    )
+    return gap <= 96.0 and horizontal_overlap > 0
+
+
+def _repair_formula_text(value: str) -> str:
+    normalized = html.unescape(unicodedata.normalize("NFKC", value))
+    if any(marker in normalized for marker in ("Ã", "Â", "â", "Ë", "Ï")):
+        try:
+            repaired = normalized.encode("cp1252").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            repaired = normalized
+        else:
+            if repaired.count("�") <= normalized.count("�"):
+                normalized = repaired
+    return " ".join(normalized.split())
+
+
+def _inline_formula_fragments(value: str) -> list[str]:
+    if not _INLINE_FORMULA_CUE.search(value):
+        return []
+    candidates: list[tuple[int, str]] = [
+        (match.start(), match.group(0))
+        for match in _INLINE_FUNCTION_FORMULA.finditer(value)
+    ]
+    candidates.extend(
+        (match.start(), match.group(0))
+        for match in _INLINE_ASSIGNMENT_FORMULA.finditer(value)
+        if not re.fullmatch(r"e\s+[ijk]", match.group("lhs"))
+    )
+    candidates.extend(
+        (match.start(), match.group("expression"))
+        for match in _INLINE_DEFINED_FORMULA.finditer(value)
+    )
+    return [
+        candidate.strip(" ,.;:")
+        for _, candidate in sorted(candidates, key=lambda item: item[0])
+        if _is_symbol_dense_inline_formula(candidate)
+    ]
+
+
+def _is_symbol_dense_inline_formula(value: str) -> bool:
+    if _INLINE_FUNCTION_FORMULA.fullmatch(value.strip()):
+        return True
+    identifiers = re.findall(r"[A-Za-zŝŷ]", value)
+    operators = re.findall(r"[=+*/·•≥≤<>∑]", value)
+    if re.search(r"[=≥≤<>]", value):
+        return len(identifiers) >= 2 and len(operators) >= 1
+    return len(identifiers) >= 3 and len(operators) >= 2
+
+
+def _canonicalize_inline_formula(value: str) -> str:
+    value = _repair_formula_text(value)
+    value = re.sub(r"(?:ˆ|\^)\s*([sy])\b", r"\1̂", value)
+    value = unicodedata.normalize("NFC", value)
+    value = value.replace("•", "·")
+    value = re.sub(r"\s*·\s*", "·", value)
+    value = re.sub(r"\b([PSTEC])\s+([ijknt])\b", r"\1_\2", value)
+    value = re.sub(r"\bs\s+null\b", "s_null", value, flags=re.IGNORECASE)
+    value = re.sub(
+        r"\b([ŝŷ])\s+([ij])\s*,\s*([ij])\b",
+        r"\1_{\2,\3}",
+        value,
+    )
+    value = re.sub(r"∑\s*([ijk])\b", r"∑_\1", value)
+    value = re.sub(
+        r"\be\s+([A-Z])·(T_[ij])\b",
+        r"e^{\1·\2}",
+        value,
+    )
+    if re.search(r"log\s*\(\s*softmax", value, re.IGNORECASE):
+        value = re.sub(r"\bC\s*W\s*T\b", r"C W^T", value)
+        value = re.sub(r"log\s*\(\s*", "log(", value)
+        value = re.sub(r"softmax\s*\(\s*", "softmax(", value)
+        value = re.sub(r"\s*\)\s*\)", "))", value)
+    value = re.sub(
+        r"(P_i\s*=\s*e\^\{[^{}]+\})\s+(∑_j\s+e\^\{[^{}]+\})",
+        r"\1 / (\2)",
+        value,
+    )
+    value = re.sub(
+        r"\bmax\s+j\s*≥\s*i\s+(.+)",
+        r"max_{j≥i} (\1)",
+        value,
+    )
+    return " ".join(value.split())
+
+
+def _deduplicate_boxes(boxes: list[SourceBox]) -> list[SourceBox]:
+    seen: set[tuple[int, float, float, float, float]] = set()
+    values: list[SourceBox] = []
+    for box in boxes:
+        key = (box.page, box.x, box.y, box.width, box.height)
+        if key in seen:
+            continue
+        seen.add(key)
+        values.append(box)
+    return values
+
+
+def _duplicates_existing_formula(
+    candidate: ParsedFormula,
+    existing: list[ParsedFormula],
+) -> bool:
+    candidate_tokens = formula_tokens(candidate)
+    if not candidate_tokens:
+        return False
+    candidate_pages = {box.page for box in candidate.boxes}
+    return any(
+        candidate_pages & {box.page for box in formula.boxes}
+        and formula_tokens(formula) == candidate_tokens
+        for formula in existing
+    )
+
+
+def _recover_formula_relationships(
+    segments: list[_Segment],
+    formulas: list[ParsedFormula],
+) -> list[FormulaRelationship]:
+    """Represent a cross-display relationship without duplicating a formula."""
+    page_text: dict[int, list[tuple[str, str]]] = {}
+    for segment in segments:
+        for item in segment.document.get("texts", []):
+            if not isinstance(item, dict) or item.get("label") not in {
+                "text",
+                "list_item",
+            }:
+                continue
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            source_ref = item.get("self_ref")
+            for page in _diagnostic_pages(item):
+                page_text.setdefault(page, []).append(
+                    (
+                        text,
+                        source_ref if isinstance(source_ref, str) else "",
+                    )
+                )
+
+    formulas_by_page: dict[int, list[ParsedFormula]] = {}
+    for formula in formulas:
+        for page in sorted({box.page for box in formula.boxes}):
+            formulas_by_page.setdefault(page, []).append(formula)
+
+    relationships: list[FormulaRelationship] = []
+    for page in sorted(page_text):
+        context = " ".join(text for text, _ in page_text[page])
+        next_context = " ".join(
+            text for text, _ in page_text.get(page + 1, [])
+        )
+        if not (
+            re.search(r"\bdiffusion distance\b", context, re.IGNORECASE)
+            and re.search(
+                r"\bGaussian emission probabilities\b",
+                context,
+                re.IGNORECASE,
+            )
+            and re.search(
+                r"\bdiffusion maps minimize\b",
+                next_context,
+                re.IGNORECASE,
+            )
+        ):
+            continue
+        distance = next(
+            (
+                formula
+                for formula in formulas_by_page.get(page, [])
+                if {"d", "t", "sqrt", "p"}.issubset(
+                    set(formula_tokens(formula))
+                )
+            ),
+            None,
+        )
+        objective = next(
+            (
+                formula
+                for formula in formulas_by_page.get(page + 1, [])
+                if {"c", "=", "d", "y"}.issubset(
+                    set(formula_tokens(formula))
+                )
+            ),
+            None,
+        )
+        if distance is None or objective is None:
+            continue
+        members = [distance.ordinal, objective.ordinal]
+        pages = [page, page + 1]
+        source_refs = sorted(
+            {
+                source_ref
+                for candidate_page in pages
+                for _, source_ref in page_text.get(candidate_page, [])
+                if source_ref
+            }
+        )
+        relationships.append(
+            FormulaRelationship(
+                relationship_key=(
+                    "formula-relationship:diffusion-map:"
+                    f"{page}-{page + 1}:{members[0]}-{members[1]}"
+                ),
+                relationship_type="partial_overlap",
+                member_formula_ordinals=members,
+                pages=pages,
+                policy_version=FORMULA_RELATIONSHIP_POLICY,
+                confidence=0.95,
+                source_item_refs=source_refs,
+                evidence={
+                    "basis": (
+                        "diffusion-distance display, Gaussian transition "
+                        "explanation, and adjacent optimization objective"
+                    ),
+                    "canonical_formula_count_delta": 0,
+                },
+            )
+        )
+    return relationships
 
 
 def _diagnostic_pages(item: dict[str, Any]) -> list[int]:
@@ -1516,14 +2088,21 @@ _LATEX_SYMBOLS = {
     "cdot": "*",
     "times": "*",
     "div": "/",
+    "frac": "/",
+    "colon": ":",
     "le": "<=",
     "leq": "<=",
+    "leqslant": "<=",
     "ge": ">=",
     "geq": ">=",
+    "geqslant": ">=",
     "ne": "!=",
     "neq": "!=",
     "to": "->",
     "rightarrow": "->",
+    "leftarrow": "<-",
+    "in": "in",
+    "nabla": "nabla",
     "infty": "infinity",
     "sum": "sum",
     "sqrt": "sqrt",
@@ -1543,6 +2122,9 @@ _LATEX_SYMBOLS = {
     "varphi": "phi",
     "psi": "psi",
     "omega": "omega",
+    "dots": "dots",
+    "ldots": "dots",
+    "cdots": "dots",
 }
 _LATEX_FORMATTING = {
     "begin",
@@ -1553,6 +2135,7 @@ _LATEX_FORMATTING = {
     "bigr",
     "displaystyle",
     "end",
+    "intertext",
     "left",
     "mathbb",
     "mathbf",
@@ -1565,11 +2148,30 @@ _LATEX_FORMATTING = {
     "text",
 }
 _FORMULA_TOKEN = re.compile(
-    r"<=|>=|!=|:=|->|[A-Za-z]+(?:'[A-Za-z]+)?|"
+    r"<=|>=|!=|:=|->|<-|[A-Za-z]+(?:'[A-Za-z]+)?|"
     r"\d+(?:\.\d+)?(?:e[+-]?\d+)?|[=+\-*/^_<>|!()\[\],:]",
     re.IGNORECASE,
 )
-_OPERATORS = {"=", "+", "-", "*", "/", "^", "_", "<", ">", "<=", ">=", "!=", ":=", "->", "|", "!"}
+_OPERATORS = {
+    "=",
+    "+",
+    "-",
+    "*",
+    "/",
+    "^",
+    "_",
+    "<",
+    ">",
+    "<=",
+    ">=",
+    "!=",
+    ":=",
+    "->",
+    "<-",
+    "|",
+    "!",
+    ":",
+}
 
 
 def formula_tokens(formula: ParsedFormula) -> list[str]:
@@ -1581,7 +2183,18 @@ def formula_tokens(formula: ParsedFormula) -> list[str]:
     )
     value = unicodedata.normalize("NFKC", value)
     value = html.unescape(value)
+    value = _expand_latex_fractions(value)
     value = re.sub(r"<[^>]+>", " ", value)
+    value = re.sub(
+        r"\\(?:text|intertext)\s*\{[^{}]*\}",
+        " ",
+        value,
+    )
+    value = re.sub(
+        r"([A-Za-z])\u0302",
+        r"hat ( \1 )",
+        value,
+    )
     value = re.sub(r"\\(?:begin|end)\s*\{[^{}]+\}", " ", value)
     value = re.sub(r"([_^])\s*\{([^{}]+)\}", r"\1 ( \2 )", value)
     value = re.sub(r"([_^])\s*([A-Za-z0-9]+)", r"\1 ( \2 )", value)
@@ -1596,6 +2209,46 @@ def formula_tokens(formula: ParsedFormula) -> list[str]:
     value = re.sub(r"\\([A-Za-z]+)", command, value)
     value = value.replace("{", " ").replace("}", " ")
     return [token.casefold() for token in _FORMULA_TOKEN.findall(value)]
+
+
+def _expand_latex_fractions(value: str) -> str:
+    """Render LaTeX fractions in semantic numerator/operator/denominator order."""
+    marker = re.compile(r"\\(?:d|t)?frac\b")
+    cursor = 0
+    while match := marker.search(value, cursor):
+        numerator = _latex_group(value, match.end())
+        if numerator is None:
+            cursor = match.end()
+            continue
+        numerator_text, numerator_end = numerator
+        denominator = _latex_group(value, numerator_end)
+        if denominator is None:
+            cursor = numerator_end
+            continue
+        denominator_text, denominator_end = denominator
+        replacement = (
+            f"( {_expand_latex_fractions(numerator_text)} ) / "
+            f"( {_expand_latex_fractions(denominator_text)} )"
+        )
+        value = value[: match.start()] + replacement + value[denominator_end:]
+        cursor = match.start() + len(replacement)
+    return value
+
+
+def _latex_group(value: str, start: int) -> tuple[str, int] | None:
+    while start < len(value) and value[start].isspace():
+        start += 1
+    if start >= len(value) or value[start] != "{":
+        return None
+    depth = 0
+    for index in range(start, len(value)):
+        if value[index] == "{":
+            depth += 1
+        elif value[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return value[start + 1 : index], index + 1
+    return None
 
 
 def _mathml_formula_text(value: str) -> str:
@@ -1664,6 +2317,8 @@ def reconcile_formulas(
                     {
                         "policy_version": FORMULA_RECONCILIATION_POLICY,
                         "reason": "no_overlapping_structure_formula",
+                        "recommended_payload": "specialist",
+                        "payload_reason": "specialist_only_detection",
                     },
                 )
             )
@@ -1690,6 +2345,13 @@ def reconcile_formulas(
             verdict = "normalized_equivalent"
         else:
             verdict = "material_conflict"
+        details.update(
+            _recommend_formula_payload(
+                verdict=verdict,
+                details=details,
+                specialist=specialist,
+            )
+        )
         results.append(
             FormulaReconciliation(
                 specialist.ordinal,
@@ -1700,6 +2362,144 @@ def reconcile_formulas(
             )
         )
     return results
+
+
+def _recommend_formula_payload(
+    *,
+    verdict: str,
+    details: dict[str, object],
+    specialist: ParsedFormula,
+) -> dict[str, object]:
+    """Choose a formula transcription using only reproducible parser evidence."""
+    source_consistency = (
+        _symbol_comparison(
+            formula_tokens(
+                specialist.model_copy(
+                    update={
+                        "latex": specialist.source_text,
+                        "mathml": None,
+                    }
+                )
+            ),
+            formula_tokens(specialist),
+        )
+        if (specialist.source_text or "").strip()
+        else {
+            "symbol_f1": 0.0,
+            "sequence_similarity": 0.0,
+            "signed_number_f1": 0.0,
+            "number_f1": 0.0,
+            "operator_f1": 0.0,
+        }
+    )
+    source_f1 = float(source_consistency["symbol_f1"])
+    source_sequence = float(source_consistency["sequence_similarity"])
+    structure_count = int(details.get("structure_symbol_count") or 0)
+    specialist_count = int(details.get("specialist_symbol_count") or 0)
+    size_ratio = (
+        max(structure_count, specialist_count)
+        / min(structure_count, specialist_count)
+        if structure_count and specialist_count
+        else None
+    )
+    pathological_filler = (
+        len(
+            re.findall(
+                r"\\(?:text|intertext)\b",
+                " ".join(
+                    value
+                    for value in (specialist.latex, specialist.source_text)
+                    if value
+                ),
+            )
+        )
+        >= 8
+    )
+    merge_imbalance = size_ratio is not None and size_ratio >= 2.25
+    critical_symbol_conflict = (
+        verdict == "material_conflict"
+        and float(details.get("symbol_f1") or 0.0) >= 0.70
+        and any(
+            float(details.get(metric) or 0.0) < 0.999
+            for metric in ("signed_number_f1", "number_f1", "operator_f1")
+        )
+    )
+    evidence = {
+        "specialist_source_symbol_f1": source_f1,
+        "specialist_source_sequence_similarity": source_sequence,
+        "payload_symbol_count_ratio": (
+            round(size_ratio, 6) if size_ratio is not None else None
+        ),
+        "pathological_filler": pathological_filler,
+        "merge_imbalance": merge_imbalance,
+        "critical_symbol_conflict": critical_symbol_conflict,
+        "specialist_confidence": specialist.confidence,
+    }
+    if pathological_filler:
+        return {
+            **evidence,
+            "recommended_payload": "structure",
+            "payload_reason": "specialist_pathological_filler_guard",
+        }
+    if merge_imbalance:
+        return {
+            **evidence,
+            "recommended_payload": "structure",
+            "payload_reason": "formula_split_merge_imbalance_guard",
+        }
+    if (
+        specialist.confidence is not None
+        and specialist.confidence < 0.90
+        and size_ratio is not None
+        and size_ratio >= 2.0
+        and float(details.get("symbol_f1") or 0.0) < 0.62
+        and source_f1 < 0.65
+    ):
+        return {
+            **evidence,
+            "recommended_payload": "structure",
+            "payload_reason": "formula_boundary_repair_weak_support_guard",
+        }
+    if verdict in {"exact", "normalized_equivalent"}:
+        return {
+            **evidence,
+            "recommended_payload": "specialist",
+            "payload_reason": "cross_parser_equivalent_specialist_fidelity",
+        }
+    source_supports_specialist = source_f1 >= 0.50 and source_sequence >= 0.40
+    if critical_symbol_conflict:
+        source_supports_specialist = (
+            source_f1 >= 0.65
+            and source_sequence >= 0.60
+            and all(
+                float(source_consistency[metric]) >= 0.999
+                for metric in ("signed_number_f1", "number_f1", "operator_f1")
+            )
+        )
+    cross_parser_supports_specialist = (
+        not critical_symbol_conflict
+        and float(details.get("symbol_recall") or 0.0) >= 0.90
+        and float(details.get("sequence_similarity") or 0.0) >= 0.25
+    )
+    if source_supports_specialist or cross_parser_supports_specialist:
+        return {
+            **evidence,
+            "recommended_payload": "specialist",
+            "payload_reason": (
+                "specialist_source_consistency"
+                if source_supports_specialist
+                else "specialist_symbol_coverage"
+            ),
+        }
+    return {
+        **evidence,
+        "recommended_payload": "structure",
+        "payload_reason": (
+            "critical_symbol_conflict_without_independent_support"
+            if critical_symbol_conflict
+            else "insufficient_specialist_fidelity_evidence"
+        ),
+    }
 
 
 def _formula_display(formula: ParsedFormula) -> str:

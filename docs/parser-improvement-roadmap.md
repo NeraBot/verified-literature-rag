@@ -13,7 +13,216 @@ papers are rerun against the fixed parser-independent human gold.
 | M3 | Cell-aware table reconciliation and validation | Complete; benchmarked |
 | **M3.5** | **Existing-process utilization and GROBID TEI fidelity** | **Closed: implementation and development validation complete; unseen release validation pending human gold** |
 | Post-M3.5 | Resilient ingestion, GPU execution, review-aware safety, and unified promotion gates | Closed as implemented and development-validated; review-router and unseen release promotion remain gated |
-| M4 | Symbol- and notation-aware formula extraction improvements | Planned |
+| M4.0 | Object-linked, multidimensional review routing | Complete on development replay |
+| M4.1 | Calibrated detection/system review router and honest operational gates | Complete on development replay; unseen validation pending |
+| M4.2 | Canonical GROBID prose/metadata identities and coordinate review routing | Complete on development replay and clean CPU/hybrid confirmation; unseen validation pending |
+| M4.3 | Conservative inline/compound formula recovery | Development-validated: B4 CPU/hybrid replay and clean five-paper hybrid confirmation complete; unseen validation pending |
+| M4.4 | Formula precision guard, split/merge relationships, and payload fidelity | Development-validated: final replay and clean five-paper CPU/hybrid parity complete; unseen validation pending |
+| M4.5 | Conservative formula boundary repair and transcription fidelity | Development-validated: scored replay and clean five-paper CPU/hybrid parity complete; unseen validation pending |
+| M4 | Symbol- and notation-aware formula extraction improvements | Paused at development-validated M4.5; resume after unseen human-gold adjudication |
+
+## M4.0 review-routing increment
+
+Review routing is the first M4 increment because formula extraction and safe
+formula review need the same canonical-object alignment, symbol-risk, and
+split/merge evidence.
+
+The first implementation replaces broad kind-plus-page matching with exact
+canonical prediction links. A page alert may route an undetected gold object
+only when it explicitly represents a missing-object search; an
+object-specific warning cannot mark every formula on the same page for review.
+Scorer annotations may record optional `predicted_object_keys` on judgements
+and reviewed false positives. Those links bind human judgements to predictions
+without changing or reconstructing the frozen human gold.
+
+Routing and evaluation are separated into four dimensions:
+
+1. object detection, including missing and extra objects;
+2. content fidelity, including table omissions and formula symbol conflicts;
+3. coordinate fidelity, including low-overlap aligned regions; and
+4. system integrity, including failed or degraded specialist attempts.
+
+`review-aware-quality-v2` retains the detection-only score for historical
+comparison and adds a combined risk score, per-dimension scores, and
+review-task metrics. Object burden and actual review-task burden are reported
+separately. Strict correctness is never changed by entering review.
+
+Formula review severity now uses independent semantic signals. Sign, numeric,
+or operator conflicts are critical; substantive unaligned formulas and
+equation-labelled disagreements are high priority; weaker ambiguity remains
+medium. Exact and normalized-equivalent formulas do not enter the queue merely
+because they were emitted. Table and figure conflicts carry canonical target
+scope and source boxes, while caption/math signals with no specialist object
+produce explicit missing-object page tasks.
+
+Development validation proceeds in two stages: checksum-matched artifact replay
+for routing/scoring changes, followed by one clean portable-CPU/accelerated-
+hybrid confirmation only after the router meets its development gates. Unseen
+release promotion remains pending the separately human-annotated corpus.
+
+The first exact-link replay is complete. All 95 canonical-object links were
+adjudicated into a separate scorer-annotation copy, including five links to
+already-reviewed false positives; the promoted human gold was not edited.
+The remaining link queue is empty. Detection-only routing now captures 56.25%
+of strict detection errors at 8.02% object burden and 4.07% unsafe escape.
+Across all four risk dimensions it captures 44.62% of errors at 18.35%
+risk-row burden and 15.86% unsafe escape. The implementation therefore remains
+in calibration: coordinate-risk signals and additional selective content-risk
+signals are required, while zero-yield page/soft-table groups should be
+suppressed. The evidence and failed gates are frozen in
+`docs/m4-review-routing-replay-2026-07-26.md`.
+
+## M4.1 router calibration
+
+M4.1 separates the active human queue from telemetry, adds GROBID-versus-
+specialist coverage-gap signals, and adds split/merge ambiguity searches for
+formula and visual regions. Its checksum-matched development replay captures
+16/16 strict detection errors at 11.76% object burden, 72.73% review
+precision, and zero unsafe escapes. The corrected milestone contract applies
+operational promotion gates to detection and parser-system integrity; the
+all-dimension risk score and a deduplicated review-unit score remain strict
+diagnostics.
+
+This does not solve content or coordinate fidelity. The all-dimension
+diagnostic captures 65/130 errors, and none of the 19 coordinate rows has a
+coordinate-specific route. Canonical GROBID prose/metadata links and
+coordinate-consistency routing are the next alignment increment. Full evidence
+and the accounting rationale are frozen in
+`docs/m4-1-review-router-calibration-2026-07-26.md`.
+
+## M4.2 coordinate review routing
+
+M4.2 gives GROBID prose and front-matter metadata stable canonical review
+identities, hashes their content and source anchors for replay audits, and
+groups related signals with deterministic page/region batch keys. Production
+and benchmark paths now share the same coordinate-risk generator. The parser
+review API exposes the resulting batches without hiding their constituent
+reason-coded items.
+
+The active policy routes metadata fields that lack dedicated field-level
+anchors, first-page prose that crosses a page boundary, and footnote-adjacent
+same-section spans that cross a page boundary. Ordinary later-page prose
+continuations remain telemetry rather than reviewer work.
+
+On the checksum-matched five-paper development replay, the new signals capture
+all 8/8 previously un-routed detected prose-coordinate failures. They create
+11 linked coordinate review tasks: 8 capture real errors and 3 are reviewed
+false alarms, for 72.73% coordinate-task precision. One additional active BERT
+span has no corresponding object in the sparse human-gold scope and remains
+explicitly unlinked rather than being assigned to the wrong gold object.
+
+The strict coordinate dimension contains 19 errors because 11 undetected
+objects also have failed coordinate rows. Those remain coordinate misses by
+design even though the detection router already quarantines the missing
+objects. Consequently, coordinate-row capture rises from 0/19 to 8/19
+(42.11%), while the all-dimension risk capture rises from 50.00% to 56.15%.
+Strict parser metrics are unchanged. Full evidence and the accounting boundary
+are frozen in `docs/m4-2-coordinate-review-routing-2026-07-26.md`.
+
+The subsequent clean B4 confirmation completed 4/4 portable-CPU and 4/4
+accelerated-hybrid pairs with no failures, degradation, or fallback. Both
+profiles reproduce 98.50% precision, 97.04% recall, 97.76% F1, 99.03% page
+accuracy, 29.63% exact-content accuracy, and 91.85% coordinate accuracy.
+Hardware parity passes 4/4; per-paper review-identity manifests and the
+49-batch review hash are identical. Hybrid reduces combined wall time from
+65.64 to 47.37 minutes while remaining below the 8 GiB ceiling. Full evidence
+is frozen in
+`docs/m4-2-clean-cpu-hybrid-confirmation-2026-07-26.md`.
+
+## M4.3 inline and compound formula recovery
+
+M4.3 addresses equations that the specialist retained faithfully as ordinary
+body text but never exposed to the formula adapter. The
+`inline-formula-consensus-v1` policy requires both an equation-introducing
+prose cue and symbol-dense mathematical syntax, ignores text embedded inside
+tables and pictures, preserves source prose and PDF geometry, and groups
+related score/decision fragments on the same page. Generic variable-bearing
+prose is not promoted. Inferred objects remain distinguishable from native
+formula labels and unresolved or conflicting cross-parser evidence is routed
+for review.
+
+On the checksum-matched B4 replay, the policy emits exactly three new objects:
+the BERT classification loss, SQuAD v1 span equations, and SQuAD v2
+null-score/threshold equations. It emits no new candidates for t-SNE, ResNet,
+or NLU and adds no false positives. Overall precision is 98.53%, recall
+99.26%, and F1 98.89%; formula precision is 94.12%, recall 96.97%, and F1
+95.52%. Strict exact-content accuracy rises to 30.37% and coordinate accuracy
+to 93.33%. CPU and hybrid acquisition replays pass canonical hardware parity
+4/4.
+
+The sole remaining B4 formula miss is the t-SNE diffusion-map kernel
+relationship item. It spans explanatory prose and already-detected adjacent
+formula displays, so M4.3 leaves it as an explicit split/relationship review
+case instead of manufacturing a duplicate equation. Operational detection
+review still captures all strict errors with zero unsafe escapes, but its
+precision is 50% because correctly recovered equations with unresolved
+transcription provenance are deliberately reviewed. That content-risk review
+is not credited as a detection error and never changes strict correctness.
+Full replay evidence is frozen in
+`docs/m4-3-inline-formula-recovery-2026-07-26.md`.
+
+The clean five-paper accelerated-hybrid confirmation completed 5/5 with no
+failure, degradation, fallback, or memory-budget violation. Against all 182
+human-gold-v2 objects, M4.3 records 96.67% precision, 95.60% recall, 96.13% F1,
+99.60% page accuracy, 39.56% strict exact content, and 90.66% coordinate
+accuracy. Relative to M4.2, recall rises 1.65 percentage points and F1 rises
+0.60 points, while precision declines 0.49 points because Adam contributes
+one malformed duplicate of the already-matched Lemma 10.3 statement. That
+candidate is explicitly counted as a false positive and routed to review.
+Detection/system review retains 100% capture, 0% unsafe escape, and 100%
+usable-ingestion coverage at 11.40% burden.
+
+M4.3 now passes its clean development quality and reliability gates. The
+unified report remains non-promoted because the clean five-paper increment
+does not have a matched CPU counterpart for a new Adam-inclusive hardware
+parity measurement, and release promotion still requires the
+checksum-disjoint, independently human-annotated unseen corpus.
+
+## M4.4 formula precision and fidelity
+
+M4.4 closes the development formula increment. It suppresses the malformed
+Adam Lemma 10.3 duplicate without losing the three valid BERT recoveries,
+represents the t-SNE diffusion-kernel split as an explicit relationship with
+zero canonical formula-count delta, and guards formula payload selection
+against filler pathology, merge imbalance, and unsupported critical
+numeric/operator conflicts.
+
+The final five-paper replay and clean CPU/Hybrid acquisitions are canonically
+identical. Overall precision is 97.22%, recall 96.15%, F1 96.69%, page
+accuracy 99.60%, strict exact content 41.21%, and coordinate accuracy 90.66%.
+Formula precision is 92.86%, recall 91.55%, and F1 92.20%; formula strict
+exact content reaches 59.15%, symbol fidelity 52.11%, and transcription
+48.48%. The remaining formula fidelity gap is recorded rather than hidden.
+
+Hardware parity v2 passes 5/5. The CPU profile completes in 116.40 minutes;
+the canonically identical Hybrid profile completes in 82.28 minutes, 29.31%
+faster, while remaining below the 8 GiB isolated job ceiling. Strict
+detection/system review captures 100% of errors with 0% unsafe escape at
+10.42% burden. Full evidence is frozen in
+`docs/m4-4-formula-precision-fidelity-2026-07-27.md`.
+
+## M4.5 formula fidelity
+
+M4.5 improves formula payload fidelity without changing formula detection.
+`formula-symbol-v4` trims prose-only OCR boundary noise and unambiguous
+terminal alignment syntax, while a weak-support guard keeps the structure
+payload when a substantive boundary repair lacks cross-parser symbol support.
+
+The scored replay and clean CPU/Hybrid acquisitions are canonically identical.
+Overall precision, recall, and F1 remain 97.22%, 96.15%, and 96.69%.
+Formula precision, recall, and F1 remain 92.86%, 91.55%, and 92.20%.
+Formula strict exact content rises from 59.15% to 60.56%, symbol fidelity from
+52.11% to 57.75%, transcription from 48.48% to 54.55%, mean token F1 from
+48.19% to 48.81%, and mean character accuracy from 37.67% to 38.40%.
+
+Both clean profiles complete 5/5 papers with no failure, degradation, or
+fallback. Hardware canonical parity v2 passes 5/5. Hybrid reduces combined
+processing time from 114.95 to 80.87 minutes (29.65%) while staying below the
+8 GiB ceiling. CPU remains the supported portable path. Full evidence is
+frozen in `docs/m4-5-formula-fidelity-2026-07-27.md`.
+
+M4 is development-complete through M4.5. Release promotion remains honestly
+pending on the checksum-disjoint, independently human-annotated unseen corpus.
 
 ## M3.5 / Post-M3.5 closeout
 

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
+from conftest import make_pdf
 from fastapi.testclient import TestClient
 
-from conftest import make_pdf
 from verified_rag.api import create_app
 from verified_rag.config import Settings
 
@@ -18,7 +18,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 12}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 13}
     assert retrieval_health.status_code == 200
     assert retrieval_health.json()["configured"] is False
     assert retrieval_health.json()["last_evaluation"] is None
