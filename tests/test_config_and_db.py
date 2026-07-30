@@ -60,6 +60,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (19, "0019_parser_first_ingestion.sql"),
         (20, "0020_evidence_first_realignment.sql"),
         (21, "0021_evidence_first_alpha_promotion.sql"),
+        (22, "0022_contextual_atomic_ledger.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {

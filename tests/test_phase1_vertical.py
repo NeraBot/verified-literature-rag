@@ -763,7 +763,7 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
     assert built["summary_count"] == 2
     assert built["evidence_record_count"] >= 3
     assert result["strategy"] == "corpus_hybrid_rrf_v1"
-    assert result["policy_version"] == "corpus-hybrid-rrf-v2"
+    assert result["policy_version"] == "corpus-hybrid-rrf-v3"
     assert result["generation_current"] is True
     assert result["active_corpus_papers"] == 1
     assert result["candidates"][0]["paper_id"] == registration.paper_id
@@ -1646,9 +1646,9 @@ def test_triple_synthesis_abstains_when_candidates_disagree_without_adjudicator(
     assert adjudication["status"] == "safe_abstention"
     assert adjudication["decision"] == "abstain"
     assert result["automatic_review"]["status"] == "needs_review"
-    assert {
-        issue["code"] for issue in result["automatic_review"]["issues"]
-    } == {"answerable_evidence_abstained"}
+    assert {issue["code"] for issue in result["automatic_review"]["issues"]} == {
+        "answerable_evidence_abstained"
+    }
 
 
 def test_p2_4_review_passes_complete_answer_and_persists_immutable_history(
@@ -1835,9 +1835,7 @@ def test_p2_4_blocks_dropped_qualification_miscitation_and_stale_source(
     adjudication = adjudication_tampered["synthesis_adjudication"]
     adjudication["ledger_manifest_sha256"] = "wrong-ledger"
     adjudication_payload = {
-        key: value
-        for key, value in adjudication.items()
-        if key != "manifest_sha256"
+        key: value for key, value in adjudication.items() if key != "manifest_sha256"
     }
     adjudication["manifest_sha256"] = hashlib.sha256(
         canonical_json(adjudication_payload).encode("utf-8")
@@ -1850,9 +1848,7 @@ def test_p2_4_blocks_dropped_qualification_miscitation_and_stale_source(
                 result["query_run_id"],
             ),
         )
-    adjudication_review = AnswerReviewService(database).review(
-        result["query_run_id"]
-    )
+    adjudication_review = AnswerReviewService(database).review(result["query_run_id"])
     assert adjudication_review["status"] == "blocked"
     assert "adjudication_ledger_identity_mismatch" in {
         item["code"] for item in adjudication_review["issues"]
@@ -1909,8 +1905,7 @@ def test_p2_4_blocks_dropped_qualification_miscitation_and_stale_source(
         "The papers' combined average accuracy was 0.95."
     )
     aggregated_final["statements"][0]["citations"] = [
-        statement["citations"][0]
-        for statement in aggregated_final["statements"]
+        statement["citations"][0] for statement in aggregated_final["statements"]
     ]
     aggregated_payload = {
         key: value
@@ -1925,9 +1920,7 @@ def test_p2_4_blocks_dropped_qualification_miscitation_and_stale_source(
             "UPDATE query_runs SET retrieval_json = ? WHERE query_run_id = ?",
             (canonical_json(aggregated), result["query_run_id"]),
         )
-    aggregation_review = AnswerReviewService(database).review(
-        result["query_run_id"]
-    )
+    aggregation_review = AnswerReviewService(database).review(result["query_run_id"])
     assert aggregation_review["status"] == "blocked"
     assert "unsupported_cross_paper_aggregation" in {
         item["code"] for item in aggregation_review["issues"]
@@ -2038,13 +2031,13 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
             relevance_provider=FixtureRelevanceProvider(),
         )
     ) as client:
-            answer_response = client.post(
-                "/api/ask/corpus",
-                json={"question": "What approach did these papers use?"},
-            )
-            assert answer_response.status_code == 200
-            answer = answer_response.json()
-            detail_response = client.get(f"/api/query-runs/{answer['query_run_id']}")
+        answer_response = client.post(
+            "/api/ask/corpus",
+            json={"question": "What approach did these papers use?"},
+        )
+        assert answer_response.status_code == 200
+        answer = answer_response.json()
+        detail_response = client.get(f"/api/query-runs/{answer['query_run_id']}")
 
     assert {item["paper_id"] for item in answer["papers"]} == {
         first.paper_id,
@@ -2053,13 +2046,10 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
     assert answer["coverage"]["coverage_status"] == "complete"
     assert answer["retrieval"]["ledger_status"] == "complete"
     assert answer["abstained"] is False
-    assert answer["answer_claims"][0]["statement_type"] == (
-        "cross_paper_agreement"
-    )
+    assert answer["answer_claims"][0]["statement_type"] == ("cross_paper_agreement")
     assert model_requests
     assert (
-        "verified claim/evidence ledger"
-        in model_requests[0]["messages"][1]["content"]
+        "verified claim/evidence ledger" in model_requests[0]["messages"][1]["content"]
     )
     assert model_requests[0]["response_format"]["json_schema"]["name"] == (
         "corpus_grounded_answer"
@@ -2078,8 +2068,7 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
     }
     assert len(model_requests) == 4
     assert [
-        request["response_format"]["json_schema"]["name"]
-        for request in model_requests
+        request["response_format"]["json_schema"]["name"] for request in model_requests
     ] == [
         "corpus_grounded_answer",
         "corpus_grounded_answer",

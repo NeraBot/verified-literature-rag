@@ -20,7 +20,11 @@ from verified_rag.model_profiles import (
     role_max_output_tokens,
     selected_profile_id,
 )
-from verified_rag.providers import ProviderPolicyError, model_endpoint
+from verified_rag.providers import (
+    ProviderPolicyError,
+    model_endpoint,
+    native_think_control,
+)
 from verified_rag.retrieval import OpenAICompatibleRelevanceProvider
 from verified_rag.verification import OpenAICompatibleVerificationProvider
 
@@ -46,6 +50,20 @@ def test_selection_resolves_one_profile_across_generation_roles(
         "reasoning_effort": "high",
         "options": {"num_ctx": 16384},
     }
+
+
+def test_native_thinking_control_matches_model_family_contract() -> None:
+    assert native_think_control(
+        model="qwen3.5:9b-q4_K_M",
+        reasoning_effort="high",
+    ) is True
+    assert (
+        native_think_control(
+            model="gpt-oss:20b",
+            reasoning_effort="high",
+        )
+        == "high"
+    )
 
 
 def test_local_only_policy_rejects_remote_and_cloud_models(settings: Settings) -> None:
@@ -175,7 +193,7 @@ def test_selected_profile_controls_real_generation_request(
     path, payload = requests[0]
     assert path == "/api/chat"
     assert payload["model"] == "qwen3.5:4b-q4_K_M"
-    assert payload["think"] == "high"
+    assert payload["think"] is True
     assert payload["options"] == {
         "temperature": 0,
         "num_ctx": 16384,
@@ -324,7 +342,7 @@ def test_managed_answer_profile_uses_native_ollama_context_controls(
     assert path == "/api/chat"
     assert payload["model"] == "qwen3.5:4b-q4_K_M"
     assert payload["stream"] is False
-    assert payload["think"] == "high"
+    assert payload["think"] is True
     assert payload["options"] == {
         "temperature": 0,
         "num_ctx": 16384,

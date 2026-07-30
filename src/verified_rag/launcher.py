@@ -77,6 +77,7 @@ def configure_alpha_environment(
     env["VRAG_DATA_DIR"] = str(resolved_data_dir)
     env["VRAG_LOCAL_INFERENCE_ONLY"] = "true"
     env["VRAG_REMOTE_PROCESSING_ENABLED"] = "false"
+    env["VRAG_REQUIRE_SELECTED_GENERATION_PROFILE"] = "true"
     env.setdefault(
         "VRAG_DOCLING_RUNTIME_PROFILE",
         select_alpha_docling_profile(),

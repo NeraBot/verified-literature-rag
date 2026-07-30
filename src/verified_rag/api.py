@@ -46,6 +46,7 @@ from verified_rag.parser_first import (
     ParserGroundedRecoveryService,
 )
 from verified_rag.parser_review import ParserReviewError, ParserReviewService
+from verified_rag.paper_removal import PaperRemovalError, PaperRemovalService
 from verified_rag.pdf_rendering import (
     PdfRenderError,
     render_pdf_page_isolated,
@@ -114,6 +115,26 @@ def _active_pdf(request: Request, paper_id: str):
     return row, path
 
 
+def _require_generation_profile(request: Request) -> None:
+    settings = request.app.state.settings
+    if (
+        settings.require_selected_generation_profile
+        and not request.app.state.generation_provider_override
+        and selected_profile_id(settings) == "custom"
+        and settings.answer_model == "unconfigured"
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "local_model_not_selected",
+                "message": (
+                    "Choose an installed local reasoning profile before asking "
+                    "questions. No answer model is currently selected."
+                ),
+            },
+        )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -125,14 +146,15 @@ def create_app(
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     database = Database(resolved_settings)
-    resolved_grobid_sidecar = grobid_sidecar or GrobidDockerManager(
-        resolved_settings
-    )
+    resolved_grobid_sidecar = grobid_sidecar or GrobidDockerManager(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         database.initialize()
         app.state.settings = resolved_settings
+        app.state.generation_provider_override = (
+            answer_provider is not None or source_summary_provider is not None
+        )
         app.state.database = database
         app.state.uploads = UploadService(database, resolved_settings)
         app.state.lookup = LookupService(database)
@@ -159,11 +181,10 @@ def create_app(
         app.state.goldens = Phase1GoldenHarness(database)
         app.state.feedback = HumanFeedbackService(database)
         app.state.phase2_evaluation = Phase2EvaluationHarness(database)
-        app.state.alpha_readiness = AlphaReadinessService(
-            database, resolved_settings
-        )
+        app.state.alpha_readiness = AlphaReadinessService(database, resolved_settings)
         app.state.local_models = LocalModelManager(resolved_settings)
         app.state.library_reset = LibraryResetService(resolved_settings)
+        app.state.paper_removal = PaperRemovalService(database)
         app.state.dependency_bootstrap = DependencyBootstrapService(
             resolved_settings,
             grobid_sidecar=resolved_grobid_sidecar,
@@ -321,18 +342,14 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/local-models/{profile_id}/select")
-    def select_local_model(
-        request: Request, profile_id: str
-    ) -> dict[str, object]:
+    def select_local_model(request: Request, profile_id: str) -> dict[str, object]:
         try:
             return request.app.state.local_models.select(profile_id)
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     @app.post("/api/local-models/{profile_id}/install")
-    def install_local_model(
-        request: Request, profile_id: str
-    ) -> dict[str, object]:
+    def install_local_model(request: Request, profile_id: str) -> dict[str, object]:
         try:
             return request.app.state.local_models.install(profile_id)
         except ValueError as exc:
@@ -344,9 +361,7 @@ def create_app(
             ) from exc
 
     @app.delete("/api/local-models/{profile_id}")
-    def remove_local_model(
-        request: Request, profile_id: str
-    ) -> dict[str, object]:
+    def remove_local_model(request: Request, profile_id: str) -> dict[str, object]:
         try:
             return request.app.state.local_models.remove(profile_id)
         except ValueError as exc:
@@ -418,7 +433,12 @@ def create_app(
     def library_page(request: Request) -> str:
         with request.app.state.database.connection() as connection:
             rows = connection.execute(
-                "SELECT paper_id, title, doi, status FROM papers ORDER BY created_at DESC"
+                """
+                SELECT paper_id, title, doi, status
+                FROM papers
+                WHERE status <> 'tombstoned'
+                ORDER BY created_at DESC
+                """
             ).fetchall()
         return library_view(
             [dict(row) for row in rows],
@@ -434,6 +454,20 @@ def create_app(
             return request.app.state.library_reset.schedule(confirmation)
         except LibraryResetError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/library/{paper_id}/remove")
+    def remove_paper(
+        request: Request,
+        paper_id: str,
+        confirmation: str = Form(...),
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.paper_removal.remove(
+                paper_id=paper_id,
+                confirmation=confirmation,
+            )
+        except PaperRemovalError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/review", response_class=HTMLResponse, include_in_schema=False)
     def review_page(request: Request) -> str:
@@ -832,11 +866,15 @@ def create_app(
             ).fetchone()
             if run is None:
                 raise HTTPException(status_code=404, detail="Run not found")
-            if run["status"] not in {
-                "cancelled",
-                "paused",
-                "recovery_required",
-            } or not run["current_step"]:
+            if (
+                run["status"]
+                not in {
+                    "cancelled",
+                    "paused",
+                    "recovery_required",
+                }
+                or not run["current_step"]
+            ):
                 raise HTTPException(
                     status_code=409,
                     detail=(
@@ -881,9 +919,7 @@ def create_app(
         status: str = Query(default="pending"),
         limit: int = Query(default=200, ge=1, le=1000),
     ) -> dict[str, object]:
-        items = request.app.state.parser_review.list_items(
-            status=status, limit=limit
-        )
+        items = request.app.state.parser_review.list_items(status=status, limit=limit)
         return {"items": items, "count": len(items)}
 
     @app.get("/api/parser-review/summary")
@@ -905,9 +941,7 @@ def create_app(
             "policy_version": "review-region-batch-v1",
             "batches": batches,
             "count": len(batches),
-            "item_count": sum(
-                int(batch["item_count"]) for batch in batches
-            ),
+            "item_count": sum(int(batch["item_count"]) for batch in batches),
         }
 
     @app.post("/api/parser-review/{review_item_id}/decision")
@@ -1048,7 +1082,10 @@ def create_app(
                         status_code=409,
                         detail="Only a failed I1 parse can be retried.",
                     )
-                if run["lease_owner"] is not None or run["lease_expires_at"] is not None:
+                if (
+                    run["lease_owner"] is not None
+                    or run["lease_expires_at"] is not None
+                ):
                     raise HTTPException(
                         status_code=409,
                         detail="The failed parse still has an active worker lease.",
@@ -1086,7 +1123,9 @@ def create_app(
                     (
                         new_id("event"),
                         run_id,
-                        json.dumps({"step": "I1_parse", "reason": "manual_parse_retry"}),
+                        json.dumps(
+                            {"step": "I1_parse", "reason": "manual_parse_retry"}
+                        ),
                         now,
                     ),
                 )
@@ -1193,13 +1232,11 @@ def create_app(
         }
 
     @app.post("/api/runs/{run_id}/recover-parser-grounded", status_code=201)
-    def recover_parser_grounded(
-        request: Request, run_id: str
-    ) -> dict[str, object]:
+    def recover_parser_grounded(request: Request, run_id: str) -> dict[str, object]:
         try:
-            return ParserGroundedRecoveryService(
-                request.app.state.database
-            ).recover(run_id)
+            return ParserGroundedRecoveryService(request.app.state.database).recover(
+                run_id
+            )
         except ParserGroundedRecoveryError as exc:
             message = str(exc)
             status_code = 404 if message == "Source run not found" else 409
@@ -1220,9 +1257,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Active evidence not found")
 
     @app.get("/api/source-regions/{source_region_id}/image")
-    def source_region_image(
-        request: Request, source_region_id: str
-    ) -> Response:
+    def source_region_image(request: Request, source_region_id: str) -> Response:
         try:
             image = render_source_region_isolated(
                 request.app.state.database,
@@ -1260,6 +1295,7 @@ def create_app(
 
     @app.post("/api/ask")
     def ask(request: Request, payload: AskRequest) -> dict[str, object]:
+        _require_generation_profile(request)
         try:
             return request.app.state.ask.ask(
                 paper=payload.paper,
@@ -1270,6 +1306,7 @@ def create_app(
 
     @app.post("/api/ask/corpus")
     def ask_corpus(request: Request, payload: CorpusAskRequest) -> dict[str, object]:
+        _require_generation_profile(request)
         started = time.monotonic()
         coverage = request.app.state.coverage.check(payload.question)
         result = request.app.state.ask.ask_corpus(
@@ -1329,8 +1366,8 @@ def create_app(
     def query_detail(request: Request, query_run_id: str) -> dict[str, object]:
         try:
             detail = request.app.state.ask.query_detail(query_run_id)
-            detail["answer_review_history"] = (
-                request.app.state.answer_review.history(query_run_id)
+            detail["answer_review_history"] = request.app.state.answer_review.history(
+                query_run_id
             )
             return detail
         except KeyError:
@@ -1344,9 +1381,7 @@ def create_app(
             raise HTTPException(status_code=404, detail="Query run not found")
 
     @app.get("/api/query-runs/{query_run_id}/review-history")
-    def answer_review_history(
-        request: Request, query_run_id: str
-    ) -> dict[str, object]:
+    def answer_review_history(request: Request, query_run_id: str) -> dict[str, object]:
         try:
             return request.app.state.answer_review.history(query_run_id)
         except KeyError:
@@ -1366,9 +1401,7 @@ def create_app(
         except KeyError:
             raise HTTPException(status_code=404, detail="Query run not found")
 
-    @app.post(
-        "/api/query-runs/{query_run_id}/claims/{answer_claim_key}/feedback"
-    )
+    @app.post("/api/query-runs/{query_run_id}/claims/{answer_claim_key}/feedback")
     def submit_answer_claim_feedback(
         request: Request,
         query_run_id: str,

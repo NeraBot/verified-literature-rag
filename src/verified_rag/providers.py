@@ -169,6 +169,18 @@ def uses_native_ollama(
     )
 
 
+def native_think_control(
+    *,
+    model: str,
+    reasoning_effort: str,
+) -> bool | str:
+    """Map profile reasoning intent to the model family's Ollama contract."""
+
+    if model.casefold().startswith("gpt-oss"):
+        return reasoning_effort
+    return reasoning_effort != "none"
+
+
 def structured_chat_completion(
     *,
     settings: Settings,
@@ -199,6 +211,10 @@ def structured_chat_completion(
         wire_schema = ollama_wire_schema(response_schema)
         controls: dict[str, object] = {
             "reasoning_effort": profile.reasoning_effort,
+            "native_think": native_think_control(
+                model=endpoint.model,
+                reasoning_effort=profile.reasoning_effort,
+            ),
             "context_tokens": context_tokens,
             "max_output_tokens": max_output_tokens,
             "wire_schema_sha256": hashlib.sha256(
@@ -224,7 +240,10 @@ def structured_chat_completion(
                         "num_ctx": context_tokens,
                         "num_predict": max_output_tokens,
                     },
-                    "think": profile.reasoning_effort,
+                    "think": native_think_control(
+                        model=endpoint.model,
+                        reasoning_effort=profile.reasoning_effort,
+                    ),
                 },
             )
             response.raise_for_status()

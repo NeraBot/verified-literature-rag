@@ -23,7 +23,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 21}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 22}
     assert retrieval_health.status_code == 200
     assert retrieval_health.json()["configured"] is False
     assert retrieval_health.json()["last_evaluation"] is None
@@ -106,9 +106,7 @@ def test_setup_rejects_starting_an_unavailable_grobid_runtime(
         def stop(self, *, timeout_seconds: float = 10.0) -> None:
             del timeout_seconds
 
-    isolated = settings.model_copy(
-        update={"grobid_url": "http://127.0.0.1:9"}
-    )
+    isolated = settings.model_copy(update={"grobid_url": "http://127.0.0.1:9"})
     with TestClient(
         create_app(isolated, grobid_sidecar=MissingGrobid())  # type: ignore[arg-type]
     ) as client:
@@ -154,6 +152,97 @@ def test_library_reset_requires_exact_confirmation_and_is_scheduled(
     assert accepted.json()["restart_required"] is True
     assert scheduled_page.status_code == 200
     assert "Library reset scheduled" in scheduled_page.text
+
+
+def test_per_paper_removal_hides_paper_and_exact_reupload_restores_it(
+    settings: Settings,
+) -> None:
+    payload = make_pdf(marker="remove and restore")
+    with TestClient(create_app(settings)) as client:
+        uploaded = client.post(
+            "/api/uploads",
+            files={"file": ("paper.pdf", payload, "application/pdf")},
+            data={"title": "Removable paper"},
+        )
+        paper_id = uploaded.json()["paper_id"]
+        original_run_id = uploaded.json()["run_id"]
+        with client.app.state.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE pipeline_runs
+                SET status = 'active', updated_at = current_timestamp
+                WHERE run_id = ?
+                """,
+                (original_run_id,),
+            )
+            connection.execute(
+                """
+                UPDATE papers
+                SET status = 'active', active_run_id = ?
+                WHERE paper_id = ?
+                """,
+                (original_run_id, paper_id),
+            )
+
+        rejected = client.post(
+            f"/api/library/{paper_id}/remove",
+            data={"confirmation": "remove"},
+        )
+        removed = client.post(
+            f"/api/library/{paper_id}/remove",
+            data={"confirmation": "REMOVE PAPER"},
+        )
+        library = client.get("/library")
+        restored = client.post(
+            "/api/uploads",
+            files={"file": ("same-paper.pdf", payload, "application/pdf")},
+            data={"title": "Restored paper"},
+        )
+
+        with client.app.state.database.connection() as connection:
+            paper = connection.execute(
+                "SELECT status, tombstoned_at FROM papers WHERE paper_id = ?",
+                (paper_id,),
+            ).fetchone()
+            refresh = connection.execute(
+                """
+                SELECT reason, status
+                FROM retrieval_refresh_queue
+                ORDER BY created_at DESC
+                LIMIT 1
+                """
+            ).fetchone()
+
+    assert rejected.status_code == 409
+    assert "REMOVE PAPER" in rejected.json()["detail"]
+    assert removed.status_code == 200
+    assert removed.json()["status"] == "removed"
+    assert "Removable paper" not in library.text
+    assert restored.status_code == 201
+    assert restored.json()["paper_id"] == paper_id
+    assert restored.json()["run_id"] != original_run_id
+    assert tuple(paper) == ("pending", None)
+    assert tuple(refresh) == ("paper_removed", "completed")
+
+
+def test_ask_requires_a_selected_generation_profile(settings: Settings) -> None:
+    strict = settings.model_copy(update={"require_selected_generation_profile": True})
+    with TestClient(create_app(strict)) as client:
+        ask_page = client.get("/ask")
+        single = client.post(
+            "/api/ask",
+            json={"paper": "p-missing", "question": "What is the method?"},
+        )
+        corpus = client.post(
+            "/api/ask/corpus",
+            json={"question": "How do the papers differ?"},
+        )
+
+    assert "deterministic evidence views" in ask_page.text
+    assert single.status_code == 409
+    assert single.json()["detail"]["code"] == "local_model_not_selected"
+    assert corpus.status_code == 409
+    assert corpus.json()["detail"]["code"] == "local_model_not_selected"
 
 
 def test_upload_endpoint_returns_existing_identity_for_exact_duplicate(

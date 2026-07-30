@@ -1,0 +1,121 @@
+{
+  "benchmark": "contextual-atomic-ledger-reasoning-selection-v1",
+  "date": "2026-07-31",
+  "ollama_version": "0.32.5",
+  "policy": {
+    "preferred_seconds": 60,
+    "hard_cutoff_seconds": 120,
+    "selection_rule": "highest supported reasoning mode that completes and passes Pydantic plus deterministic atomic-ledger validation",
+    "off_device_request_count": 0
+  },
+  "reasoning_contract": {
+    "qwen3_5": [
+      false,
+      true
+    ],
+    "named_low_medium_high": "not supported by Qwen 3.5; documented for GPT-OSS"
+  },
+  "standard_16g_qwen3_5_9b": {
+    "model": "qwen3.5:9b-q4_K_M",
+    "results": [
+      {
+        "think": false,
+        "format": "full_json_schema",
+        "result": "failed",
+        "seconds": 0.939,
+        "reason": "Ollama failed to initialize the schema grammar"
+      },
+      {
+        "think": false,
+        "format": "json",
+        "result": "failed",
+        "seconds": 120.379,
+        "reason": "hard timeout"
+      },
+      {
+        "think": false,
+        "format": "unconstrained_json_prompt",
+        "result": "failed",
+        "seconds": 120.383,
+        "reason": "hard timeout"
+      },
+      {
+        "think": true,
+        "format": "full_json_schema",
+        "result": "failed",
+        "seconds": 120.369,
+        "reason": "hard timeout"
+      },
+      {
+        "think": true,
+        "format": "json",
+        "result": "failed",
+        "seconds": 120.398,
+        "reason": "hard timeout"
+      }
+    ],
+    "control": {
+      "think": false,
+      "prompt": "Reply only with OK.",
+      "result": "passed",
+      "seconds": 34.145
+    }
+  },
+  "portable_8g_qwen3_5_4b": {
+    "model": "qwen3.5:4b-q4_K_M",
+    "results": [
+      {
+        "think": false,
+        "format": "unconstrained_json_prompt",
+        "result": "failed",
+        "seconds": 5.549,
+        "reason": "fast prose used non-verbatim ellipses and an incorrect evidence ID"
+      },
+      {
+        "think": false,
+        "format": "json",
+        "result": "failed",
+        "seconds": 9.956,
+        "reason": "wrong response schema and non-verbatim support"
+      },
+      {
+        "think": false,
+        "format": "full_json_schema",
+        "result": "failed",
+        "seconds": 0.987,
+        "reason": "Ollama failed to initialize the schema grammar"
+      },
+      {
+        "think": true,
+        "format": "full_json_schema",
+        "combined_reasoning_output_tokens": 1024,
+        "result": "failed",
+        "seconds": 23.385,
+        "reason": "length limit with no final content"
+      },
+      {
+        "think": true,
+        "format": "full_json_schema",
+        "combined_reasoning_output_tokens": 4096,
+        "result": "failed",
+        "seconds": 64.242,
+        "reason": "length limit with no final content"
+      },
+      {
+        "think": true,
+        "format": "full_json_schema",
+        "context_tokens": 8192,
+        "combined_reasoning_output_tokens": 6144,
+        "result": "failed",
+        "seconds": 102.61,
+        "reason": "length limit with no final content"
+      }
+    ]
+  },
+  "selection": {
+    "qualified_reasoning_mode": null,
+    "alpha_behavior": "deterministic citation-bound excerpt fallback",
+    "contextual_model_certified": false,
+    "recommendation": "Do not claim contextual generation for alpha with the installed Qwen artifacts. Qualify a different local model before enabling the contextual call."
+  }
+}

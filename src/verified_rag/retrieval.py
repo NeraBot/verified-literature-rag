@@ -24,10 +24,11 @@ from verified_rag.providers import (
     normalize_ollama_optional_strings,
     structured_chat_completion,
 )
+from verified_rag.query_transformation import DeterministicQueryTransformer
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 RRF_K = 60
-CORPUS_RETRIEVAL_POLICY_VERSION = "corpus-hybrid-rrf-v2"
+CORPUS_RETRIEVAL_POLICY_VERSION = "corpus-hybrid-rrf-v3"
 CORPUS_COVERAGE_POLICY_VERSION = "corpus-coverage-manifest-v1"
 COVERAGE_MODEL_TOTAL_BUDGET_SECONDS = 40.0
 FACTUAL_RECORD_KINDS = {
@@ -145,6 +146,15 @@ class DeterministicRelevanceProvider:
         candidates: list[dict[str, object]],
     ) -> list[dict[str, object]]:
         question_tokens = _tokens(question) - RELEVANCE_STOPWORDS
+        corpus_scope_question = bool(
+            re.search(
+                r"\b(?:these|the|all)\s+papers?\b"
+                r"|\bacross\b.{0,80}\bpapers?\b"
+                r"|\bpapers?\b.{0,80}\b(?:differ|difference|differences|compare)\b"
+                r"|\b(?:compare|comparison|contrast)\b.{0,80}\bpapers?\b",
+                question.casefold(),
+            )
+        )
         decisions: list[dict[str, object]] = []
         for candidate in candidates:
             title_tokens = _tokens(str(candidate.get("title") or ""))
@@ -152,16 +162,27 @@ class DeterministicRelevanceProvider:
             factual_evidence_count = 0
             for item in candidate.get("evidence", []):
                 evidence_tokens.update(_tokens(str(item.get("text") or "")))
-                if bool(item.get("factual", True)):
+                factual = (
+                    bool(item["factual"])
+                    if "factual" in item
+                    else item.get("evidence_role") == "factual"
+                )
+                if factual:
                     factual_evidence_count += 1
             title_overlap = question_tokens & title_tokens
             evidence_overlap = question_tokens & evidence_tokens
             relevant = bool(
                 factual_evidence_count
-                and (title_overlap or evidence_overlap)
+                and (corpus_scope_question or title_overlap or evidence_overlap)
             )
-            if title_overlap:
+            if corpus_scope_question and factual_evidence_count:
                 confidence: Literal["low", "medium", "high"] = "high"
+                reason = (
+                    "The question explicitly scopes the active papers, and this "
+                    "candidate has retrieved factual source evidence."
+                )
+            elif title_overlap:
+                confidence = "high"
                 reason = (
                     "The question names terms in the paper title and factual "
                     "source evidence was retrieved."
@@ -360,9 +381,7 @@ class OpenAICompatibleRelevanceProvider:
                 ],
                 response_schema=schema,
                 schema_name="paper_relevance_decisions",
-                max_output_tokens=role_max_output_tokens(
-                    bounded_settings, "coverage"
-                ),
+                max_output_tokens=role_max_output_tokens(bounded_settings, "coverage"),
                 transport=self._transport,
                 timeout_seconds=bounded_settings.llm_timeout_seconds,
             )
@@ -377,9 +396,7 @@ class OpenAICompatibleRelevanceProvider:
             ) from exc
         try:
             content = envelope["choices"][0]["message"]["content"]
-            if content is None or (
-                isinstance(content, str) and not content.strip()
-            ):
+            if content is None or (isinstance(content, str) and not content.strip()):
                 raise CoverageCheckInvalidResponse(
                     "Coverage model returned no final payload "
                     f"(finish_reason={envelope['choices'][0].get('finish_reason')}, "
@@ -499,21 +516,15 @@ class CorpusIndexBuilder:
             chunk_vectors = vectors[: len(chunks)]
             summary_vectors = vectors[len(chunks) : len(chunks) + len(summaries)]
             source_start = len(chunks) + len(summaries)
-            source_vectors = vectors[
-                source_start : source_start + len(source_records)
-            ]
+            source_vectors = vectors[source_start : source_start + len(source_records)]
             evidence_vectors = vectors[source_start + len(source_records) :]
             for item, vector in zip(chunks, chunk_vectors, strict=True):
                 item["vector"] = vector
             for item, vector in zip(summaries, summary_vectors, strict=True):
                 item["vector"] = vector
-            for item, vector in zip(
-                source_records, source_vectors, strict=True
-            ):
+            for item, vector in zip(source_records, source_vectors, strict=True):
                 item["vector"] = vector
-            for item, vector in zip(
-                evidence_records, evidence_vectors, strict=True
-            ):
+            for item, vector in zip(evidence_records, evidence_vectors, strict=True):
                 item["vector"] = vector
 
             db = lancedb.connect(str(absolute_uri))
@@ -522,16 +533,12 @@ class CorpusIndexBuilder:
                 "summaries", data=summaries, mode="overwrite"
             )
             source_table = (
-                db.create_table(
-                    "sources", data=source_records, mode="overwrite"
-                )
+                db.create_table("sources", data=source_records, mode="overwrite")
                 if source_records
                 else None
             )
             evidence_table = (
-                db.create_table(
-                    "evidence", data=evidence_records, mode="overwrite"
-                )
+                db.create_table("evidence", data=evidence_records, mode="overwrite")
                 if evidence_records
                 else None
             )
@@ -580,7 +587,7 @@ class CorpusIndexBuilder:
                 connection.execute(
                     "UPDATE corpus_index_generations SET status = 'abandoned' WHERE status = 'active'"
                 )
-                connection.execute(
+                activated = connection.execute(
                     """
                     UPDATE corpus_index_generations
                     SET status = 'active', embedding_dimension = ?, manifest_json = ?,
@@ -588,7 +595,11 @@ class CorpusIndexBuilder:
                     WHERE corpus_index_generation_id = ? AND status = 'staged'
                     """,
                     (dimension, canonical_json(manifest), activated_at, generation_id),
-                )
+                ).rowcount
+                if activated != 1:
+                    raise CorpusIndexError(
+                        "The staged corpus index was invalidated before activation"
+                    )
                 connection.execute(
                     """
                     UPDATE retrieval_refresh_queue
@@ -781,6 +792,7 @@ class CorpusRetrievalService:
         self.database = database
         self.settings = settings
         self.embeddings = embeddings
+        self.query_transformer = DeterministicQueryTransformer()
 
     def search(self, question: str, *, limit: int = 10) -> dict[str, object]:
         query = question.strip()
@@ -803,46 +815,77 @@ class CorpusRetrievalService:
         db = lancedb.connect(
             str(self.settings.data_dir.resolve() / generation["index_uri"])
         )
-        vector = self.embeddings.embed([query])[0]
         channel_limit = max(limit * 4, 20)
-        channels: dict[str, list[dict[str, object]]] = {
-            "chunk_lexical": self._lance_search(
-                db.open_table("chunks"), query, "fts", active_runs, channel_limit
-            ),
-            "chunk_dense": self._lance_search(
-                db.open_table("chunks"), vector, "vector", active_runs, channel_limit
-            ),
-            "summary_lexical": self._lance_search(
-                db.open_table("summaries"), query, "fts", active_runs, channel_limit
-            ),
-            "summary_dense": self._lance_search(
-                db.open_table("summaries"), vector, "vector", active_runs, channel_limit
-            ),
-            "structured_claim": self._structured_claim_search(query, channel_limit),
-        }
+        transformations = self.query_transformer.transform(query)
+        query_forms = [
+            ("original", query),
+            *[
+                (transformation.transformation_id, transformation.query)
+                for transformation in transformations
+            ],
+        ]
+        vectors = self.embeddings.embed([text for _query_id, text in query_forms])
+        chunk_table = db.open_table("chunks")
+        summary_table = db.open_table("summaries")
         try:
             source_table = db.open_table("sources")
         except (KeyError, ValueError):
             source_table = None
-        if source_table is not None:
-            channels["source_lexical"] = self._lance_search(
-                source_table, query, "fts", active_runs, channel_limit
-            )
-            channels["source_dense"] = self._lance_search(
-                source_table, vector, "vector", active_runs, channel_limit
-            )
         try:
             evidence_table = db.open_table("evidence")
         except (KeyError, ValueError):
             evidence_table = None
-        if evidence_table is not None:
-            channels["verified_evidence_lexical"] = self._lance_search(
-                evidence_table, query, "fts", active_runs, channel_limit
+        channels: dict[str, list[dict[str, object]]] = {}
+        for (query_id, query_text), vector in zip(query_forms, vectors, strict=True):
+            prefix = "" if query_id == "original" else f"{query_id}::"
+            channels[f"{prefix}chunk_lexical"] = self._lance_search(
+                chunk_table, query_text, "fts", active_runs, channel_limit
             )
-            channels["verified_evidence_dense"] = self._lance_search(
-                evidence_table, vector, "vector", active_runs, channel_limit
+            channels[f"{prefix}chunk_dense"] = self._lance_search(
+                chunk_table, vector, "vector", active_runs, channel_limit
             )
+            channels[f"{prefix}summary_lexical"] = self._lance_search(
+                summary_table, query_text, "fts", active_runs, channel_limit
+            )
+            channels[f"{prefix}summary_dense"] = self._lance_search(
+                summary_table, vector, "vector", active_runs, channel_limit
+            )
+            channels[f"{prefix}structured_claim"] = self._structured_claim_search(
+                query_text, channel_limit
+            )
+            if source_table is not None:
+                channels[f"{prefix}source_lexical"] = self._lance_search(
+                    source_table, query_text, "fts", active_runs, channel_limit
+                )
+                channels[f"{prefix}source_dense"] = self._lance_search(
+                    source_table, vector, "vector", active_runs, channel_limit
+                )
+            if evidence_table is not None:
+                channels[f"{prefix}verified_evidence_lexical"] = self._lance_search(
+                    evidence_table, query_text, "fts", active_runs, channel_limit
+                )
+                channels[f"{prefix}verified_evidence_dense"] = self._lance_search(
+                    evidence_table, vector, "vector", active_runs, channel_limit
+                )
         candidates = self._fuse_by_paper(channels, limit)
+        transformation_manifests = [
+            transformation.as_manifest() for transformation in transformations
+        ]
+        query_form_nominations = {
+            query_id: sorted(
+                {
+                    str(item["paper_id"])
+                    for channel, items in channels.items()
+                    if (
+                        query_id == "original"
+                        and "::" not in channel
+                        or channel.startswith(f"{query_id}::")
+                    )
+                    for item in items
+                }
+            )
+            for query_id, _query_text in query_forms
+        }
         retrieval_manifest = _manifest_with_hash(
             {
                 "format": "verified-rag-retrieval-manifest-v1",
@@ -853,6 +896,14 @@ class CorpusRetrievalService:
                 ).hexdigest(),
                 "embedding_model": generation["embedding_model"],
                 "question_sha256": hashlib.sha256(query.encode("utf-8")).hexdigest(),
+                "query_transformation": {
+                    "policy_version": self.query_transformer.policy_version,
+                    "original_question_preserved": True,
+                    "max_transformations": 3,
+                    "transformations": transformation_manifests,
+                    "paper_nominations_by_query": query_form_nominations,
+                    "off_device_request_count": 0,
+                },
                 "requested_limit": limit,
                 "channel_limit": channel_limit,
                 "rrf_k": RRF_K,
@@ -890,6 +941,14 @@ class CorpusRetrievalService:
             "active_corpus_papers": active_paper_count,
             "generation_current": True,
             "channels": {name: len(items) for name, items in channels.items()},
+            "query_transformation": {
+                "policy_version": self.query_transformer.policy_version,
+                "original_question": query,
+                "transformations": transformation_manifests,
+                "paper_nominations_by_query": query_form_nominations,
+                "original_question_preserved_for_synthesis": True,
+                "off_device_request_count": 0,
+            },
             "candidates": candidates,
             "retrieval_manifest": retrieval_manifest,
         }

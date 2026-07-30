@@ -93,24 +93,16 @@ class Settings(BaseSettings):
         ge=1024 * 1024,
         le=256 * 1024 * 1024,
     )
-    grobid_docker_startup_seconds: float = Field(
-        default=180.0, gt=0, le=600
-    )
-    grobid_docker_pull_seconds: float = Field(
-        default=1800.0, gt=30, le=7200
-    )
-    grobid_docker_memory_mb: int = Field(
-        default=8192, ge=4096, le=32768
-    )
+    grobid_docker_startup_seconds: float = Field(default=180.0, gt=0, le=600)
+    grobid_docker_pull_seconds: float = Field(default=1800.0, gt=30, le=7200)
+    grobid_docker_memory_mb: int = Field(default=8192, ge=4096, le=32768)
     grobid_docker_cpus: float = Field(default=2.0, gt=0, le=64)
     parser_max_output_bytes: int = Field(default=128 * 1024 * 1024, ge=1024 * 1024)
     docling_enabled: bool = False
     docling_timeout_seconds: float = Field(default=600.0, gt=0, le=7260)
     docling_document_timeout_seconds: float = Field(default=540.0, gt=0, le=7200)
     docling_memory_mb: int = Field(default=8192, ge=1024, le=32768)
-    docling_max_output_bytes: int = Field(
-        default=256 * 1024 * 1024, ge=1024 * 1024
-    )
+    docling_max_output_bytes: int = Field(default=256 * 1024 * 1024, ge=1024 * 1024)
     docling_short_document_full_scan_pages: int = Field(default=6, ge=0, le=50)
     docling_neighbor_pages: int = Field(default=1, ge=0, le=2)
     docling_max_routed_pages: int = Field(default=100, ge=1, le=1000)
@@ -125,6 +117,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     remote_processing_enabled: bool = False
     local_inference_only: bool = True
+    require_selected_generation_profile: bool = False
     local_model_profile: str = "custom"
     extraction_provider_location: ProviderLocation = "local"
     verification_provider_location: ProviderLocation = "local"
@@ -167,9 +160,7 @@ class Settings(BaseSettings):
 
     @model_validator(mode="before")
     @classmethod
-    def apply_locked_docling_runtime_profile(
-        cls, values: object
-    ) -> object:
+    def apply_locked_docling_runtime_profile(cls, values: object) -> object:
         if not isinstance(values, dict):
             return values
         profile = values.get("docling_runtime_profile", "custom")
@@ -194,7 +185,10 @@ class Settings(BaseSettings):
             raise ValueError(
                 "worker_lease_seconds must exceed grobid_timeout_seconds by more than 15 seconds"
             )
-        if self.docling_enabled and self.worker_lease_seconds <= self.docling_timeout_seconds + 15:
+        if (
+            self.docling_enabled
+            and self.worker_lease_seconds <= self.docling_timeout_seconds + 15
+        ):
             raise ValueError(
                 "worker_lease_seconds must exceed docling_timeout_seconds by more than 15 seconds when Docling is enabled"
             )

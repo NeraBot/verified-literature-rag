@@ -412,9 +412,9 @@ def ask_view(papers: list[dict[str, object]]) -> str:
         if(!response.ok)throw new Error(data.detail?.message||data.detail||'Answer failed');
         const citations=(data.answer_claims||[]).map(item=>`<div class="claim"><p>${{escapeHtml(item.statement)}}</p>${{item.citations.map(c=>`<details class="inline-evidence" data-span-id="${{escapeHtml(c.span_id)}}"><summary>Show evidence</summary><div class="inline-evidence-content" role="status"><p class="muted">Open this section to load the exact source quote.</p></div></details>`).join('')}}</div>`).join('');
         const suggestions=(data.suggested_questions||[]).map(question=>`<button type="button" class="secondary answer-suggestion">${{escapeHtml(question)}}</button>`).join('');
-        const reviewStatus=data.automatic_review?.status||data.reviewer_status||'not run',sourceSummary=data.trust_label==='citation_bound_source_summary',badgeText=data.abstained?'safe abstention':sourceSummary?'citation-bound source summary':data.verified?'ledger-reviewed answer':reviewStatus==='blocked'?'blocked answer':'answer needs review',badgeClass=(data.verified||sourceSummary)?'ok':'warn';
+        const reviewStatus=data.automatic_review?.status||data.reviewer_status||'not run',contextualSummary=data.trust_label==='contextual_atomic_ledger_summary',sourceSummary=contextualSummary||data.trust_label==='citation_bound_source_summary',badgeText=data.abstained?'safe abstention':contextualSummary?'contextual ledger summary':sourceSummary?'citation-bound source summary':data.verified?'ledger-reviewed answer':reviewStatus==='blocked'?'blocked answer':'answer needs review',badgeClass=(data.verified||sourceSummary)?'ok':'warn';
         panel.innerHTML=`<span class="badge ${{badgeClass}}">${{escapeHtml(badgeText)}}</span><h2>Answer</h2><p>${{escapeHtml(data.answer_text||'')}}</p>${{citations}}${{data.abstained&&suggestions?`<h3>Try asking</h3><div class="status-actions">${{suggestions}}</div>`:''}}<p class="muted">One-paper boundary · ${{escapeHtml(data.query_run_id)}} · reviewer ${{escapeHtml(reviewStatus)}}</p>`;
-        if(corpusMode){{const meta=panel.querySelector('p.muted:last-of-type'),triple=data.retrieval?.triple_synthesis,adjudication=data.retrieval?.synthesis_adjudication;if(meta)meta.textContent=`${{(data.papers||[]).length}} selected papers · ${{triple?.accepted_candidate_count||0}}/3 synthesis candidates accepted · adjudication ${{adjudication?.decision||'not run'}} · reviewer ${{reviewStatus}} · ${{data.query_run_id}}`;}}
+        if(corpusMode){{const meta=panel.querySelector('p.muted:last-of-type'),triple=data.retrieval?.triple_synthesis,adjudication=data.retrieval?.synthesis_adjudication,viewCount=Array.isArray(triple?.views)?triple.views.length:(triple?.accepted_candidate_count||0),adjudicationStatus=adjudication?.decision||adjudication?.status||'not run';if(meta)meta.textContent=`${{(data.papers||[]).length}} selected papers · ${{viewCount}}/3 deterministic evidence views · adjudication ${{adjudicationStatus}} · reviewer ${{reviewStatus}} · ${{data.query_run_id}}`;}}
         panel.querySelectorAll('.answer-suggestion').forEach(button=>button.addEventListener('click',()=>{{form.question.value=button.textContent;form.requestSubmit();}}));
         panel.querySelectorAll('.inline-evidence').forEach(details=>details.addEventListener('toggle',async()=>{{
           if(!details.open||details.dataset.loaded)return;details.dataset.loaded='loading';const content=details.querySelector('.inline-evidence-content');content.innerHTML='<p class="muted">Loading exact evidence…</p>';
@@ -844,15 +844,34 @@ def paper_view(result: dict[str, object]) -> str:
     summary = escape(
         str(extraction.get("navigation_summary") or "No navigation summary")
     )
+    removal = """
+    <section class="card status-panel failure">
+      <p class="eyebrow">Danger zone</p>
+      <h2>Remove this paper</h2>
+      <p>This immediately removes the paper from the library, review surfaces,
+      and all future single- and multi-paper searches. Its audit history is
+      retained for integrity, and the search index is rebuilt without it.
+      Re-uploading the same PDF starts a fresh processing run.</p>
+      <form id="paper-removal-form">
+        <label>Type <strong>REMOVE PAPER</strong> to confirm
+          <input name="confirmation" autocomplete="off" required>
+        </label>
+        <button class="danger-button" type="submit">Remove this paper</button>
+      </form>
+      <p id="paper-removal-result" class="muted" role="status" aria-live="polite"></p>
+    </section>
+    """
     body = f"""
     <p><a class="back-button" href="/library">← Back to library</a></p>
     <h1>{escape(str(paper["title"]))}</h1><p class='muted'>{escape(", ".join(paper["authors"]))}</p>
-    <div class='card'><span class='badge warn'>Not evidence</span><h2>Navigation summary</h2><p>{summary}</p></div>{sections}
+    <div class='card'><span class='badge warn'>Not evidence</span><h2>Navigation summary</h2><p>{summary}</p></div>{sections}{removal}
     <script>
     const paperScrollKey='paper-scroll-position:{paper_id}';
     if('scrollRestoration' in history)history.scrollRestoration='manual';
     function restorePaperScroll(){{const saved=sessionStorage.getItem(paperScrollKey);if(saved!==null)requestAnimationFrame(()=>window.scrollTo(0,Number(saved)));}}
     document.querySelectorAll('.evidence-link').forEach(link=>link.addEventListener('click',()=>sessionStorage.setItem(paperScrollKey,String(window.scrollY))));
+    const removalForm=document.querySelector('#paper-removal-form'),removalResult=document.querySelector('#paper-removal-result');
+    removalForm.addEventListener('submit',async event=>{{event.preventDefault();const button=removalForm.querySelector('button'),data=new FormData(removalForm);button.disabled=true;removalResult.className='muted';removalResult.textContent='Removing paper…';try{{const response=await fetch('/api/library/{paper_id}/remove',{{method:'POST',body:data}}),payload=await response.json();if(!response.ok)throw new Error(payload.detail||'Paper could not be removed.');window.location.assign('/library');}}catch(error){{removalResult.className='error';removalResult.textContent=error.message;button.disabled=false;}}}});
     window.addEventListener('pageshow',restorePaperScroll);restorePaperScroll();
     </script>
     """

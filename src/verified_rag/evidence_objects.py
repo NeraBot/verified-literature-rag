@@ -188,9 +188,7 @@ class EvidenceObjectService:
                         else None
                     ),
                     page_end=(
-                        int(row["page_end"])
-                        if row["page_end"] is not None
-                        else None
+                        int(row["page_end"]) if row["page_end"] is not None else None
                     ),
                     bbox=self._json(row["bbox_json"], []),
                 )
@@ -522,11 +520,49 @@ class EvidenceObjectService:
         question_lower = question.casefold()
         excluded = self._excluded_intents(question_lower)
         question_tokens = self._tokens(question) - excluded - QUERY_STOPWORDS
+        formula_question = "formula" not in excluded and any(
+            term in question_lower
+            for term in (
+                "formula",
+                "formulas",
+                "equation",
+                "equations",
+                "objective",
+                "objectives",
+            )
+        )
+        table_question = any(term in question_lower for term in ("table", "tables"))
         by_paper: dict[str, list[tuple[float, dict[str, object]]]] = {
             paper_id: [] for paper_id in paper_ids
         }
         for row in rows:
             item = self._public_object(row)
+            kind = str(item.get("object_kind") or "").casefold()
+            formula_like_prose = False
+            # Parser notes without a page anchor are overwhelmingly bibliography
+            # entries. They remain reviewable source objects, but must not answer
+            # ordinary research questions ahead of page-grounded content.
+            if kind in {"reference", "bibliography"} or (
+                kind == "note" and item.get("page_start") is None
+            ):
+                continue
+            if formula_question and kind != "formula":
+                # A formula can remain embedded in an accepted prose object
+                # when the parser's separate formula candidate was routed to
+                # review. Keep the accepted, page-grounded source available,
+                # but require visible mathematical structure.
+                formula_like_prose = bool(
+                    re.search(
+                        r"(?:=|\u2208|\u2264|\u2265|"
+                        r"\b(?:log|softmax|argmin|argmax|max|min)\s*\()",
+                        str(item.get("display_text") or ""),
+                        flags=re.IGNORECASE,
+                    )
+                )
+                if not formula_like_prose:
+                    continue
+            if table_question and kind != "table":
+                continue
             text_tokens = self._tokens(str(item["display_text"]))
             # Paper titles are prepended to every indexed evidence object. A
             # title match therefore identifies the paper boundary, not the
@@ -535,16 +571,20 @@ class EvidenceObjectService:
                 str(item.get("title") or "")
             )
             overlap = len(content_question_tokens & text_tokens)
-            overview_question = not content_question_tokens
-            method_question = any(
-                word in question_lower
-                for word in ("method", "approach", "procedure", "how")
-            ) and "method" not in excluded
+            overview_question = (
+                not content_question_tokens
+                or self._is_corpus_overview_question(question_lower)
+            )
+            method_question = (
+                self._is_method_question(question_lower) and "method" not in excluded
+            )
             intent_score = self._intent_score(
                 item,
                 question_lower,
                 excluded=excluded,
             )
+            if formula_question and formula_like_prose:
+                intent_score = max(intent_score, 10.0)
             if overview_question and not excluded:
                 intent_score = max(intent_score, 1.0)
             # Centrality may break ties after a real lexical or intent match;
@@ -603,8 +643,7 @@ class EvidenceObjectService:
                 (*evidence_object_ids, *paper_ids),
             ).fetchall()
         by_id = {
-            str(row["evidence_object_id"]): self._public_object(row)
-            for row in rows
+            str(row["evidence_object_id"]): self._public_object(row) for row in rows
         }
         return [
             by_id[evidence_id]
@@ -621,6 +660,16 @@ class EvidenceObjectService:
     ) -> float:
         text = str(item.get("display_text") or "").casefold()
         kind = str(item.get("object_kind") or "").casefold()
+        payload = item.get("canonical_payload")
+        section = ""
+        if isinstance(payload, dict):
+            section = str(payload.get("section") or "")
+            structure = payload.get("structure")
+            if not section and isinstance(structure, dict):
+                path = structure.get("section_path")
+                if isinstance(path, list):
+                    section = " ".join(str(value) for value in path)
+        section = section.casefold()
         blocked = excluded or set()
         profiles = (
             (
@@ -642,8 +691,15 @@ class EvidenceObjectService:
                 ),
             ),
             (
-                ("limitation", "limitations", "weakness", "caveat"),
-                ("limitation", "limited", "however", "future work", "caveat"),
+                ("limitation", "limitations", "weakness", "caveat", "threat"),
+                (
+                    "limitation",
+                    "limited",
+                    "however",
+                    "future work",
+                    "caveat",
+                    "threat to validity",
+                ),
             ),
             (
                 ("result", "results", "finding", "findings", "performance"),
@@ -651,23 +707,88 @@ class EvidenceObjectService:
             ),
             (
                 ("dataset", "data", "corpus", "sample"),
-                ("dataset", "data", "corpus", "sample", "training set"),
+                (
+                    "dataset",
+                    "data set",
+                    "data sets",
+                    "data",
+                    "corpus",
+                    "sample",
+                    "training set",
+                ),
             ),
             (
-                ("method", "approach", "procedure", "algorithm", "how"),
-                ("method", "approach", "procedure", "algorithm", "we propose"),
+                ("method", "approach", "procedure", "algorithm"),
+                (
+                    "method",
+                    "approach",
+                    "procedure",
+                    "algorithm",
+                    "framework",
+                    "technique",
+                    "we introduce",
+                    "we propose",
+                    "we present",
+                    "we advocate",
+                    "our aim",
+                ),
             ),
         )
         if "formula" not in blocked and any(
-            word in question for word in ("formula", "equation", "objective")
+            word in question
+            for word in (
+                "formula",
+                "formulas",
+                "equation",
+                "equations",
+                "objective",
+                "objectives",
+            )
         ):
             return 20.0 if kind == "formula" else 0.0
+        if any(word in question for word in ("table", "tables")):
+            return 20.0 if kind == "table" else 0.0
+        if "abstract" in question:
+            return 20.0 if "abstract" in section else 0.0
         for question_terms, source_terms in profiles:
             if set(question_terms) & blocked:
                 continue
             if any(term in question for term in question_terms):
-                return 5.0 if any(term in text for term in source_terms) else 0.0
+                if not any(term in text for term in source_terms):
+                    return 0.0
+                if "dataset" in question_terms and re.search(
+                    r"\b(?:data\s+sets?|datasets?)\s+we\s+"
+                    r"(?:used|use|employed)\b",
+                    text,
+                ):
+                    return 9.0
+                return 5.0
         return 0.0
+
+    @staticmethod
+    def _is_method_question(question: str) -> bool:
+        if any(
+            term in question
+            for term in ("method", "approach", "procedure", "algorithm")
+        ):
+            return True
+        return bool(
+            re.search(
+                r"\bhow\b.{0,80}\b(?:work|works|operate|operates|function|functions)\b",
+                question,
+            )
+        )
+
+    @staticmethod
+    def _is_corpus_overview_question(question: str) -> bool:
+        return bool(
+            re.search(
+                r"\b(?:compare|comparison|contrast)\b.{0,80}\bpapers?\b"
+                r"|\bpapers?\b.{0,80}\b(?:differ|difference|differences|compare)\b"
+                r"|\bacross\b.{0,80}\bpapers?\b",
+                question,
+            )
+        )
 
     @staticmethod
     def _excluded_intents(question: str) -> set[str]:
@@ -675,9 +796,16 @@ class EvidenceObjectService:
         aliases = {
             "method": ("method", "approach", "procedure", "algorithm"),
             "result": ("result", "results", "finding", "findings"),
-            "limitation": ("limitation", "limitations", "weakness"),
+            "limitation": ("limitation", "limitations", "weakness", "threat"),
             "dataset": ("dataset", "data", "corpus", "sample"),
-            "formula": ("formula", "equation", "objective"),
+            "formula": (
+                "formula",
+                "formulas",
+                "equation",
+                "equations",
+                "objective",
+                "objectives",
+            ),
         }
         for canonical, terms in aliases.items():
             for term in terms:
@@ -1118,9 +1246,7 @@ class EvidenceObjectService:
         )
 
     @staticmethod
-    def _review_matches(
-        candidate: EvidenceCandidate, review: sqlite3.Row
-    ) -> bool:
+    def _review_matches(candidate: EvidenceCandidate, review: sqlite3.Row) -> bool:
         if (
             candidate.source_region_id is not None
             and review["source_region_id"] == candidate.source_region_id
@@ -1147,15 +1273,15 @@ class EvidenceObjectService:
         return False
 
     @staticmethod
-    def _parse_id(
-        connection: sqlite3.Connection, extraction_id: str
-    ) -> str:
+    def _parse_id(connection: sqlite3.Connection, extraction_id: str) -> str:
         row = connection.execute(
             "SELECT parse_id FROM extractions WHERE extraction_id = ?",
             (extraction_id,),
         ).fetchone()
         if row is None:
-            raise EvidenceFidelityFailure("Evidence objects require a staged extraction.")
+            raise EvidenceFidelityFailure(
+                "Evidence objects require a staged extraction."
+            )
         return str(row["parse_id"])
 
     @staticmethod
@@ -1183,9 +1309,7 @@ class EvidenceObjectService:
                 "markdown",
             )
             parts = [
-                cls._payload_text(payload[key])
-                for key in preferred
-                if key in payload
+                cls._payload_text(payload[key]) for key in preferred if key in payload
             ]
             text = " ".join(part for part in parts if part)
             return text or canonical_json(payload)
@@ -1202,9 +1326,7 @@ class EvidenceObjectService:
     @staticmethod
     def _public_object(row: sqlite3.Row) -> dict[str, object]:
         item = dict(row)
-        item["canonical_payload"] = json.loads(
-            item.pop("canonical_payload_json")
-        )
+        item["canonical_payload"] = json.loads(item.pop("canonical_payload_json"))
         item["bbox"] = json.loads(item.pop("bbox_json"))
         return item
 

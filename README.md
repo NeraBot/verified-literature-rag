@@ -117,15 +117,19 @@ CPU/GPU canonical parity. Strict scoring is never weakened: â€œusable ingestionâ
 means either strictly correct or safely quarantined for review.
 
 The default single- and multi-paper query paths retrieve accepted source
-objects and return citation-bound source excerpts directly when they answer the
-question. These paths add no interpretive words, make no model request, and
-normally complete well inside the 60-second target. Multi-paper answers keep
-each statement attributed to its paper and report differences without
-resolving them. A custom provider may be enabled explicitly as a bounded
-compressor, but invalid, unavailable, or over-budget generation fails safely
-to the same attributed excerpts. Every factual statement must cite accepted
-evidence, and questions unsupported by accepted objects abstain. The legacy
-multi-candidate semantic-claim path remains available only for explicit legacy
+objects and construct three deterministic evidence views: direct relevance,
+coverage/diversity, and qualifications/conflicts. One bounded local
+high-reasoning request turns those views into concise contextual atomic claims.
+Each claim remains attributed to one paper and must carry a verbatim supporting
+quote from every cited accepted evidence object. A deterministic ledger rejects
+changed numbers, unsupported interpretation, lost qualifications, changed
+negation or direction, cross-paper claim merging, and non-verbatim support.
+Invalid, unavailable, or over-budget generation fails safely to attributed
+source excerpts. Models that have not passed the 120-second contextual ledger
+gate skip generation and use those excerpts immediately. Every factual
+statement must cite accepted evidence, and
+questions unsupported by accepted objects abstain. The legacy multi-candidate
+semantic-claim path remains available only for explicit legacy
 semantic-enrichment records.
 
 Phase 2 has begun with a versioned embedded LanceDB corpus index. The first
@@ -178,11 +182,11 @@ artifact digests.
 P2.7 originally added sequential direct, skeptical, and coverage-focused
 synthesis plus a fourth local adjudication request for semantic-claim ledgers.
 P2.7A supersedes that architecture for parser-grounded papers: accepted source
-objects are retrieved directly, and both single- and multi-paper answers
-default to deterministic, extractive, citation-bound construction. Optional
-custom compression remains bounded and guarded. Managed local calls still use
-Ollama's native loopback contract; custom providers retain the
-OpenAI-compatible contract.
+objects are retrieved directly and three deterministic evidence views feed one
+bounded contextualization request. The resulting atomic claims must pass the
+deterministic supporting-quote ledger; exact attributed excerpts remain the
+fail-safe path. Managed local calls still use Ollama's native loopback contract;
+custom providers retain the OpenAI-compatible contract.
 Parser feature development is paused at development-validated M4.5 until the
 checksum-disjoint human-gold set is adjudicated. Phase 2 now proceeds through a
 deterministic multi-paper evidence ledger, schema-constrained synthesis, and an

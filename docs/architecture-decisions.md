@@ -1098,3 +1098,33 @@ that this could make a newly installed build appear to ship with an old paper.
 A restart-bound reset avoids deleting an open database or racing an ingestion
 worker, while exact typed confirmation prevents an ordinary navigation mistake
 from destroying a research library.
+
+## ADR-048 — Contextual answers use one model call behind an atomic evidence ledger
+
+**Decision:** Accepted parser-grounded evidence is arranged into three
+deterministic views before generation: direct relevance, coverage/diversity,
+and qualification/conflict. One bounded local high-reasoning request may turn
+those views into a concise contextual answer. The model does not create or
+adjudicate evidence.
+
+Every generated sentence is persisted as one atomic claim attributed to one
+paper. Every citation includes an exact contiguous supporting quote from its
+accepted evidence object. Before rendering or persistence, deterministic guards
+reject citations outside the ledger, cross-paper support, changed numbers,
+unsupported interpretation, altered negation or result direction, removed
+qualifications, non-verbatim support, duplicate claims, and insufficient source
+anchoring. Rejected, unavailable, or over-budget generation falls back to exact
+paper-attributed excerpts and is labelled as fallback rather than contextual
+synthesis.
+
+The request uses dynamic 4–8K context, at most 2,048 combined reasoning and
+output tokens, high
+reasoning, and the existing query-time boundary. SQLite schema version 22 stores
+the contextual/extractive mode and supporting quote so the rendered answer can
+always be reconstructed from its atomic ledger.
+
+**Why:** Exact excerpts are trustworthy but often make poor answers. Free-form
+multi-agent synthesis would improve prose at excessive latency and weaken the
+support boundary. Deterministic views plus one contextualizer preserve a useful
+summary while keeping evidence selection, claim acceptance, attribution, and
+fallback behavior auditable and local.

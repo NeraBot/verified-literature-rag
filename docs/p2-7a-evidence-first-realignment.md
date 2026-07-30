@@ -306,6 +306,23 @@ design; it is not inferred from the development alpha certification.
 8. Migrate existing active parser-grounded papers and rebuild indexes.
 9. Run the latency, access-equity, recovery, and full regression gates.
 
+## Contextual answer refinement
+
+The query path now derives three deterministic views from accepted evidence:
+direct relevance, coverage/diversity, and qualification/conflict. Exactly one
+bounded high-reasoning local request may contextualize those views. Its output
+is not accepted as free-form prose: every sentence becomes one atomic,
+single-paper ledger claim with an exact supporting quote for every evidence
+citation.
+
+The deterministic ledger rejects evidence outside the accepted set,
+cross-paper claim merging, duplicate citations or claims, non-verbatim support,
+new numeric values, unsupported interpretation, changed negation or result
+direction, removed qualifications, and claims that are not lexically anchored
+to their support. Rejected, unavailable, or over-budget model output falls back
+to exact paper-attributed excerpts. This changes presentation quality without
+expanding the scientific-inference boundary.
+
 ## Deferred work
 
 - scientific validity assessment;

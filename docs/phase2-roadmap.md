@@ -320,11 +320,13 @@ Implemented checkpoint:
   deterministic fidelity/review routing before I6 activation;
 - accepted objects feed lexical and dense source channels; needs-review and
   quarantined objects cannot support answers;
-- single-paper queries construct exact, citation-bound source answers without
-  a model call when the accepted objects answer directly;
-- multi-paper answers default to deterministic, paper-attributed, extractive
-  construction with the same citation and source guards; an explicitly
-  supplied custom compressor remains bounded and fails safely to excerpts; and
+- single- and multi-paper queries construct direct-relevance,
+  coverage/diversity, and qualification/conflict evidence views
+  deterministically;
+- one bounded high-reasoning local request contextualizes those views into
+  paper-attributed atomic claims, while a deterministic ledger requires exact
+  supporting quotes and preserves numbers, qualifications, negation, and
+  direction; invalid or over-budget output fails safely to excerpts; and
 - API, query detail, evidence inspection, and review decisions expose the new
   source-fidelity states without rewriting legacy claims.
 

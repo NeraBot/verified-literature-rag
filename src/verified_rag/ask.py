@@ -2518,8 +2518,9 @@ class AskService:
                 """
                 SELECT statement.statement_key, statement.statement_text,
                        statement.paper_id, statement.source_fidelity_status,
+                       statement.summary_mode,
                        citation.evidence_object_id, object.page_start,
-                       object.object_kind
+                       object.object_kind, citation.supporting_quote
                 FROM source_summary_statements statement
                 JOIN source_summary_citations citation
                   ON citation.query_run_id = statement.query_run_id
@@ -2578,6 +2579,8 @@ class AskService:
                     "statement": row["statement_text"],
                     "paper_id": row["paper_id"],
                     "statement_type": "paper_report",
+                    "summary_mode": row["summary_mode"],
+                    "ledger_status": "atomic_claim_guard_passed",
                     "source_fidelity_status": row["source_fidelity_status"],
                     "citations": [],
                 },
@@ -2589,6 +2592,7 @@ class AskService:
                     "span_id": row["evidence_object_id"],
                     "page_start": row["page_start"],
                     "object_kind": row["object_kind"],
+                    "supporting_quote": row["supporting_quote"],
                     "reviewer_verdict": None,
                 }
             )
