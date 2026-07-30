@@ -956,3 +956,34 @@ incidental excerpts. It also exposed parser review keys that could not match
 UUID-only evidence links. The deterministic path makes latency and selection
 auditable, while the stricter certification ensures component tests cannot
 mask an unusable end-to-end experience.
+
+## ADR-043 — GROBID is a supervised local sidecar, not an in-process bridge
+
+**Decision:** The Windows desktop application preserves GROBID's standalone
+loopback service boundary. A native distribution may be installed as a private
+sidecar containing GROBID 0.9.0, `grobid-home`, its native resources, and a
+private Java 21 runtime. The application discovers, validates, starts,
+health-checks, monitors, logs, and stops that process without exposing Java or
+service management to the researcher.
+
+Managed startup is restricted to loopback. The sidecar manifest must pin the
+full-accuracy contract, Windows platform, parser version and revision,
+fidelity-certification ID, entrypoint, runtime paths, and critical SHA-256
+values. Invalid, incomplete, modified, uncertified, wrong-version, or
+path-escaping payloads are refused. An already-running compatible loopback
+service remains supported and is never terminated by the application; only a
+child process owned by the current launcher is stopped.
+
+The normal application package does not silently install or substitute a
+sidecar. Release packaging accepts an optional pre-staged sidecar only after a
+separate parser-fidelity certification. Installer acquisition, archive
+verification, licensing inventory, and code signing are subsequent release
+engineering gates.
+
+**Why:** GROBID's service boundary provides parser pooling, health/version
+checks, crash isolation, resource controls, and stable Python integration.
+Embedding the Java API through JPype or Py4J would couple the Python
+application, JVM, native `pdfalto`, model resources, and optional
+Python/TensorFlow/JEP stack into one failure domain without improving parser
+fidelity. The sidecar pattern gives users a native one-application experience
+while retaining the exact interface already evaluated by the parser program.

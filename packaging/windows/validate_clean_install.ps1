@@ -93,6 +93,15 @@ try {
     if ($setup.format -ne "verified-rag-dependency-bootstrap-v1") {
         throw "Dependency bootstrap returned an unexpected format"
     }
+    if ($setup.managed_sidecar_supported -ne $true) {
+        throw "Managed GROBID sidecar support is not active"
+    }
+    $grobidDependency = $setup.dependencies |
+        Where-Object { $_.dependency_id -eq "grobid" } |
+        Select-Object -First 1
+    if ($null -eq $grobidDependency) {
+        throw "Dependency bootstrap did not report GROBID"
+    }
 
     $uploadJson = & curl.exe `
         --silent `
@@ -151,6 +160,14 @@ try {
         dependency_bootstrap_format = $setup.format
         dependency_ready = [bool]$setup.ready
         dependency_blockers = @($setup.blockers)
+        managed_grobid_sidecar_supported = (
+            [bool]$setup.managed_sidecar_supported
+        )
+        managed_grobid_sidecar_installed = (
+            [bool]$grobidDependency.managed_installation
+        )
+        managed_grobid_sidecar_running = [bool]$grobidDependency.managed
+        grobid_ownership = $grobidDependency.ownership
         upload_status = $upload.status
         upload_page_count = $upload.page_count
         run_id = $upload.run_id

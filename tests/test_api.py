@@ -62,6 +62,9 @@ def test_first_launch_routes_through_dependencies_then_models(
     assert setup_page.status_code == 200
     assert "Prepare local dependencies" in setup_page.text
     assert "/api/setup/dependencies" in setup_page.text
+    assert "/api/setup/dependencies/${encodeURIComponent(dependency)}/start" in (
+        setup_page.text
+    )
     assert models_page.status_code == 200
     assert "Choose your reasoning engine" in models_page.text
     assert "Use recommended profile" in models_page.text
@@ -73,6 +76,19 @@ def test_first_launch_routes_through_dependencies_then_models(
     assert "/api/health/alpha" in models_page.text
     assert configured_launch.status_code == 307
     assert configured_launch.headers["location"] == "/ask"
+
+
+def test_setup_rejects_starting_a_missing_grobid_sidecar(
+    settings: Settings,
+) -> None:
+    isolated = settings.model_copy(
+        update={"grobid_url": "http://127.0.0.1:9"}
+    )
+    with TestClient(create_app(isolated)) as client:
+        response = client.post("/api/setup/dependencies/grobid/start")
+
+    assert response.status_code == 409
+    assert "certified GROBID sidecar is not installed" in response.json()["detail"]
 
 
 def test_retrieval_preview_requires_an_active_corpus_index(settings: Settings) -> None:

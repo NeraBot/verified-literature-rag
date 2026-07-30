@@ -18,6 +18,7 @@ import uvicorn
 from verified_rag.api import create_app
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
+from verified_rag.grobid_sidecar import GrobidSidecarManager, SidecarError
 
 APP_DIRECTORY_NAME = "VerifiedLiteratureRAG"
 ALPHA_READINESS_FORMAT = "verified-rag-alpha-readiness-v4"
@@ -202,8 +203,6 @@ def run_local_alpha(
     settings = Settings()
     database = Database(settings)
     database.initialize()
-    probes = probe_local_dependencies(settings)
-    _print_preflight(resolved_data_dir, probes)
 
     base_url = f"http://{host}:{port}"
     if _existing_instance(base_url):
@@ -217,6 +216,19 @@ def run_local_alpha(
             file=sys.stderr,
         )
         return 2
+
+    grobid_sidecar = GrobidSidecarManager(settings)
+    try:
+        managed_status = grobid_sidecar.start_if_installed()
+        if managed_status.managed:
+            print(
+                "GROBID: managed sidecar ready "
+                f"({managed_status.version or 'version unavailable'})"
+            )
+    except (FileNotFoundError, TimeoutError, SidecarError) as exc:
+        print(f"GROBID managed sidecar: not ready ({exc})")
+    probes = probe_local_dependencies(settings)
+    _print_preflight(resolved_data_dir, probes)
 
     from verified_rag.runtime import build_worker
 
@@ -246,7 +258,7 @@ def run_local_alpha(
 
     server = uvicorn.Server(
         uvicorn.Config(
-            create_app(settings),
+            create_app(settings, grobid_sidecar=grobid_sidecar),
             host=host,
             port=port,
             log_level="info",
@@ -258,6 +270,7 @@ def run_local_alpha(
     finally:
         stop.set()
         worker_thread.join(timeout=max(poll_seconds, 0.1) + 2.0)
+        grobid_sidecar.stop()
     return 0
 
 

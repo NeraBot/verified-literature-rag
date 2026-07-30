@@ -118,11 +118,24 @@ jobs:
               -Algorithm SHA256 `
               -LiteralPath artifacts/VerifiedLiteratureRAG-win-x64.zip
           ).Hash.ToLowerInvariant()
+          $sidecarManifestPath = (
+            "dist/VerifiedLiteratureRAG/runtime/grobid/" +
+            "sidecar-manifest.json"
+          )
+          $sidecarPresent = Test-Path -LiteralPath $sidecarManifestPath
+          $sidecarCertificationId = $null
+          if ($sidecarPresent) {
+            $sidecarManifest = Get-Content `
+              -Raw `
+              -LiteralPath $sidecarManifestPath |
+              ConvertFrom-Json
+            $sidecarCertificationId = $sidecarManifest.certification_id
+          }
           "$hash  VerifiedLiteratureRAG-win-x64.zip" |
             Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
           @{
             format = "verified-literature-rag-windows-release-v1"
-            version = "0.1.0a1"
+            version = "0.1.0a2"
             git_commit = "${{ github.sha }}"
             platform = "windows-x64"
             local_only = $true
@@ -130,6 +143,10 @@ jobs:
             alpha_certification_id = "er-28321de4-98ef-4e28-958f-859f0cd81e6b"
             alpha_report_sha256 = "5edef059d71a2b8e5370b333f6f268826c20baf3f3ff186ef1872ec91312a892"
             archive_sha256 = $hash
+            managed_grobid_sidecar_present = $sidecarPresent
+            managed_grobid_sidecar_certification_id = (
+              $sidecarCertificationId
+            )
           } |
             ConvertTo-Json |
             Set-Content -LiteralPath artifacts/release-manifest-win-x64.json

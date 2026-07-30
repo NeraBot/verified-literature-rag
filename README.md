@@ -241,8 +241,10 @@ Windows x64 portable folder with `VerifiedLiteratureRAG.exe`; Ollama, GROBID,
 and the selected model remain explicit local dependencies.
 The first-run `/setup` view checks RAM, free storage, loopback-only Ollama, and
 the certified local GROBID service. It can start an already-installed Ollama
-service and links only to official installation guidance. GROBID is not
-automatically replaced with an unvalidated native build.
+service and a fidelity-certified private GROBID sidecar. The sidecar remains a
+separate supervised loopback process with pinned critical checksums, version
+and certification metadata; an external compatible loopback service remains
+supported. GROBID is never replaced with an unvalidated parser build.
 `verified-rag alpha-init` applies current migrations, while
 `verified-rag alpha-readiness` checks provider configuration, active papers,
 accepted evidence, fail-closed parser-review links, the fresh corpus index,
@@ -264,7 +266,9 @@ The same readiness status is available from `GET /api/health/alpha`; the latest
 P2.5 report is available from `GET /api/evaluations/phase2/latest`. See
 [`docs/release-engineering-roadmap.md`](docs/release-engineering-roadmap.md)
 for the release-candidate build, clean-machine matrix, delivery decisions, and
-alpha-operations checklist.
+alpha-operations checklist. The native parser lifecycle and fidelity gates are
+specified in
+[`docs/grobid-windows-sidecar.md`](docs/grobid-windows-sidecar.md).
 [`docs/alpha-readiness-2026-07-28.md`](docs/alpha-readiness-2026-07-28.md).
 Packaging and one-model/all-model/later-model setup are documented in
 [`docs/alpha-package-and-installation.md`](docs/alpha-package-and-installation.md).

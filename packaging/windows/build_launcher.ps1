@@ -1,6 +1,7 @@
 param(
     [string]$OutputDirectory = "dist",
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [string]$GrobidSidecarDirectory = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,6 +10,58 @@ $output = Join-Path $workspace $OutputDirectory
 $work = Join-Path $workspace "tmp\pyinstaller-work"
 $spec = Join-Path $workspace "tmp\pyinstaller-spec"
 $entry = Join-Path $PSScriptRoot "launcher_entry.py"
+$sidecarSource = $null
+
+if (-not [string]::IsNullOrWhiteSpace($GrobidSidecarDirectory)) {
+    $sidecarSource = (
+        Resolve-Path -LiteralPath $GrobidSidecarDirectory
+    ).Path
+    $manifestPath = Join-Path $sidecarSource "sidecar-manifest.json"
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+        throw "The GROBID sidecar manifest is missing: $manifestPath"
+    }
+    $manifest = Get-Content -Raw -LiteralPath $manifestPath |
+        ConvertFrom-Json
+    if (
+        $manifest.format -ne "verified-rag-grobid-sidecar-v1" -or
+        $manifest.version -ne "0.9.0" -or
+        $manifest.revision -ne "0.9.0" -or
+        $manifest.platform -ne "windows-x64" -or
+        $manifest.accuracy_contract -ne (
+            "grobid-0.9.0-full-certified-local-service"
+        ) -or
+        $manifest.certified -ne $true -or
+        [string]::IsNullOrWhiteSpace($manifest.certification_id) -or
+        $null -eq $manifest.critical_sha256
+    ) {
+        throw "The supplied GROBID sidecar is not fidelity-certified."
+    }
+    $sidecarSourcePrefix = $sidecarSource.TrimEnd(
+        [System.IO.Path]::DirectorySeparatorChar
+    ) + [System.IO.Path]::DirectorySeparatorChar
+    foreach ($property in $manifest.critical_sha256.PSObject.Properties) {
+        $relative = [string]$property.Name
+        $expectedHash = ([string]$property.Value).ToLowerInvariant()
+        $artifactPath = [System.IO.Path]::GetFullPath(
+            (Join-Path $sidecarSource $relative)
+        )
+        if (
+            -not $artifactPath.StartsWith(
+                $sidecarSourcePrefix,
+                [System.StringComparison]::OrdinalIgnoreCase
+            ) -or
+            -not (Test-Path -LiteralPath $artifactPath -PathType Leaf)
+        ) {
+            throw "A critical GROBID sidecar artifact is invalid: $relative"
+        }
+        $actualHash = (
+            Get-FileHash -Algorithm SHA256 -LiteralPath $artifactPath
+        ).Hash.ToLowerInvariant()
+        if ($actualHash -ne $expectedHash) {
+            throw "GROBID sidecar checksum mismatch: $relative"
+        }
+    }
+}
 
 & $PythonExecutable -m PyInstaller `
     --noconfirm `
@@ -52,9 +105,19 @@ Copy-Item `
     -Force
 Copy-Item `
     -LiteralPath (
-        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.1.md"
+        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.2.md"
     ) `
     -Destination (
         Join-Path $output "VerifiedLiteratureRAG\RELEASE_NOTES.md"
     ) `
     -Force
+
+if ($null -ne $sidecarSource) {
+    $sidecarDestination = Join-Path (
+        $output
+    ) "VerifiedLiteratureRAG\runtime\grobid"
+    New-Item -ItemType Directory -Path $sidecarDestination -Force |
+        Out-Null
+    Get-ChildItem -LiteralPath $sidecarSource -Force |
+        Copy-Item -Destination $sidecarDestination -Recurse -Force
+}

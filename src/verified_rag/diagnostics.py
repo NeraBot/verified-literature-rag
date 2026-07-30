@@ -34,7 +34,7 @@ ERROR_GUIDES: dict[str, dict[str, object]] = {
         "title": "The PDF parser is unavailable",
         "summary": "The local GROBID service did not respond while parsing the PDF.",
         "steps": [
-            "Confirm the GROBID container is healthy on the configured URL.",
+            "Open Setup and start the certified managed GROBID sidecar, or confirm an external compatible loopback service is healthy.",
             "Retry after the parser responds to /api/isalive.",
         ],
     },

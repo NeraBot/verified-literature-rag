@@ -34,6 +34,7 @@ from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
 from verified_rag.feedback import FeedbackError, HumanFeedbackService
 from verified_rag.goldens import Phase1GoldenHarness
+from verified_rag.grobid_sidecar import GrobidSidecarManager, SidecarError
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
@@ -118,9 +119,13 @@ def create_app(
     embedding_provider: EmbeddingProvider | None = None,
     relevance_provider: RelevanceProvider | None = None,
     source_summary_provider: SourceSummaryProvider | None = None,
+    grobid_sidecar: GrobidSidecarManager | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     database = Database(resolved_settings)
+    resolved_grobid_sidecar = grobid_sidecar or GrobidSidecarManager(
+        resolved_settings
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -156,13 +161,17 @@ def create_app(
         )
         app.state.local_models = LocalModelManager(resolved_settings)
         app.state.dependency_bootstrap = DependencyBootstrapService(
-            resolved_settings
+            resolved_settings,
+            grobid_sidecar=resolved_grobid_sidecar,
         )
-        yield
+        try:
+            yield
+        finally:
+            resolved_grobid_sidecar.stop()
 
     app = FastAPI(
         title="Verified Literature RAG",
-        version="0.1.0a1",
+        version="0.1.0a2",
         lifespan=lifespan,
     )
 
@@ -291,6 +300,13 @@ def create_app(
         try:
             return request.app.state.dependency_bootstrap.start_ollama()
         except (FileNotFoundError, TimeoutError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/setup/dependencies/grobid/start")
+    def start_setup_grobid(request: Request) -> dict[str, object]:
+        try:
+            return request.app.state.dependency_bootstrap.start_grobid()
+        except (FileNotFoundError, TimeoutError, SidecarError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/local-models/{profile_id}/select")

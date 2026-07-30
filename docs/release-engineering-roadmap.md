@@ -1,6 +1,6 @@
 # Release engineering roadmap
 
-Status: **local alpha certified; Windows launcher engineering in progress**
+Status: **local alpha certified; managed sidecar implemented, payload pending**
 
 This milestone turns the certified local-first application into a reproducible,
 installable, and supportable alpha release. It does not weaken the evidence
@@ -9,7 +9,7 @@ validation.
 
 ## Current release baseline
 
-- package version: `0.1.0a1`;
+- package version: `0.1.0a2`;
 - Python requirement: 3.12 or newer;
 - exact v2 alpha certification:
   `er-28321de4-98ef-4e28-958f-859f0cd81e6b`;
@@ -40,10 +40,12 @@ The launcher:
 - opens the loopback application in the default browser; and
 - detects an existing Verified Literature RAG instance before binding the port.
 
-Ollama, GROBID, and model weights remain separate local dependencies. Missing
-dependencies are reported clearly while the application and diagnostics remain
-available. Automatic dependency installation and code signing belong to the
-subsequent installer milestone.
+Ollama and model weights remain separate local dependencies. GROBID may remain
+an existing compatible loopback service or be supplied as a private managed
+sidecar after fidelity certification. Missing dependencies are reported
+clearly while the application and diagnostics remain available. Automatic
+dependency acquisition and code signing belong to the subsequent installer
+milestone.
 
 Docker is not an end-user alpha deployment path. Ollama uses its supported
 native Windows installation. The current certified GROBID service remains an
@@ -78,6 +80,9 @@ Before tagging a candidate:
   service on request, and keep model downloads user-initiated and off-device
   corpus count zero.
 - [x] Add first-run disk-space, RAM, provider, and loopback health checks.
+- [x] Implement a fail-closed managed GROBID sidecar contract with loopback
+  startup, version and health checks, critical checksums, ownership-aware
+  shutdown, bounded logs, and optional release-package staging.
 - [ ] Produce and fidelity-certify a native GROBID 0.9.0 Windows sidecar before
   offering automatic parser installation.
 - [x] Add backup/export guidance before migrations and an uninstall policy

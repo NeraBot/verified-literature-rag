@@ -11,6 +11,10 @@ from typing import TYPE_CHECKING
 
 import httpx
 
+from verified_rag.grobid_sidecar import (
+    SIDECAR_ACCURACY_CONTRACT,
+    GrobidSidecarManager,
+)
 from verified_rag.model_profiles import hardware_snapshot
 
 if TYPE_CHECKING:
@@ -32,6 +36,10 @@ class DependencyStatus:
     action_label: str
     action_url: str
     can_start: bool
+    managed: bool = False
+    managed_installation: bool = False
+    ownership: str = "none"
+    version: str | None = None
 
 
 def find_ollama_executable(
@@ -59,12 +67,17 @@ class DependencyBootstrapService:
         transport: httpx.BaseTransport | None = None,
         ollama_executable: Path | None = None,
         process_launcher: Callable[[Path], object] | None = None,
+        grobid_sidecar: GrobidSidecarManager | None = None,
         wait: Callable[[float], None] = time.sleep,
     ):
         self.settings = settings
         self.transport = transport
         self.ollama_executable = ollama_executable
         self.process_launcher = process_launcher or self._launch_ollama
+        self.grobid_sidecar = grobid_sidecar or GrobidSidecarManager(
+            settings,
+            transport=transport,
+        )
         self.wait = wait
 
     @property
@@ -101,33 +114,21 @@ class DependencyBootstrapService:
 
     def _probe_grobid(self) -> DependencyStatus:
         endpoint = f"{self.settings.grobid_url.rstrip('/')}/api/isalive"
-        version_endpoint = f"{self.settings.grobid_url.rstrip('/')}/api/version"
-        try:
-            with httpx.Client(timeout=2.0, transport=self.transport) as client:
-                response = client.get(endpoint)
-                response.raise_for_status()
-                version_response = client.get(version_endpoint)
-                version = (
-                    version_response.text.strip()
-                    if version_response.status_code == 200
-                    else "version unavailable"
-                )
-        except (httpx.HTTPError, OSError) as exc:
-            reachable = False
-            detail = f"{type(exc).__name__}: {exc}"
-        else:
-            reachable = True
-            detail = f"ready ({version})"
+        sidecar = self.grobid_sidecar.status()
         return DependencyStatus(
             dependency_id="grobid",
             label="GROBID 0.9.0 local service",
             endpoint=endpoint,
-            reachable=reachable,
-            installed=True if reachable else None,
-            detail=detail,
-            action_label="Open native GROBID setup guide",
+            reachable=sidecar.reachable,
+            installed=sidecar.installed or sidecar.reachable,
+            detail=sidecar.detail,
+            action_label="Open certified GROBID sidecar guidance",
             action_url=GROBID_NATIVE_INSTALL_URL,
-            can_start=False,
+            can_start=sidecar.can_start,
+            managed=sidecar.managed,
+            managed_installation=sidecar.installed,
+            ownership=sidecar.ownership,
+            version=sidecar.version,
         )
 
     def status(self) -> dict[str, object]:
@@ -145,7 +146,8 @@ class DependencyBootstrapService:
             "system": hardware_snapshot(self.settings),
             "dependencies": [asdict(item) for item in dependencies],
             "automatic_install": False,
-            "grobid_accuracy_contract": "grobid-0.9.0-certified-local-service",
+            "managed_sidecar_supported": True,
+            "grobid_accuracy_contract": SIDECAR_ACCURACY_CONTRACT,
         }
 
     def start_ollama(self, *, wait_seconds: float = 10.0) -> dict[str, object]:
@@ -167,6 +169,10 @@ class DependencyBootstrapService:
         raise TimeoutError(
             "Ollama was started but its local API did not become ready in time."
         )
+
+    def start_grobid(self) -> dict[str, object]:
+        self.grobid_sidecar.start()
+        return self.status()
 
     @staticmethod
     def _launch_ollama(executable: Path) -> subprocess.Popen[bytes]:

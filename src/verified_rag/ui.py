@@ -25,7 +25,7 @@ def setup_view() -> str:
       <div class="privacy-mark">L</div>
       <div>
         <strong>Local services only</strong>
-        <p class="compact muted">Ollama provides local generation. GROBID provides the parser configuration used by the certified extraction pipeline.</p>
+        <p class="compact muted">Ollama provides local generation. A managed GROBID sidecar provides the isolated parser service used by the certified extraction pipeline.</p>
       </div>
     </section>
 
@@ -42,8 +42,8 @@ def setup_view() -> str:
 
     <section class="card">
       <p class="eyebrow">Accuracy boundary</p>
-      <h2>Why GROBID is not installed automatically</h2>
-      <p class="muted">GROBID 0.9.0 does not provide a one-click native Windows installer equivalent to Ollama. Replacing the certified service with an unvalidated parser build could change extraction quality. This alpha therefore detects an existing local service and links to the official native setup instructions without silently changing the parser.</p>
+      <h2>Managed parser, verified separately</h2>
+      <p class="muted">The application can discover, verify, start, monitor, and stop a private GROBID 0.9.0 Windows sidecar. It accepts only the full accuracy contract with pinned critical checksums and a recorded fidelity certification. Until that sidecar artifact is installed, an existing compatible loopback service remains supported and no substitute parser is selected.</p>
     </section>
 
     <section id="setup-operation" class="card status-panel" role="status" aria-live="polite" hidden>
@@ -65,11 +65,11 @@ def setup_view() -> str:
     function render(data){
       systemSummary.innerHTML=`<div class="summary-item"><span class="muted">System memory</span><strong>${escapeHtml(humanBytes(data.system.total_system_memory_bytes))}</strong></div><div class="summary-item"><span class="muted">Free storage</span><strong>${escapeHtml(humanBytes(data.system.available_disk_bytes))}</strong></div><div class="summary-item"><span class="muted">Boundary</span><strong>${data.local_only?'Local only':'Check configuration'}</strong></div>`;
       dependencyList.innerHTML=data.dependencies.map(item=>`<div class="readiness-item"><span class="readiness-icon ${item.reachable?'ok':'warn'}">${item.reachable?'✓':'!'}</span><span style="flex:1"><strong>${escapeHtml(item.label)}</strong><br><span class="muted">${escapeHtml(item.detail)}</span><div class="status-actions">${item.can_start?`<button type="button" data-start="${escapeHtml(item.dependency_id)}">Start installed ${escapeHtml(item.label)}</button>`:''}${!item.reachable?`<a class="button-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(item.action_url)}">${escapeHtml(item.action_label)}</a>`:''}</div></span></div>`).join('');
-      dependencyList.querySelectorAll('[data-start="ollama"]').forEach(button=>button.addEventListener('click',startOllama));
+      dependencyList.querySelectorAll('[data-start]').forEach(button=>button.addEventListener('click',()=>startDependency(button.dataset.start)));
       if(data.ready)showOperation('Local services are ready','Continue to Local Models to choose or download a reasoning profile.');
     }
     async function load(){refresh.disabled=true;try{render(await requestJson('/api/setup/dependencies'));}catch(error){showOperation('Setup check failed',error.message,true);}finally{refresh.disabled=false;}}
-    async function startOllama(){refresh.disabled=true;showOperation('Starting Ollama','Waiting for the installed local service.');try{render(await requestJson('/api/setup/dependencies/ollama/start',{method:'POST'}));}catch(error){showOperation('Ollama could not be started',error.message,true);}finally{refresh.disabled=false;}}
+    async function startDependency(dependency){refresh.disabled=true;const label=dependency==='grobid'?'managed GROBID sidecar':'Ollama';showOperation(`Starting ${label}`,'Waiting for the local service health and version checks.');try{render(await requestJson(`/api/setup/dependencies/${encodeURIComponent(dependency)}/start`,{method:'POST'}));}catch(error){showOperation(`${label} could not be started`,error.message,true);}finally{refresh.disabled=false;}}
     refresh.addEventListener('click',load);
     load();
     </script>

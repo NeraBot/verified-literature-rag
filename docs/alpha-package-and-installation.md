@@ -1,6 +1,6 @@
 # Alpha package and local model installation
 
-Status: **package validated; Windows launcher candidate added**
+Status: **package validated; managed Windows parser lifecycle added**
 
 Verified Literature RAG ships as one application package. Model weights are
 separate local assets so users do not need three application downloads.
@@ -57,8 +57,10 @@ The release-candidate workflow also builds
 4. checks RAM, free storage, Ollama, and GROBID;
 5. routes missing dependencies to a first-run Setup page;
 6. can start an already-installed native Ollama service;
-7. starts the durable worker and web application; and
-8. opens the local application in the default browser.
+7. can supervise a fidelity-certified private GROBID sidecar while retaining
+   support for an existing compatible loopback service;
+8. starts the durable worker and web application; and
+9. opens the local application in the default browser.
 
 This is an unsigned portable alpha launcher, not a signed installer. It does
 not bundle model weights, Ollama, GROBID, or user data. The signed
@@ -70,9 +72,12 @@ dependency preflight, constrained PDF inspection, PDF page rendering, HTTP
 startup, upload of the real 15-page Adam paper, durable `I1_parse` queue
 creation, run lookup, and cancellation.
 
-The GROBID dependency remains an explicit promotion gate. GROBID 0.9.0
-requires Java 21 and a built native service distribution, and its
-highest-accuracy configuration has additional platform-specific dependencies.
-Until one exact native Windows artifact reproduces the certified parser
-outputs, Setup detects the local service and links to official native
-instructions but does not install or substitute a parser automatically.
+The managed-sidecar runtime contract is implemented, but the distributable
+GROBID payload remains an explicit promotion gate. GROBID 0.9.0 requires Java
+21 and a built native service distribution, and its highest-accuracy
+configuration has additional platform-specific dependencies. The launcher
+will only package a staged sidecar whose manifest pins the full accuracy
+contract, critical SHA-256 values, version/revision, Windows platform and a
+parser-fidelity certification ID. Until one exact native Windows artifact
+reproduces the certified parser outputs, Setup detects an existing local
+service but does not install or substitute a parser automatically.

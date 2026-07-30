@@ -11,6 +11,10 @@ from verified_rag.bootstrap import (
     find_ollama_executable,
 )
 from verified_rag.config import Settings
+from verified_rag.grobid_sidecar import (
+    SIDECAR_ACCURACY_CONTRACT,
+    GrobidSidecarStatus,
+)
 
 
 def test_dependency_status_reports_ready_local_services(tmp_path: Path) -> None:
@@ -29,13 +33,14 @@ def test_dependency_status_reports_ready_local_services(tmp_path: Path) -> None:
     assert status["ready"] is True
     assert status["blockers"] == []
     assert status["automatic_install"] is False
-    assert status["grobid_accuracy_contract"] == (
-        "grobid-0.9.0-certified-local-service"
-    )
+    assert status["grobid_accuracy_contract"] == SIDECAR_ACCURACY_CONTRACT
+    assert status["managed_sidecar_supported"] is True
     assert [item["dependency_id"] for item in status["dependencies"]] == [
         "ollama",
         "grobid",
     ]
+    assert status["dependencies"][1]["ownership"] == "external"
+    assert status["dependencies"][1]["managed_installation"] is False
 
 
 def test_dependency_status_provides_official_manual_actions(tmp_path: Path) -> None:
@@ -103,3 +108,49 @@ def test_find_ollama_checks_per_user_install_location(tmp_path: Path) -> None:
     )
 
     assert found == executable.resolve()
+
+
+def test_installed_grobid_sidecar_can_be_started_from_setup(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(_env_file=None, data_dir=tmp_path / "data")
+    state = {"started": False}
+
+    class Sidecar:
+        def status(self) -> GrobidSidecarStatus:
+            return GrobidSidecarStatus(
+                installed=True,
+                reachable=state["started"],
+                can_start=not state["started"],
+                managed=state["started"],
+                ownership="managed" if state["started"] else "none",
+                version="0.9.0" if state["started"] else None,
+                detail="ready (0.9.0)" if state["started"] else "not ready",
+                root=str(tmp_path / "runtime" / "grobid"),
+                certification_id="sidecar-certification",
+                accuracy_contract=SIDECAR_ACCURACY_CONTRACT,
+            )
+
+        def start(self) -> GrobidSidecarStatus:
+            state["started"] = True
+            return self.status()
+
+    service = DependencyBootstrapService(
+        settings,
+        transport=httpx.MockTransport(
+            lambda request: (
+                httpx.Response(200, json={"models": []})
+                if request.url.port == 11434
+                else httpx.Response(503, text="not ready")
+            )
+        ),
+        grobid_sidecar=Sidecar(),  # type: ignore[arg-type]
+    )
+
+    result = service.start_grobid()
+
+    assert result["ready"] is True
+    grobid = result["dependencies"][1]
+    assert grobid["managed"] is True
+    assert grobid["managed_installation"] is True
+    assert grobid["ownership"] == "managed"

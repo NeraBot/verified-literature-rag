@@ -10,9 +10,10 @@ Start
 3. The first-run Setup page checks RAM, disk space, Ollama, and GROBID.
 4. Install Ollama from the official Windows installer if needed. An installed
    but stopped Ollama service can be started from Setup.
-5. Connect the certified local GROBID 0.9.0 service. The app links to the
-   official native installation guide but does not silently substitute an
-   unvalidated parser build.
+5. Connect the certified local GROBID 0.9.0 service. If this package includes
+   a fidelity-certified private sidecar, the app verifies and manages it
+   automatically. Otherwise Setup retains support for an existing compatible
+   loopback service and does not substitute an unvalidated parser build.
 6. The app opens at http://127.0.0.1:8000 and stores its database under:
    %LOCALAPPDATA%\VerifiedLiteratureRAG\data
 7. Use Local Models in the app to install or select an 8, 16, or 32 GiB
@@ -27,17 +28,18 @@ application hosting. No telemetry or document upload service is included.
 Not bundled
 -----------
 - Ollama
-- GROBID
 - model weights
-- the certified GROBID service
 - user papers and databases
+
+The current package manifest discloses whether a certified GROBID sidecar is
+present. A package without one reports GROBID as a separate local dependency.
 
 Alpha limitations
 -----------------
 - Windows may warn because the executable is not yet code-signed.
 - This portable build does not install or update dependencies automatically.
-- GROBID has no one-click native Windows installer equivalent to Ollama;
-  automatic parser installation remains blocked on exact-artifact validation.
+- A bundled GROBID sidecar is accepted only after exact-artifact parser
+  fidelity validation. Missing or modified sidecars fail closed.
 - Keep backups of important libraries before upgrading between alpha builds.
 - Human relevance and usability evaluation are part of the alpha program.
 

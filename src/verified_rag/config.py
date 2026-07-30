@@ -84,6 +84,15 @@ class Settings(BaseSettings):
     auto_recover_interrupted_runs: bool = True
     grobid_url: str = "http://127.0.0.1:8070"
     grobid_timeout_seconds: float = Field(default=180.0, gt=0)
+    grobid_managed_sidecar_enabled: bool = True
+    grobid_sidecar_dir: Path | None = None
+    grobid_sidecar_startup_seconds: float = Field(default=90.0, gt=0, le=300)
+    grobid_sidecar_memory_mb: int = Field(default=4096, ge=1024, le=8192)
+    grobid_sidecar_log_max_bytes: int = Field(
+        default=10 * 1024 * 1024,
+        ge=1024 * 1024,
+        le=256 * 1024 * 1024,
+    )
     parser_max_output_bytes: int = Field(default=128 * 1024 * 1024, ge=1024 * 1024)
     docling_enabled: bool = False
     docling_timeout_seconds: float = Field(default=600.0, gt=0, le=7260)
