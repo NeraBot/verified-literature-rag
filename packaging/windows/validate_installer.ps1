@@ -9,8 +9,10 @@ param(
 $ErrorActionPreference = "Stop"
 $workspace = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $installerPath = (Resolve-Path -LiteralPath $Installer).Path
+# Keep the isolated root deliberately short. PyTorch ships deeply nested license
+# paths that otherwise exceed Windows' legacy MAX_PATH limit during extraction.
 $validationRoot = Join-Path $env:TEMP (
-    "verified-rag-installer-validation-" + [guid]::NewGuid().ToString("N")
+    "vri-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 )
 $installDirectory = Join-Path $validationRoot "application"
 $innoLog = Join-Path $validationRoot "installer.log"

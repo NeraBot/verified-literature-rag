@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import subprocess
 import sys
 import time
 import webbrowser
@@ -75,7 +76,41 @@ def configure_alpha_environment(
     env["VRAG_DATA_DIR"] = str(resolved_data_dir)
     env["VRAG_LOCAL_INFERENCE_ONLY"] = "true"
     env["VRAG_REMOTE_PROCESSING_ENABLED"] = "false"
+    env.setdefault(
+        "VRAG_DOCLING_RUNTIME_PROFILE",
+        select_alpha_docling_profile(),
+    )
     return resolved_data_dir
+
+
+def select_alpha_docling_profile() -> str:
+    """Select the locked 8 GiB parser contract without silently falling back."""
+
+    try:
+        probe = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=memory.total",
+                "--format=csv,noheader,nounits",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=(
+                subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            ),
+        )
+        memory_values = [
+            int(value.strip())
+            for value in probe.stdout.splitlines()
+            if value.strip().isdigit()
+        ]
+        if memory_values and max(memory_values) >= 8192:
+            return "accelerated-hybrid-8g-v1"
+    except (FileNotFoundError, OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return "portable-cpu-8g-v1"
 
 
 def _ollama_tags_url(settings: Settings) -> str:

@@ -22,25 +22,39 @@ if (-not (Test-Path -LiteralPath $executable)) {
 }
 
 $validationRoot = Join-Path $env:TEMP (
-    "verified-rag-clean-validation-" + [guid]::NewGuid().ToString("N")
+    "vrc-" + [guid]::NewGuid().ToString("N").Substring(0, 8)
 )
 $dataDirectory = Join-Path $validationRoot "data"
 $pdfPath = Join-Path $validationRoot "clean-validation.pdf"
-$pdfGenerator = Join-Path $validationRoot "make_validation_pdf.py"
 New-Item -ItemType Directory -Path $validationRoot | Out-Null
 
-$pythonCommand = @"
-from pathlib import Path
-from pypdf import PdfWriter
-writer = PdfWriter()
-writer.add_blank_page(width=612, height=792)
-writer.add_metadata({'/Subject': 'verified-rag-clean-validation'})
-with Path(r"$pdfPath").open("wb") as output:
-    writer.write(output)
-"@
-$pythonCommand | Set-Content -LiteralPath $pdfGenerator -Encoding UTF8
-& $PythonExecutable $pdfGenerator
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $pdfPath)) {
+# Build a valid one-page PDF without relying on a machine-wide Python package.
+# A clean installer test must depend only on Windows and the installed artifact.
+$pdfEncoding = [System.Text.Encoding]::ASCII
+$pdfBody = "%PDF-1.4`n"
+$pdfOffsets = @()
+$pdfObjects = @(
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R >>",
+    "<< /Length 0 >>`nstream`n`nendstream"
+)
+for ($index = 0; $index -lt $pdfObjects.Count; $index++) {
+    $pdfOffsets += $pdfEncoding.GetByteCount($pdfBody)
+    $objectNumber = $index + 1
+    $pdfBody += "$objectNumber 0 obj`n$($pdfObjects[$index])`nendobj`n"
+}
+$xrefOffset = $pdfEncoding.GetByteCount($pdfBody)
+$pdfBody += "xref`n0 5`n0000000000 65535 f `n"
+foreach ($offset in $pdfOffsets) {
+    $pdfBody += ("{0:D10} 00000 n `n" -f $offset)
+}
+$pdfBody += (
+    "trailer`n<< /Size 5 /Root 1 0 R >>`nstartxref`n" +
+    "$xrefOffset`n%%EOF`n"
+)
+[System.IO.File]::WriteAllBytes($pdfPath, $pdfEncoding.GetBytes($pdfBody))
+if (-not (Test-Path -LiteralPath $pdfPath)) {
     throw "Could not create the clean validation PDF"
 }
 

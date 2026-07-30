@@ -71,21 +71,16 @@ if (-not [string]::IsNullOrWhiteSpace($GrobidSidecarDirectory)) {
     --console `
     --paths (Join-Path $workspace "src") `
     --collect-data verified_rag `
+    --collect-all docling `
+    --collect-all docling_core `
+    --collect-data docling_parse `
     --hidden-import verified_rag.docling_worker `
     --hidden-import verified_rag.pdf_probe `
     --hidden-import verified_rag.pdf_render `
-    --exclude-module docling `
-    --exclude-module docling_core `
-    --exclude-module cv2 `
-    --exclude-module matplotlib `
     --exclude-module openpyxl `
-    --exclude-module scipy `
     --exclude-module sentence_transformers `
     --exclude-module sklearn `
     --exclude-module tensorflow `
-    --exclude-module torch `
-    --exclude-module torchvision `
-    --exclude-module transformers `
     --exclude-module pytest `
     --distpath $output `
     --workpath $work `
@@ -105,7 +100,7 @@ Copy-Item `
     -Force
 Copy-Item `
     -LiteralPath (
-        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.2.md"
+        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.3.md"
     ) `
     -Destination (
         Join-Path $output "VerifiedLiteratureRAG\RELEASE_NOTES.md"

@@ -99,7 +99,7 @@ Build after creating the launcher:
 ./packaging/windows/build_installer.ps1 `
   -LauncherDirectory dist/VerifiedLiteratureRAG `
   -OutputDirectory dist/installer `
-  -Version 0.1.0-alpha.2
+  -Version 0.1.0-alpha.3
 ```
 
 The build requires Inno Setup 6.7.3 and verifies that the result is not
@@ -107,10 +107,31 @@ Authenticode-signed. Validate the exact artifact with:
 
 ```powershell
 ./packaging/windows/validate_installer.ps1 `
-  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe
+  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe
 ```
 
 Local validation installed under a unique current-user temporary directory,
 applied schema 21, exercised upload/cancel/restart/resume, and removed the
 application through its uninstaller. Release hashes are generated anew for
 every exact candidate.
+
+The exact alpha.3 installer validated on 2026-07-30 is
+`VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe` (1,758,006,894
+bytes; SHA-256
+`c19367d6867946af5d6fed1b47af80634926d47a9571976ceb669bd1386bfd6a`).
+Its frozen launcher SHA-256 is
+`b3f2d0b864b3b8626023fd062fd832f7897b1f474b19803b3ed4220caaadd77a`.
+The clean installer run passed current-user installation, schema 21, local-only
+state, Docker Desktop 29.6.2 discovery, the exact pinned GROBID image check,
+PDF upload and durable queue creation, cancellation, restart, resume, and
+uninstall. The clean validator creates its PDF fixture using Windows APIs and
+does not depend on a machine-wide Python installation.
+
+The frozen application also ran an embedded selective-Docling page canary in
+37.62 seconds. A seven-question two-paper matrix used a current hybrid corpus
+index and all three deterministic evidence views. Five supported
+method/results/limitations/formula/experiment questions completed in
+32.65-37.52 seconds with exact cited fallback excerpts after the bounded local
+model failed to return valid adjudication JSON; two unsupported or negatively
+scoped questions abstained in 0.69-0.76 seconds. This is development
+certification evidence, not completed end-user relevance validation.

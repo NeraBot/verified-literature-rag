@@ -22,6 +22,7 @@ from verified_rag.providers import (
     normalize_ollama_optional_strings,
     structured_chat_completion,
 )
+from verified_rag.retrieval import EmbeddingProvider
 from verified_rag.source_summary import (
     EvidenceSummaryService,
     SourceSummaryProvider,
@@ -1354,6 +1355,7 @@ class AskService:
         provider: AnswerProvider | None = None,
         retriever: SinglePaperRetriever | None = None,
         source_summary_provider: SourceSummaryProvider | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
     ):
         self.database = database
         self.settings = settings
@@ -1368,6 +1370,7 @@ class AskService:
             database,
             settings,
             source_summary_provider,
+            embedding_provider,
         )
 
     @staticmethod

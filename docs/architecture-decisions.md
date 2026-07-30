@@ -1040,3 +1040,41 @@ evaluated service boundary and parser components. This is the smallest
 time-bounded alpha compromise that restores full GROBID ingestion without
 changing the parser, accepting a lower-fidelity substitute, or creating a
 Python/JVM bridge.
+
+## ADR-046 — Parser-grounded questions require current hybrid retrieval
+
+**Decision:** A parser-grounded answer is eligible only when the active corpus
+has a current hybrid lexical/dense/vector generation. Activation creates a
+durable index-refresh request, and the desktop worker consumes that queue
+automatically. A missing or stale generation causes abstention rather than a
+direct extractive bypass.
+
+Within the selected paper boundary, accepted evidence objects are ranked by
+question intent. A title match selects the paper but does not make every
+object relevant. Abstract/method centrality is limited to method and overview
+questions; formula, experiment, result, data, and limitation questions retain
+intent-specific ranking. Unsupported content terms must produce no accepted
+evidence and therefore abstain.
+
+Three deterministic evidence views—direct relevance, coverage/diversity, and
+qualification/conflict—are recorded before answer construction. At most one
+bounded, local, high-reasoning source-adjudication request may compress those
+views. Its output must pass the response schema and deterministic citation,
+numeric, operator, qualification, attribution, and no-inference guards.
+Unavailable, over-budget, or invalid model output is visibly rejected and
+falls back to an exact cited source excerpt. The fallback is not labeled as
+successful model adjudication.
+
+Interactive source questions target 60 seconds. The local generation request
+is bounded below that target and the API retains an unconditional 120-second
+hard boundary. Ingestion remains GROBID plus selective Docling; the frozen
+Windows package must pass a Docling helper canary so a fast GROBID-only
+substitution cannot be shipped unnoticed.
+
+**Why:** The alpha.2 package excluded the Docling runtime, left index refresh
+work unconsumed, and allowed a centrality-biased direct-source shortcut.
+Together those defects made ingestion implausibly fast and could repeat the
+method answer for unrelated prompts. Requiring the indexed route, separating
+paper identity from evidence relevance, and making every fallback explicit
+restores the intended high-trust retrieval contract without reintroducing
+semantic re-extraction or scientific inference.

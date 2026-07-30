@@ -1,7 +1,7 @@
 param(
     [string]$LauncherDirectory = "dist\VerifiedLiteratureRAG",
     [string]$OutputDirectory = "dist\installer",
-    [string]$Version = "0.1.0-alpha.2",
+    [string]$Version = "0.1.0-alpha.3",
     [string]$InnoCompiler = ""
 )
 

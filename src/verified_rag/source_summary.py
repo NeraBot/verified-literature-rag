@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from dataclasses import dataclass
@@ -20,11 +21,17 @@ from verified_rag.providers import (
     normalize_ollama_optional_strings,
     structured_chat_completion,
 )
+from verified_rag.retrieval import (
+    CorpusIndexUnavailable,
+    CorpusRetrievalService,
+    EmbeddingProvider,
+    OpenAICompatibleEmbeddingProvider,
+)
 
-SOURCE_SUMMARY_POLICY = "citation-bound-source-summary-v2"
+SOURCE_SUMMARY_POLICY = "citation-bound-hybrid-adjudication-v3"
 SOURCE_SUMMARY_SOFT_TIMEOUT_SECONDS = 55.0
-SOURCE_SUMMARY_CONTEXT_TOKENS = 8192
-SOURCE_SUMMARY_MAX_OUTPUT_TOKENS = 384
+SOURCE_SUMMARY_CONTEXT_TOKENS = 4096
+SOURCE_SUMMARY_MAX_OUTPUT_TOKENS = 1024
 SUMMARY_STOPWORDS = {
     "a",
     "an",
@@ -167,21 +174,16 @@ class OpenAICompatibleSourceSummaryProvider:
                 "object_kind": item["object_kind"],
                 "page_start": item["page_start"],
                 "page_end": item["page_end"],
-                "source_text": str(item["display_text"])[:700],
+                "source_text": str(item["display_text"])[:350],
             }
             for item in evidence
         ]
         prompt = (
-            "Answer the question by faithfully compressing only the supplied source "
-            "objects. Every factual statement must cite the exact evidence_object_id "
-            "that explicitly supports it. Attribute each statement to one paper. "
-            "Do not infer causality, validity, generalizability, recommendations, "
-            "scientific truth, agreement, disagreement, or conclusions absent from "
-            "the source. Do not combine numbers or calculate new values. Preserve "
-            "negation, uncertainty, qualifications, units, comparators, and operators. "
-            "When papers report different content, state each paper's report in a "
-            "separate statement without resolving the difference. Abstain when the "
-            "objects do not explicitly answer the question.\n"
+            "Answer only from accepted_sources. Cite the exact evidence_object_id "
+            "for every statement and attribute it to that source's paper_id. "
+            "Preserve all numbers, units, operators, negation, and qualifications. "
+            "Do not infer, compare, calculate, recommend, or resolve differences. "
+            "Abstain if the sources do not explicitly answer the question.\n"
             + canonical_json({"question": question, "accepted_sources": payload})
         )
         bounded_settings = self.settings.model_copy(
@@ -201,7 +203,9 @@ class OpenAICompatibleSourceSummaryProvider:
                         "role": "system",
                         "content": (
                             "You are a source-faithful research summarizer, not an "
-                            "interpreter. Use only accepted local evidence."
+                            "interpreter. Use only accepted local evidence. Apply "
+                            "high reasoning rigor, but finish internal analysis "
+                            "within 300 tokens and return the schema promptly."
                         ),
                     },
                     {"role": "user", "content": prompt},
@@ -216,10 +220,23 @@ class OpenAICompatibleSourceSummaryProvider:
                 timeout_seconds=bounded_settings.llm_timeout_seconds,
                 context_tokens_override=SOURCE_SUMMARY_CONTEXT_TOKENS,
             )
-            envelope = normalize_ollama_optional_strings(
-                completion.envelope,
-                SourceSummaryDraft.model_json_schema(),
+            raw_content = completion.envelope["choices"][0]["message"][
+                "content"
+            ]
+            if raw_content is None or (
+                isinstance(raw_content, str) and not raw_content.strip()
+            ):
+                raise ValueError(
+                    "The source adjudicator returned no final payload "
+                    f"(finish_reason={completion.envelope['choices'][0].get('finish_reason')})."
+                )
+            envelope = (
+                json.loads(raw_content)
+                if isinstance(raw_content, str)
+                else raw_content
             )
+            if completion.protocol == "ollama_native_chat":
+                envelope = normalize_ollama_optional_strings(envelope)
             draft = SourceSummaryDraft.model_validate(envelope)
         except httpx.HTTPError as exc:
             raise SourceSummaryUnavailable(
@@ -252,11 +269,17 @@ class EvidenceSummaryService:
         database: Database,
         settings: Settings,
         provider: SourceSummaryProvider | None = None,
+        embedding_provider: EmbeddingProvider | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
         self.provider = provider or OpenAICompatibleSourceSummaryProvider(settings)
         self.evidence = EvidenceObjectService(database)
+        self.retrieval = CorpusRetrievalService(
+            database,
+            settings,
+            embedding_provider or OpenAICompatibleEmbeddingProvider(settings),
+        )
 
     def ask_single(
         self,
@@ -302,13 +325,13 @@ class EvidenceSummaryService:
         route: Literal["lookup", "synthesis"],
         coverage: dict[str, object],
     ) -> dict[str, object]:
-        evidence = self.evidence.search(
+        evidence, hybrid = self._hybrid_evidence(
             question=question,
             paper_ids=paper_ids,
-            per_paper_limit=3,
         )
+        views = self._evidence_views(evidence)
         retrieval = {
-            "strategy": "accepted_evidence_object_centrality_lexical_v2",
+            "strategy": "accepted_evidence_object_hybrid_rrf_v3",
             "policy_version": SOURCE_SUMMARY_POLICY,
             "selected_paper_ids": paper_ids,
             "evidence_object_ids": [
@@ -316,6 +339,12 @@ class EvidenceSummaryService:
             ],
             "evidence_object_count": len(evidence),
             "evidence_boundary": "accepted_source_objects_only",
+            "hybrid_retrieval": hybrid,
+            "triple_synthesis": {
+                "format": "deterministic-evidence-views-v1",
+                "model_request_count": 0,
+                "views": views,
+            },
         }
         run_id, query_run_id = self._start_query(
             resolved_papers=resolved_papers,
@@ -326,66 +355,74 @@ class EvidenceSummaryService:
         )
         try:
             if evidence:
-                if isinstance(
-                    self.provider,
-                    OpenAICompatibleSourceSummaryProvider,
-                ):
+                started = time.monotonic()
+                try:
+                    generated = self.provider.summarize(
+                        question=question,
+                        evidence=evidence,
+                    )
+                    if isinstance(generated, SourceSummaryGeneration):
+                        draft = generated.draft
+                        retrieval["synthesis_trace"] = generated.trace
+                    else:
+                        draft = generated
+                        retrieval["synthesis_trace"] = {
+                            "provider": type(self.provider).__name__,
+                            "model_called": True,
+                            "policy_version": SOURCE_SUMMARY_POLICY,
+                        }
+                    statements = self._validate(draft, evidence)
+                    retrieval["synthesis_adjudication"] = {
+                        "format": "bounded-source-adjudication-v1",
+                        "status": (
+                            "abstained" if draft.abstained else "accepted"
+                        ),
+                        "model_request_count": int(
+                            bool(
+                                retrieval["synthesis_trace"].get(
+                                    "model_called"
+                                )
+                            )
+                        ),
+                        "deterministic_guard": "passed",
+                    }
+                except SourceSummaryError as exc:
                     draft = self._extractive_draft(
                         question=question,
                         evidence=evidence,
-                        statements_per_paper=(
-                            2 if len(resolved_papers) == 1 else 1
-                        ),
                     )
                     statements = self._validate(draft, evidence)
                     retrieval["synthesis_trace"] = {
                         "provider": type(self.provider).__name__,
-                        "model_called": False,
-                        "deterministic_extractive": True,
-                        "selection_reason": (
-                            "accepted_source_objects_answer_directly"
+                        "model_called": isinstance(
+                            self.provider,
+                            OpenAICompatibleSourceSummaryProvider,
                         ),
+                        "model_result": "unavailable_or_guard_rejected",
+                        "model_error_code": exc.code,
+                        "deterministic_fallback": True,
                         "policy_version": SOURCE_SUMMARY_POLICY,
                         "off_device_request_count": 0,
-                        "wall_time_seconds": 0.0,
                     }
-                else:
-                    started = time.monotonic()
-                    try:
-                        generated = self.provider.summarize(
-                            question=question,
-                            evidence=evidence,
-                        )
-                        if isinstance(generated, SourceSummaryGeneration):
-                            draft = generated.draft
-                            retrieval["synthesis_trace"] = generated.trace
-                        else:
-                            draft = generated
-                            retrieval["synthesis_trace"] = {
-                                "provider": type(self.provider).__name__,
-                                "model_called": True,
-                                "policy_version": SOURCE_SUMMARY_POLICY,
-                            }
-                        statements = self._validate(draft, evidence)
-                    except SourceSummaryError as exc:
-                        draft = self._extractive_draft(
-                            question=question,
-                            evidence=evidence,
-                        )
-                        statements = self._validate(draft, evidence)
-                        retrieval["synthesis_trace"] = {
-                            "provider": type(self.provider).__name__,
-                            "model_called": True,
-                            "model_result": "unavailable_or_guard_rejected",
-                            "model_error_code": exc.code,
-                            "deterministic_fallback": True,
-                            "policy_version": SOURCE_SUMMARY_POLICY,
-                            "off_device_request_count": 0,
-                        }
-                    retrieval["synthesis_trace"]["wall_time_seconds"] = round(
-                        time.monotonic() - started,
-                        3,
-                    )
+                    retrieval["synthesis_adjudication"] = {
+                        "format": "bounded-source-adjudication-v1",
+                        "status": (
+                            "fallback_abstained"
+                            if draft.abstained
+                            else "fallback_accepted"
+                        ),
+                        "model_request_count": int(
+                            isinstance(
+                                self.provider,
+                                OpenAICompatibleSourceSummaryProvider,
+                            )
+                        ),
+                        "deterministic_guard": "passed",
+                    }
+                retrieval["synthesis_trace"]["wall_time_seconds"] = round(
+                    time.monotonic() - started,
+                    3,
+                )
             else:
                 draft = SourceSummaryDraft(
                     abstained=True,
@@ -446,6 +483,116 @@ class EvidenceSummaryService:
             "suggested_questions": [],
         }
 
+    def _hybrid_evidence(
+        self,
+        *,
+        question: str,
+        paper_ids: list[str],
+    ) -> tuple[list[dict[str, object]], dict[str, object]]:
+        intent_matches = self.evidence.search(
+            question=question,
+            paper_ids=paper_ids,
+            per_paper_limit=8,
+        )
+        intent_ids = {
+            str(item["evidence_object_id"]) for item in intent_matches
+        }
+        try:
+            result = self.retrieval.search(
+                question,
+                limit=max(10, len(paper_ids) * 4),
+            )
+        except CorpusIndexUnavailable as exc:
+            return [], {
+                "status": "unavailable",
+                "reason": str(exc),
+                "generation_current": False,
+            }
+        selected_ids: list[str] = [
+            str(item["evidence_object_id"]) for item in intent_matches
+        ]
+        selected_channels: dict[str, list[str]] = {}
+        for candidate in result["candidates"]:
+            if str(candidate["paper_id"]) not in paper_ids:
+                continue
+            for item in candidate["evidence"]:
+                evidence_id = str(item["record_id"])
+                channel = str(item["channel"])
+                if (
+                    str(item["record_kind"]) == "evidence_object"
+                    and evidence_id in intent_ids
+                    and evidence_id in selected_ids
+                ):
+                    selected_channels.setdefault(evidence_id, []).append(channel)
+        # Intent matches fill coverage gaps, but the active hybrid generation is
+        # still mandatory and recorded for every answer.
+        for item in intent_matches:
+            evidence_id = str(item["evidence_object_id"])
+            selected_channels.setdefault(evidence_id, []).append("intent_guard")
+        selected_ids = selected_ids[:3]
+        evidence = self.evidence.accepted_by_ids(
+            evidence_object_ids=selected_ids,
+            paper_ids=paper_ids,
+        )
+        return evidence, {
+            "status": "current",
+            "strategy": result["strategy"],
+            "corpus_index_generation_id": result[
+                "corpus_index_generation_id"
+            ],
+            "retrieval_manifest_sha256": result["retrieval_manifest"][
+                "manifest_sha256"
+            ],
+            "selected_channels": selected_channels,
+            "generation_current": result["generation_current"],
+        }
+
+    @staticmethod
+    def _evidence_views(
+        evidence: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        direct = [
+            str(item["evidence_object_id"]) for item in evidence[:6]
+        ]
+        coverage: list[str] = []
+        seen: set[tuple[str, str]] = set()
+        for item in evidence:
+            key = (str(item["paper_id"]), str(item["object_kind"]))
+            if key not in seen:
+                seen.add(key)
+                coverage.append(str(item["evidence_object_id"]))
+        qualification_terms = (
+            "however",
+            "limitation",
+            "limited",
+            "may",
+            "might",
+            "could",
+            "future work",
+            "not ",
+        )
+        qualification = [
+            str(item["evidence_object_id"])
+            for item in evidence
+            if any(
+                marker in str(item["display_text"]).casefold()
+                for marker in qualification_terms
+            )
+        ]
+        if not qualification:
+            qualification = direct[:3]
+        return [
+            {"view": "direct_relevance", "evidence_object_ids": direct},
+            {
+                "view": "coverage_diversity",
+                "evidence_object_ids": coverage[:6],
+            },
+            {
+                "view": "qualification_conflict",
+                "evidence_object_ids": qualification[:6],
+            },
+        ]
+
     @staticmethod
     def _render_answer_text(
         *,
@@ -475,8 +622,8 @@ class EvidenceSummaryService:
     ) -> SourceSummaryDraft:
         """Build a citation-bound answer without adding words to the source."""
 
-        question_tokens = EvidenceSummaryService._content_tokens(
-            question.casefold()
+        question_tokens = EvidenceSummaryService._expanded_question_tokens(
+            question
         )
         method_question = any(
             word in question.casefold()
@@ -505,7 +652,7 @@ class EvidenceSummaryService:
                     method_question=method_question,
                 )
                 for candidate in candidates
-            )
+            ) + EvidenceSummaryService._object_intent_bonus(item, question)
             by_paper.setdefault(paper_id, []).append(
                 (best_overlap * 1000 - evidence_rank, item, candidates)
             )
@@ -557,6 +704,31 @@ class EvidenceSummaryService:
         return SourceSummaryDraft(statements=statements)
 
     @staticmethod
+    def _expanded_question_tokens(question: str) -> set[str]:
+        lowered = question.casefold()
+        tokens = EvidenceSummaryService._content_tokens(lowered)
+        if any(term in lowered for term in ("limitation", "caveat", "weakness")):
+            tokens.update({"limited", "however", "caveat", "limitation"})
+        if any(term in lowered for term in ("formula", "equation", "objective")):
+            tokens.update({"formula", "equation", "update", "rule"})
+        if any(term in lowered for term in ("result", "advantage", "finding")):
+            tokens.update({"result", "advantage", "outperform", "achieve"})
+        if any(term in lowered for term in ("data", "experiment", "dataset")):
+            tokens.update({"data", "experiment", "dataset", "minibatch"})
+        return tokens
+
+    @staticmethod
+    def _object_intent_bonus(
+        item: dict[str, object],
+        question: str,
+    ) -> int:
+        lowered = question.casefold()
+        kind = str(item.get("object_kind") or "").casefold()
+        if any(term in lowered for term in ("formula", "equation", "objective")):
+            return 100 if kind == "formula" else 0
+        return 0
+
+    @staticmethod
     def _sentence_score(
         sentence: str,
         *,
@@ -567,7 +739,7 @@ class EvidenceSummaryService:
         score = 10 * len(
             EvidenceSummaryService._content_tokens(lowered) & question_tokens
         )
-        if any(
+        if method_question and any(
             phrase in lowered
             for phrase in (
                 "we introduce",

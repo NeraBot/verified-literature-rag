@@ -41,11 +41,11 @@ UninstallDisplayIcon={app}\{#AppExecutable}
 CloseApplications=force
 RestartApplications=no
 SetupLogging=yes
-VersionInfoVersion=0.1.0.2
+VersionInfoVersion=0.1.0.3
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName + " unsigned alpha installer"}
 VersionInfoProductName={#AppName}
-VersionInfoProductVersion=0.1.0.2
+VersionInfoProductVersion=0.1.0.3
 
 [Files]
 Source: "{#SourceRoot}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

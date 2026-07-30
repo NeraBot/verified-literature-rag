@@ -985,7 +985,7 @@ class CorpusRetrievalService:
                     RRF_K + rank
                 )
                 candidate["channels"].append({"channel": channel, "rank": rank})
-                if len(candidate["evidence"]) < 5:
+                if len(candidate["evidence"]) < 12:
                     verification_status = item.get("verification_status")
                     record_kind = str(item["record_kind"])
                     factual = record_kind in FACTUAL_RECORD_KINDS and (

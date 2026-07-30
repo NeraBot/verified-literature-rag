@@ -93,7 +93,7 @@ jobs:
           cache: pip
 
       - name: Install application and launcher tooling
-        run: python -m pip install --upgrade pip pyinstaller && python -m pip install .
+        run: python -m pip install --upgrade pip pyinstaller && python -m pip install ".[layout-cuda]"
 
       - name: Build launcher
         shell: pwsh
@@ -109,7 +109,7 @@ jobs:
           ./packaging/windows/build_installer.ps1 `
             -LauncherDirectory dist/VerifiedLiteratureRAG `
             -OutputDirectory dist/installer `
-            -Version 0.1.0-alpha.2
+            -Version 0.1.0-alpha.3
 
       - name: Validate clean Windows package
         shell: pwsh
@@ -122,7 +122,7 @@ jobs:
         shell: pwsh
         run: |
           ./packaging/windows/validate_installer.ps1 `
-            -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe `
+            -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe `
             -OutputReport artifacts/clean-windows-installer-validation.json
 
       - name: Archive launcher and record checksum
@@ -140,7 +140,7 @@ jobs:
           "$hash  VerifiedLiteratureRAG-win-x64.zip" |
             Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
           Copy-Item `
-            -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe `
+            -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe `
             -Destination artifacts
           Copy-Item `
             -LiteralPath dist/installer/installer-manifest.json `
@@ -148,11 +148,11 @@ jobs:
           $installerHash = (
             Get-FileHash `
               -Algorithm SHA256 `
-              -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe
+              -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe
           ).Hash.ToLowerInvariant()
           @{
             format = "verified-literature-rag-windows-release-v1"
-            version = "0.1.0a2"
+            version = "0.1.0a3"
             git_commit = "${{ github.sha }}"
             platform = "windows-x64"
             local_only = $true

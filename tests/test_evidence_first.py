@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import hashlib
 import json
+from contextlib import contextmanager
 from io import BytesIO
 
 import pytest
@@ -25,6 +27,7 @@ from verified_rag.parser_review import (
     insert_parser_review_item,
 )
 from verified_rag.parsing import GrobidClient, I1ParseHandler
+from verified_rag.retrieval import CorpusIndexBuilder
 from verified_rag.source_summary import (
     EvidenceSummaryService,
     SourceCitation,
@@ -41,6 +44,102 @@ class UnavailableSourceSummaryProvider:
     def summarize(self, *, question, evidence):
         del question, evidence
         raise SourceSummaryUnavailable("bounded model unavailable")
+
+
+class EvidenceFirstEmbeddingProvider:
+    model_name = "evidence-first-test-embedding-v1"
+
+    def embed(self, texts):
+        vectors = []
+        for text in texts:
+            digest = hashlib.sha256(text.casefold().encode()).digest()
+            vectors.append([byte / 255.0 for byte in digest[:8]])
+        return vectors
+
+
+class StaticEvidenceDatabase:
+    def __init__(self, rows):
+        self.rows = rows
+
+    @contextmanager
+    def connection(self):
+        rows = self.rows
+
+        class Result:
+            def fetchall(self):
+                return rows
+
+        class Connection:
+            def execute(self, *_args, **_kwargs):
+                return Result()
+
+        yield Connection()
+
+
+def _static_evidence_row(
+    *,
+    evidence_object_id,
+    object_kind,
+    display_text,
+    page_start,
+):
+    return {
+        "evidence_object_id": evidence_object_id,
+        "paper_id": "p-adam",
+        "run_id": "r-adam",
+        "object_kind": object_kind,
+        "display_text": display_text,
+        "page_start": page_start,
+        "page_end": page_start,
+        "canonical_payload_json": json.dumps({"section": object_kind}),
+        "bbox_json": "[]",
+        "title": "ADAM",
+        "verification_state": "accepted",
+    }
+
+
+def test_evidence_search_uses_title_as_boundary_not_false_relevance() -> None:
+    service = EvidenceObjectService(
+        StaticEvidenceDatabase(
+            [
+                _static_evidence_row(
+                    evidence_object_id="eo-method",
+                    object_kind="prose",
+                    display_text="ADAM Finally, we discuss AdaMax.",
+                    page_start=1,
+                ),
+                _static_evidence_row(
+                    evidence_object_id="eo-formula",
+                    object_kind="formula",
+                    display_text="ADAM m_t = beta_1 m_(t-1) + (1-beta_1) g_t.",
+                    page_start=2,
+                ),
+                _static_evidence_row(
+                    evidence_object_id="eo-experiment",
+                    object_kind="prose",
+                    display_text="ADAM We evaluate the method on the MNIST dataset.",
+                    page_start=3,
+                ),
+            ]
+        )
+    )
+
+    formula = service.search(
+        question="What update equations or formulas define Adam?",
+        paper_ids=["p-adam"],
+    )
+    experiment = service.search(
+        question="What experiments evaluate Adam?",
+        paper_ids=["p-adam"],
+    )
+    unrelated = service.search(
+        question="Does the Adam paper discuss banana cultivation?",
+        paper_ids=["p-adam"],
+    )
+
+    assert formula[0]["evidence_object_id"] == "eo-formula"
+    assert experiment[0]["evidence_object_id"] == "eo-experiment"
+    assert unrelated == []
 
 
 def test_parser_review_chunk_ordinals_and_metadata_map_fail_closed() -> None:
@@ -118,6 +217,25 @@ def test_extractive_summary_prefers_author_stated_method_over_background() -> No
 
     assert draft.statements[0].statement.startswith("We propose Adam")
     assert draft.statements[0].citations[0].evidence_object_id == "eo-method"
+
+
+def test_negative_prompt_does_not_reactivate_excluded_method_intent() -> None:
+    excluded = EvidenceObjectService._excluded_intents(
+        "Tell me anything but the method."
+    )
+
+    assert "method" in excluded
+    assert (
+        EvidenceObjectService._intent_score(
+            {
+                "object_kind": "prose",
+                "display_text": "We propose a new method.",
+            },
+            "tell me anything but the method",
+            excluded=excluded,
+        )
+        == 0.0
+    )
 
 
 def test_multi_paper_rendered_answer_labels_every_source() -> None:
@@ -214,6 +332,11 @@ def _activate_parser_grounded_paper(database, settings):
     )
     for _ in range(4):
         assert worker.run_once() is not None
+    CorpusIndexBuilder(
+        database,
+        settings,
+        EvidenceFirstEmbeddingProvider(),
+    ).build()
     return registration
 
 
@@ -310,7 +433,12 @@ def test_parser_objects_support_direct_citation_bound_api_summary(
 ) -> None:
     registration = _activate_parser_grounded_paper(database, settings)
 
-    with TestClient(create_app(settings)) as client:
+    with TestClient(
+        create_app(
+            settings,
+            embedding_provider=EvidenceFirstEmbeddingProvider(),
+        )
+    ) as client:
         response = client.post(
             "/api/ask",
             json={
@@ -324,7 +452,9 @@ def test_parser_objects_support_direct_citation_bound_api_summary(
         assert answer["trust_label"] == "citation_bound_source_summary"
         assert answer["reviewer_status"] == "source_fidelity_guard_passed"
         assert answer["abstained"] is False
-        assert answer["retrieval"]["synthesis_trace"]["model_called"] is False
+        assert answer["retrieval"]["synthesis_trace"]["model_called"] is True
+        assert answer["retrieval"]["hybrid_retrieval"]["status"] == "current"
+        assert len(answer["retrieval"]["triple_synthesis"]["views"]) == 3
         citation = answer["answer_claims"][0]["citations"][0]
         assert citation["evidence_object_id"].startswith("eo-")
 
@@ -391,6 +521,7 @@ def test_source_summary_uses_cited_extractive_fallback_when_model_is_unavailable
         create_app(
             settings,
             source_summary_provider=UnavailableSourceSummaryProvider(),
+            embedding_provider=EvidenceFirstEmbeddingProvider(),
         )
     ) as client:
         response = client.post(

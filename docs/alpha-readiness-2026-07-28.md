@@ -126,6 +126,34 @@ accepted. They consist of parser objects whose fidelity cannot be proven
 mechanically; future parser improvements and human review can reduce that
 burden without weakening the current evidence boundary.
 
+## Corrective alpha.3 checkpoint — 2026-07-30
+
+Alpha.3 replaces the withdrawn alpha.2 runtime path. The frozen application
+again contains the locked GROBID plus selective-Docling parser stack, consumes
+the durable corpus-index refresh queue after activation, and refuses
+parser-grounded questions without a current hybrid lexical/dense/vector
+generation. Query construction now preserves three deterministic evidence
+views and makes at most one bounded local high-reasoning adjudication attempt
+before citation and source-fidelity guards.
+
+The packaged selective-Docling page canary completed in 37.62 seconds. A
+two-paper, seven-question frozen query matrix selected distinct accepted
+evidence for method, empirical results, limitations, formulas, and experiment
+data; unsupported and negatively scoped prompts abstained. Supported questions
+completed in 32.65-37.52 seconds and unsupported questions in 0.69-0.76
+seconds, within the 60-second soft target. The installed 16 GiB model exhausted
+its bounded high-reasoning output allowance without valid adjudication JSON,
+so every supported answer was explicitly marked `fallback_accepted` and used
+an exact cited deterministic excerpt. This is a disclosed model-output
+limitation, not a successful learned adjudication claim.
+
+The exact unsigned installer (SHA-256
+`c19367d6867946af5d6fed1b47af80634926d47a9571976ceb669bd1386bfd6a`)
+passed current-user install, schema 21, local-only state, Docker and pinned
+GROBID discovery, PDF upload, durable cancel/restart/resume, and clean
+uninstall. The frozen launcher SHA-256 is
+`b3f2d0b864b3b8626023fd062fd832f7897b1f474b19803b3ed4220caaadd77a`.
+
 ## Remaining boundary
 
 Alpha use is allowed with disclosure. The following remain deliberately

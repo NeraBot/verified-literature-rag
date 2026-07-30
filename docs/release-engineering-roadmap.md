@@ -10,7 +10,7 @@ validation.
 
 ## Current release baseline
 
-- package version: `0.1.0a2`;
+- package version: `0.1.0a3`;
 - Python requirement: 3.12 or newer;
 - exact v2 alpha certification:
   `er-28321de4-98ef-4e28-958f-859f0cd81e6b`;
@@ -19,6 +19,9 @@ validation.
 - exact 8/16/32 GiB local model artifacts installed and certified;
 - one wheel already passed an isolated installation, migration, first-launch,
   ingestion, query, restart, and recovery canary; and
+- the exact alpha.3 unsigned installer passed current-user installation,
+  local-only dependency discovery, upload/cancel/restart/resume, and uninstall
+  on a Docker-ready Windows machine; and
 - normal ingestion is model-free and runtime inference remains loopback-only.
 
 End-user human relevance and usability validation are alpha outcomes.
@@ -139,3 +142,10 @@ local-only state. Its machine-readable report ships beside the ZIP.
 The same job uses pinned Inno Setup 6.7.3 and
 `packaging/windows/validate_installer.ps1`; the generated executable remains
 explicitly unsigned.
+
+The locally recertified alpha.3 installer is 1,758,006,894 bytes with SHA-256
+`c19367d6867946af5d6fed1b47af80634926d47a9571976ceb669bd1386bfd6a`.
+This recertification proves installer and application behavior on a
+Docker-ready Windows machine. It does not close the separate unchecked gate
+for installing Docker Desktop and pulling the pinned GROBID image on a truly
+clean machine.

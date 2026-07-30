@@ -140,6 +140,7 @@ def create_app(
             resolved_settings,
             answer_provider,
             source_summary_provider=source_summary_provider,
+            embedding_provider=embedding_provider,
         )
         app.state.answer_review = AnswerReviewService(database)
         app.state.review = ManualReviewService(database, resolved_settings)
@@ -172,7 +173,7 @@ def create_app(
 
     app = FastAPI(
         title="Verified Literature RAG",
-        version="0.1.0a2",
+        version="0.1.0a3",
         lifespan=lifespan,
     )
 

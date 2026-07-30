@@ -15,6 +15,46 @@ from verified_rag.worker import PermanentStepFailure, RunClaim, StepHandler, Ste
 EVIDENCE_ADMISSION_POLICY = "evidence-object-admission-v1"
 EVIDENCE_FIDELITY_POLICY = "evidence-object-source-fidelity-v1"
 TOKEN_RE = re.compile(r"[a-z0-9]+")
+QUERY_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "anything",
+    "are",
+    "authors",
+    "but",
+    "does",
+    "describe",
+    "discuss",
+    "explain",
+    "for",
+    "from",
+    "give",
+    "in",
+    "is",
+    "it",
+    "me",
+    "mention",
+    "of",
+    "or",
+    "paper",
+    "report",
+    "reported",
+    "reports",
+    "state",
+    "tell",
+    "that",
+    "the",
+    "their",
+    "this",
+    "to",
+    "used",
+    "was",
+    "were",
+    "what",
+    "which",
+    "with",
+}
 
 
 class EvidenceFidelityFailure(PermanentStepFailure):
@@ -479,21 +519,49 @@ class EvidenceObjectService:
                 """,
                 tuple(paper_ids),
             ).fetchall()
-        question_tokens = self._tokens(question)
+        question_lower = question.casefold()
+        excluded = self._excluded_intents(question_lower)
+        question_tokens = self._tokens(question) - excluded - QUERY_STOPWORDS
         by_paper: dict[str, list[tuple[float, dict[str, object]]]] = {
             paper_id: [] for paper_id in paper_ids
         }
         for row in rows:
             item = self._public_object(row)
             text_tokens = self._tokens(str(item["display_text"]))
-            overlap = len(question_tokens & text_tokens)
-            question_lower = question.casefold()
-            score = float(overlap) + self._centrality_score(
+            # Paper titles are prepended to every indexed evidence object. A
+            # title match therefore identifies the paper boundary, not the
+            # relevance of an individual object.
+            content_question_tokens = question_tokens - self._tokens(
+                str(item.get("title") or "")
+            )
+            overlap = len(content_question_tokens & text_tokens)
+            overview_question = not content_question_tokens
+            method_question = any(
+                word in question_lower
+                for word in ("method", "approach", "procedure", "how")
+            ) and "method" not in excluded
+            intent_score = self._intent_score(
                 item,
-                method_question=any(
-                    word in question_lower
-                    for word in ("method", "approach", "procedure", "how")
-                ),
+                question_lower,
+                excluded=excluded,
+            )
+            if overview_question and not excluded:
+                intent_score = max(intent_score, 1.0)
+            # Centrality may break ties after a real lexical or intent match;
+            # it must never override a formula, result, limitation, data, or
+            # experiment-specific question.
+            score = (
+                float(overlap)
+                + intent_score
+                + (
+                    self._centrality_score(
+                        item,
+                        method_question=method_question,
+                    )
+                    if (method_question or overview_question)
+                    and (overlap or intent_score)
+                    else 0.0
+                )
             )
             if score > 0:
                 item["score"] = score
@@ -510,6 +578,117 @@ class EvidenceObjectService:
             )
             selected.extend(item for _, item in ranked[:per_paper_limit])
         return selected
+
+    def accepted_by_ids(
+        self,
+        *,
+        evidence_object_ids: list[str],
+        paper_ids: list[str],
+    ) -> list[dict[str, object]]:
+        if not evidence_object_ids or not paper_ids:
+            return []
+        id_placeholders = ",".join("?" for _ in evidence_object_ids)
+        paper_placeholders = ",".join("?" for _ in paper_ids)
+        with self.database.connection() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT current.*, p.title
+                FROM current_evidence_objects current
+                JOIN papers p ON p.paper_id = current.paper_id
+                WHERE current.verification_state = 'accepted'
+                  AND current.evidence_object_id IN ({id_placeholders})
+                  AND current.paper_id IN ({paper_placeholders})
+                  AND p.status = 'active' AND p.active_run_id = current.run_id
+                """,
+                (*evidence_object_ids, *paper_ids),
+            ).fetchall()
+        by_id = {
+            str(row["evidence_object_id"]): self._public_object(row)
+            for row in rows
+        }
+        return [
+            by_id[evidence_id]
+            for evidence_id in evidence_object_ids
+            if evidence_id in by_id
+        ]
+
+    @staticmethod
+    def _intent_score(
+        item: dict[str, object],
+        question: str,
+        *,
+        excluded: set[str] | None = None,
+    ) -> float:
+        text = str(item.get("display_text") or "").casefold()
+        kind = str(item.get("object_kind") or "").casefold()
+        blocked = excluded or set()
+        profiles = (
+            (
+                (
+                    "experiment",
+                    "experiments",
+                    "evaluate",
+                    "evaluation",
+                    "benchmark",
+                    "baselines",
+                ),
+                (
+                    "experiment",
+                    "evaluation",
+                    "benchmark",
+                    "baseline",
+                    "compare",
+                    "empirical",
+                ),
+            ),
+            (
+                ("limitation", "limitations", "weakness", "caveat"),
+                ("limitation", "limited", "however", "future work", "caveat"),
+            ),
+            (
+                ("result", "results", "finding", "findings", "performance"),
+                ("result", "results", "outperform", "achieve", "improve", "finding"),
+            ),
+            (
+                ("dataset", "data", "corpus", "sample"),
+                ("dataset", "data", "corpus", "sample", "training set"),
+            ),
+            (
+                ("method", "approach", "procedure", "algorithm", "how"),
+                ("method", "approach", "procedure", "algorithm", "we propose"),
+            ),
+        )
+        if "formula" not in blocked and any(
+            word in question for word in ("formula", "equation", "objective")
+        ):
+            return 20.0 if kind == "formula" else 0.0
+        for question_terms, source_terms in profiles:
+            if set(question_terms) & blocked:
+                continue
+            if any(term in question for term in question_terms):
+                return 5.0 if any(term in text for term in source_terms) else 0.0
+        return 0.0
+
+    @staticmethod
+    def _excluded_intents(question: str) -> set[str]:
+        excluded: set[str] = set()
+        aliases = {
+            "method": ("method", "approach", "procedure", "algorithm"),
+            "result": ("result", "results", "finding", "findings"),
+            "limitation": ("limitation", "limitations", "weakness"),
+            "dataset": ("dataset", "data", "corpus", "sample"),
+            "formula": ("formula", "equation", "objective"),
+        }
+        for canonical, terms in aliases.items():
+            for term in terms:
+                if re.search(
+                    rf"\b(?:not|except|excluding)\s+(?:the\s+)?{re.escape(term)}\b"
+                    rf"|\banything\s+but\s+(?:the\s+)?{re.escape(term)}\b",
+                    question,
+                ):
+                    excluded.update(terms)
+                    excluded.add(canonical)
+        return excluded
 
     @staticmethod
     def _centrality_score(

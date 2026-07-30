@@ -51,6 +51,21 @@ def test_launcher_forces_local_only_runtime_boundary(tmp_path: Path) -> None:
     assert environment["VRAG_DATA_DIR"] == str(resolved)
     assert environment["VRAG_LOCAL_INFERENCE_ONLY"] == "true"
     assert environment["VRAG_REMOTE_PROCESSING_ENABLED"] == "false"
+    assert environment["VRAG_DOCLING_RUNTIME_PROFILE"] in {
+        "portable-cpu-8g-v1",
+        "accelerated-hybrid-8g-v1",
+    }
+
+
+def test_launcher_preserves_explicit_docling_profile(tmp_path: Path) -> None:
+    environment = {"VRAG_DOCLING_RUNTIME_PROFILE": "portable-cpu-8g-v1"}
+
+    configure_alpha_environment(environment, data_dir=tmp_path / "alpha-data")
+
+    assert (
+        environment["VRAG_DOCLING_RUNTIME_PROFILE"]
+        == "portable-cpu-8g-v1"
+    )
 
 
 def test_launcher_preflight_checks_ollama_and_grobid(tmp_path: Path) -> None:
