@@ -142,7 +142,7 @@ The Windows launcher job runs
 before archiving. The gate validates the frozen executable, schema migration,
 dependency report, PDF upload, durable cancellation, restart, resume, and
 local-only state. Its machine-readable report ships beside the ZIP.
-The same job uses pinned Inno Setup 6.7.3 and
+The same job uses pinned Inno Setup 6.7.1 and
 `packaging/windows/validate_installer.ps1`; the generated executable remains
 explicitly unsigned.
 
