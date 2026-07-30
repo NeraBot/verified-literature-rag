@@ -210,6 +210,7 @@ docker compose up -d grobid
 verified-rag init-db
 verified-rag serve
 verified-rag worker
+verified-rag launch
 verified-rag phase1-goldens
 verified-rag health-corpus-bootstrap
 verified-rag health-corpus-fast-index
@@ -234,6 +235,10 @@ supports recommended, complete-pack, and individual installation flows, and
 keeps installed, active, compatible, and certified states distinct. After a
 profile is selected, `/` opens the normal Ask view; model management remains
 available from the **Local Models** navigation item.
+For local alpha use, `verified-rag launch` starts the application and durable
+worker together and opens the browser. Release-candidate builds also provide a
+Windows x64 portable folder with `VerifiedLiteratureRAG.exe`; Ollama, GROBID,
+and the selected model remain explicit local dependencies.
 `verified-rag alpha-init` applies current migrations, while
 `verified-rag alpha-readiness` checks provider configuration, active papers,
 accepted evidence, fail-closed parser-review links, the fresh corpus index,

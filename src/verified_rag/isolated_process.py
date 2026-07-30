@@ -4,6 +4,7 @@ import ctypes
 import os
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Sequence
 from ctypes import wintypes
@@ -27,6 +28,18 @@ class IsolatedResult:
     resource_usage: dict[str, int | float | str] = field(default_factory=dict)
 
 
+def _isolated_command(script: Path, arguments: Sequence[str]) -> list[str]:
+    executable = os.fspath(Path(sys.executable).resolve())
+    if getattr(sys, "frozen", False):
+        return [
+            executable,
+            "--internal-helper",
+            script.stem,
+            *arguments,
+        ]
+    return [executable, os.fspath(script), *arguments]
+
+
 def run_isolated_python(
     script: Path,
     arguments: Sequence[str],
@@ -36,7 +49,7 @@ def run_isolated_python(
     max_output_bytes: int,
 ) -> IsolatedResult:
     started = time.perf_counter()
-    command = [os.fspath(Path(os.sys.executable).resolve()), os.fspath(script), *arguments]
+    command = _isolated_command(script, arguments)
     preexec_fn = None
     start_new_session = os.name != "nt"
     if os.name != "nt":

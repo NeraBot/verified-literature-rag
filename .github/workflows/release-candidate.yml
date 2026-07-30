@@ -77,3 +77,59 @@ jobs:
 
       - name: Verify installed CLI
         run: verified-rag --help
+
+  windows-launcher:
+    name: Build Windows launcher
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install application and launcher tooling
+        run: python -m pip install --upgrade pip pyinstaller && python -m pip install .
+
+      - name: Build launcher
+        shell: pwsh
+        run: ./packaging/windows/build_launcher.ps1
+
+      - name: Archive launcher and record checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          Compress-Archive `
+            -Path dist/VerifiedLiteratureRAG/* `
+            -DestinationPath artifacts/VerifiedLiteratureRAG-win-x64.zip
+          $hash = (
+            Get-FileHash `
+              -Algorithm SHA256 `
+              -LiteralPath artifacts/VerifiedLiteratureRAG-win-x64.zip
+          ).Hash.ToLowerInvariant()
+          "$hash  VerifiedLiteratureRAG-win-x64.zip" |
+            Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
+          @{
+            format = "verified-literature-rag-windows-release-v1"
+            version = "0.1.0"
+            git_commit = "${{ github.sha }}"
+            platform = "windows-x64"
+            local_only = $true
+            signed = $false
+            alpha_certification_id = "er-28321de4-98ef-4e28-958f-859f0cd81e6b"
+            alpha_report_sha256 = "5edef059d71a2b8e5370b333f6f268826c20baf3f3ff186ef1872ec91312a892"
+            archive_sha256 = $hash
+          } |
+            ConvertTo-Json |
+            Set-Content -LiteralPath artifacts/release-manifest-win-x64.json
+
+      - name: Upload Windows launcher
+        uses: actions/upload-artifact@v6
+        with:
+          name: VerifiedLiteratureRAG-win-x64-${{ github.ref_name }}
+          path: artifacts/
+          if-no-files-found: error

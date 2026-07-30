@@ -1,6 +1,6 @@
 # Alpha package and local model installation
 
-Status: **package workflow validated for bounded local alpha use**
+Status: **package validated; Windows launcher candidate added**
 
 Verified Literature RAG ships as one application package. Model weights are
 separate local assets so users do not need three application downloads.
@@ -45,6 +45,25 @@ package—not the source checkout—passed:
 8. restart with identical answer and citations; and
 9. duplicate-evidence and transient-state checks.
 
-The package is development-alpha evidence, not an OS-specific signed
-installer. Signed installers, upgrade UX, and broad clean-machine coverage
+## Windows launcher candidate
+
+The release-candidate workflow also builds
+`VerifiedLiteratureRAG-win-x64.zip`. After extraction, launching
+`VerifiedLiteratureRAG.exe`:
+
+1. selects a persistent per-user data directory;
+2. enforces the local-only provider boundary;
+3. applies migrations;
+4. checks Ollama and GROBID;
+5. starts the durable worker and web application; and
+6. opens the local application in the default browser.
+
+This is an unsigned portable alpha launcher, not a signed installer. It does
+not bundle model weights, Ollama, GROBID, Docker, or user data. The signed
+installer, dependency bootstrap, upgrade UX, and broad clean-machine coverage
 remain later release engineering work.
+
+The locally built candidate also passed executable-level checks for migration,
+dependency preflight, constrained PDF inspection, PDF page rendering, HTTP
+startup, upload of the real 15-page Adam paper, durable `I1_parse` queue
+creation, run lookup, and cancellation.

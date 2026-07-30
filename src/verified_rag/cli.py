@@ -14,7 +14,6 @@ from verified_rag.access_equity import (
     AccessEquityCertificationService,
     load_profile_certification_report,
 )
-from verified_rag.activation import I6ActivationHandler
 from verified_rag.alpha_promotion import (
     AlphaPromotionCertificationService,
     load_alpha_promotion_report,
@@ -27,11 +26,7 @@ from verified_rag.benchmark_manifest import (
 )
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
-from verified_rag.evidence_objects import (
-    EvidenceObjectService,
-    I3EvidenceFidelityHandler,
-)
-from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
+from verified_rag.evidence_objects import EvidenceObjectService
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.health_corpus import (
     HealthCorpusManager,
@@ -50,10 +45,7 @@ from verified_rag.parser_ab import (
     replay_parser_ab,
     run_parser_ab,
 )
-from verified_rag.parser_first import (
-    I2ParserFirstHandler,
-    ParserGroundedRecoveryService,
-)
+from verified_rag.parser_first import ParserGroundedRecoveryService
 from verified_rag.parser_gold import (
     load_parser_gold,
     validate_parser_gold_sources,
@@ -63,7 +55,6 @@ from verified_rag.parser_scoring import (
     score_parser_ab,
     select_evaluation_cases,
 )
-from verified_rag.parsing import I1ParseHandler
 from verified_rag.phase2_evaluation import (
     Phase2EvaluationHarness,
     load_phase2_observations,
@@ -79,11 +70,7 @@ from verified_rag.review_linking import (
     ReviewObjectLinkAdjudication,
     apply_review_object_links,
 )
-from verified_rag.verification import (
-    I3VerifyHandler,
-    OpenAICompatibleVerificationProvider,
-)
-from verified_rag.worker import PipelineWorker, WorkerRepository
+from verified_rag.runtime import build_worker
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -95,6 +82,16 @@ def build_parser() -> argparse.ArgumentParser:
     serve = subparsers.add_parser("serve", help="Run the local HTTP application")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
+    launch = subparsers.add_parser(
+        "launch",
+        help="Start the local application, durable worker, and browser together",
+    )
+    launch.add_argument("--host", default="127.0.0.1")
+    launch.add_argument("--port", type=int, default=8000)
+    launch.add_argument("--data-dir", type=Path, default=None)
+    launch.add_argument("--poll-seconds", type=float, default=1.0)
+    launch.add_argument("--no-browser", action="store_true")
+    launch.add_argument("--preflight", action="store_true")
     worker_once = subparsers.add_parser(
         "worker-once", help="Claim and execute one currently supported durable step"
     )
@@ -370,30 +367,26 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def build_worker(database: Database, settings: Settings, owner: str) -> PipelineWorker:
-    extraction = OpenAICompatibleExtractionProvider(settings)
-    verification = OpenAICompatibleVerificationProvider(settings)
-    return PipelineWorker(
-        WorkerRepository(database, settings),
-        owner=owner,
-        handlers={
-            "I1_parse": I1ParseHandler(database, settings),
-            "I2_extract": I2ParserFirstHandler(
-                database,
-                settings,
-                I2ExtractHandler(database, settings, extraction),
-            ),
-            "I3_verify": I3EvidenceFidelityHandler(
-                database,
-                I3VerifyHandler(database, settings, verification),
-            ),
-            "I6_activate": I6ActivationHandler(database, settings),
-        },
-    )
-
-
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    if args.command == "launch":
+        from verified_rag.launcher import main as launcher_main
+
+        launcher_argv = [
+            "--host",
+            args.host,
+            "--port",
+            str(args.port),
+            "--poll-seconds",
+            str(args.poll_seconds),
+        ]
+        if args.data_dir is not None:
+            launcher_argv.extend(("--data-dir", str(args.data_dir)))
+        if args.no_browser:
+            launcher_argv.append("--no-browser")
+        if args.preflight:
+            launcher_argv.append("--preflight")
+        raise SystemExit(launcher_main(launcher_argv))
     settings = Settings()
     if args.command == "init-db":
         Database(settings).initialize()

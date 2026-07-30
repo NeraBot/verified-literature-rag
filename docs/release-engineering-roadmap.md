@@ -1,6 +1,6 @@
 # Release engineering roadmap
 
-Status: **local alpha certified; release candidate engineering prepared**
+Status: **local alpha certified; Windows launcher engineering in progress**
 
 This milestone turns the certified local-first application into a reproducible,
 installable, and supportable alpha release. It does not weaken the evidence
@@ -23,12 +23,35 @@ validation.
 End-user human relevance and usability validation are alpha outcomes.
 Checksum-disjoint parser validation remains a production-promotion dependency.
 
+## Alpha delivery decision
+
+The first supported end-user artifact is a Windows x64 portable application
+folder containing `VerifiedLiteratureRAG.exe`. This provides a double-clickable
+alpha launcher without pretending that the application is already a signed,
+fully managed installer.
+
+The launcher:
+
+- stores application data under the current user's Local AppData directory;
+- forces local-only inference and disables remote processing;
+- applies database migrations;
+- checks local Ollama and GROBID availability;
+- starts the durable ingestion worker and HTTP application together;
+- opens the loopback application in the default browser; and
+- detects an existing Verified Literature RAG instance before binding the port.
+
+Ollama, GROBID, and model weights remain separate local dependencies. Missing
+dependencies are reported clearly while the application and diagnostics remain
+available. Automatic dependency installation and code signing belong to the
+subsequent installer milestone.
+
 ## Release-candidate pipeline
 
 `.github/workflows/release-candidate.yml` builds a wheel and source
 distribution on manual dispatch or a `v*` tag, writes SHA-256 checksums, uploads
-the complete artifact set, and clean-installs the wheel on Linux and Windows.
-It intentionally does not publish to PyPI or create a GitHub Release.
+the complete artifact set, clean-installs the wheel on Linux and Windows, and
+builds a zipped Windows x64 launcher folder with its own SHA-256 file. It
+intentionally does not publish to PyPI or create a GitHub Release.
 
 Before tagging a candidate:
 
@@ -42,9 +65,10 @@ Before tagging a candidate:
 
 ## Required before inviting alpha users
 
-- [ ] Decide the supported operating-system matrix for the first cohort.
-- [ ] Choose the alpha delivery form:
-  Python wheel plus bootstrap instructions, or a signed Windows bootstrapper.
+- [x] Use Windows x64 as the first end-user alpha platform; retain the Python
+  wheel for development and diagnostic use.
+- [x] Use an unsigned portable Windows launcher folder for the first internal
+  candidate, before building a signed installer.
 - [ ] Define how the bootstrapper detects or installs Ollama, GROBID, and the
   selected local model without sending corpus data off-device.
 - [ ] Add first-run disk-space, RAM, provider, and loopback health checks.
