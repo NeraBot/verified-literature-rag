@@ -14,19 +14,68 @@ from pydantic import BaseModel, ConfigDict, Field
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, ensure_default_config, utc_now
 from verified_rag.ids import new_id
-from verified_rag.providers import ProviderPolicyError, model_endpoint
-
+from verified_rag.model_profiles import (
+    adaptive_setting,
+    role_max_output_tokens,
+)
+from verified_rag.providers import (
+    ProviderPolicyError,
+    model_endpoint,
+    normalize_ollama_optional_strings,
+    structured_chat_completion,
+)
 
 TOKEN_RE = re.compile(r"[a-z0-9]+")
 RRF_K = 60
 CORPUS_RETRIEVAL_POLICY_VERSION = "corpus-hybrid-rrf-v2"
 CORPUS_COVERAGE_POLICY_VERSION = "corpus-coverage-manifest-v1"
+COVERAGE_MODEL_TOTAL_BUDGET_SECONDS = 40.0
 FACTUAL_RECORD_KINDS = {
     "claim",
     "verified_claim",
     "verified_summary",
     "table_cell",
     "study_attribute",
+    "evidence_object",
+}
+RELEVANCE_STOPWORDS = {
+    "a",
+    "an",
+    "and",
+    "are",
+    "as",
+    "at",
+    "about",
+    "argument",
+    "be",
+    "by",
+    "central",
+    "does",
+    "for",
+    "framework",
+    "from",
+    "how",
+    "in",
+    "is",
+    "it",
+    "measure",
+    "measured",
+    "method",
+    "of",
+    "on",
+    "paper",
+    "report",
+    "reports",
+    "result",
+    "results",
+    "say",
+    "technique",
+    "the",
+    "to",
+    "used",
+    "what",
+    "which",
+    "with",
 }
 
 
@@ -82,6 +131,62 @@ class RelevanceProvider(Protocol):
         question: str,
         candidates: list[dict[str, object]],
     ) -> list[dict[str, object]]: ...
+
+
+class DeterministicRelevanceProvider:
+    """Fast, auditable relevance gate over the already-ranked retrieval union."""
+
+    model_name = "deterministic-title-evidence-v1"
+
+    def judge(
+        self,
+        *,
+        question: str,
+        candidates: list[dict[str, object]],
+    ) -> list[dict[str, object]]:
+        question_tokens = _tokens(question) - RELEVANCE_STOPWORDS
+        decisions: list[dict[str, object]] = []
+        for candidate in candidates:
+            title_tokens = _tokens(str(candidate.get("title") or ""))
+            evidence_tokens: set[str] = set()
+            factual_evidence_count = 0
+            for item in candidate.get("evidence", []):
+                evidence_tokens.update(_tokens(str(item.get("text") or "")))
+                if bool(item.get("factual", True)):
+                    factual_evidence_count += 1
+            title_overlap = question_tokens & title_tokens
+            evidence_overlap = question_tokens & evidence_tokens
+            relevant = bool(
+                factual_evidence_count
+                and (title_overlap or evidence_overlap)
+            )
+            if title_overlap:
+                confidence: Literal["low", "medium", "high"] = "high"
+                reason = (
+                    "The question names terms in the paper title and factual "
+                    "source evidence was retrieved."
+                )
+            elif evidence_overlap:
+                confidence = "medium"
+                reason = (
+                    "A substantive question term occurs in retrieved factual "
+                    "source evidence."
+                )
+            else:
+                confidence = "high"
+                reason = (
+                    "Retrieved factual source evidence lacks a substantive "
+                    "title or question-term match."
+                )
+            decisions.append(
+                {
+                    "paper_id": candidate["paper_id"],
+                    "relevant": relevant,
+                    "confidence": confidence,
+                    "reason": reason,
+                }
+            )
+        return decisions
 
 
 class OpenAICompatibleEmbeddingProvider:
@@ -168,11 +273,15 @@ class OpenAICompatibleRelevanceProvider:
                 "Configure VRAG_COVERAGE_MODEL or VRAG_ANSWER_MODEL before checking coverage"
             )
         decisions: list[dict[str, object]] = []
-        for start in range(0, len(candidates), self.settings.coverage_batch_size):
+        batch_size = adaptive_setting(self.settings, "coverage_batch_size")
+        batch_count = max(1, (len(candidates) + batch_size - 1) // batch_size)
+        batch_timeout = COVERAGE_MODEL_TOTAL_BUDGET_SECONDS / batch_count
+        for start in range(0, len(candidates), batch_size):
             decisions.extend(
                 self._judge_batch(
                     question,
-                    candidates[start : start + self.settings.coverage_batch_size],
+                    candidates[start : start + batch_size],
+                    timeout_seconds=batch_timeout,
                 )
             )
         return decisions
@@ -181,6 +290,8 @@ class OpenAICompatibleRelevanceProvider:
         self,
         question: str,
         candidates: list[dict[str, object]],
+        *,
+        timeout_seconds: float,
     ) -> list[dict[str, object]]:
         aliases = [f"candidate-{index}" for index in range(1, len(candidates) + 1)]
         aliased = []
@@ -225,41 +336,37 @@ class OpenAICompatibleRelevanceProvider:
             provider = model_endpoint(self.settings, "coverage")
         except ProviderPolicyError as exc:
             raise CoverageCheckUnavailable(str(exc)) from exc
-        endpoint = f"{provider.base_url}/chat/completions"
         try:
-            with httpx.Client(
-                timeout=self.settings.llm_timeout_seconds,
-                transport=self._transport,
-                headers=provider.headers,
-            ) as client:
-                response = client.post(
-                    endpoint,
-                    json={
-                        "model": self.model_name,
-                        "temperature": 0,
-                        "max_tokens": self.settings.coverage_max_output_tokens,
-                        "messages": [
-                            {
-                                "role": "system",
-                                "content": (
-                                    "You are a conservative literature-retrieval relevance judge. "
-                                    "Use only supplied source material and never rely on outside knowledge."
-                                ),
-                            },
-                            {"role": "user", "content": prompt},
-                        ],
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "paper_relevance_decisions",
-                                "strict": True,
-                                "schema": schema,
-                            },
-                        },
+            bounded_settings = self.settings.model_copy(
+                update={
+                    "llm_timeout_seconds": min(
+                        float(self.settings.llm_timeout_seconds),
+                        timeout_seconds,
+                    )
+                }
+            )
+            completion = structured_chat_completion(
+                settings=bounded_settings,
+                endpoint=provider,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are a conservative literature-retrieval relevance judge. "
+                            "Use only supplied source material and never rely on outside knowledge."
+                        ),
                     },
-                )
-                response.raise_for_status()
-                envelope = response.json()
+                    {"role": "user", "content": prompt},
+                ],
+                response_schema=schema,
+                schema_name="paper_relevance_decisions",
+                max_output_tokens=role_max_output_tokens(
+                    bounded_settings, "coverage"
+                ),
+                transport=self._transport,
+                timeout_seconds=bounded_settings.llm_timeout_seconds,
+            )
+            envelope = completion.envelope
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise CoverageCheckUnavailable(
                 f"Coverage model is unreachable: {exc}"
@@ -270,7 +377,17 @@ class OpenAICompatibleRelevanceProvider:
             ) from exc
         try:
             content = envelope["choices"][0]["message"]["content"]
+            if content is None or (
+                isinstance(content, str) and not content.strip()
+            ):
+                raise CoverageCheckInvalidResponse(
+                    "Coverage model returned no final payload "
+                    f"(finish_reason={envelope['choices'][0].get('finish_reason')}, "
+                    f"usage={envelope.get('usage')})."
+                )
             payload = json.loads(content) if isinstance(content, str) else content
+            if completion.protocol == "ollama_native_chat":
+                payload = normalize_ollama_optional_strings(payload)
             decisions = RelevanceDecisionBatch.model_validate(payload).decisions
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise CoverageCheckInvalidResponse(
@@ -326,6 +443,9 @@ class CorpusIndexBuilder:
             config_version = ensure_default_config(connection, self.settings)
             chunks = [dict(row) for row in connection.execute(self._chunk_query())]
             summaries = [dict(row) for row in connection.execute(self._summary_query())]
+            source_records = [
+                dict(row) for row in connection.execute(self._source_query())
+            ]
             evidence_records = [
                 dict(row) for row in connection.execute(self._evidence_query())
             ]
@@ -348,6 +468,7 @@ class CorpusIndexBuilder:
             "active_run_ids": active_run_ids,
             "chunk_count": len(chunks),
             "summary_count": len(summaries),
+            "source_record_count": len(source_records),
             "evidence_record_count": len(evidence_records),
         }
         with self.database.connection() as connection, connection:
@@ -371,16 +492,24 @@ class CorpusIndexBuilder:
         try:
             texts = [
                 str(item["text"])
-                for item in chunks + summaries + evidence_records
+                for item in chunks + summaries + source_records + evidence_records
             ]
             vectors = self.embeddings.embed(texts)
             dimension = len(vectors[0])
             chunk_vectors = vectors[: len(chunks)]
             summary_vectors = vectors[len(chunks) : len(chunks) + len(summaries)]
-            evidence_vectors = vectors[len(chunks) + len(summaries) :]
+            source_start = len(chunks) + len(summaries)
+            source_vectors = vectors[
+                source_start : source_start + len(source_records)
+            ]
+            evidence_vectors = vectors[source_start + len(source_records) :]
             for item, vector in zip(chunks, chunk_vectors, strict=True):
                 item["vector"] = vector
             for item, vector in zip(summaries, summary_vectors, strict=True):
+                item["vector"] = vector
+            for item, vector in zip(
+                source_records, source_vectors, strict=True
+            ):
                 item["vector"] = vector
             for item, vector in zip(
                 evidence_records, evidence_vectors, strict=True
@@ -392,6 +521,13 @@ class CorpusIndexBuilder:
             summary_table = db.create_table(
                 "summaries", data=summaries, mode="overwrite"
             )
+            source_table = (
+                db.create_table(
+                    "sources", data=source_records, mode="overwrite"
+                )
+                if source_records
+                else None
+            )
             evidence_table = (
                 db.create_table(
                     "evidence", data=evidence_records, mode="overwrite"
@@ -401,11 +537,17 @@ class CorpusIndexBuilder:
             )
             chunk_table.create_index("text", config=FTS(), replace=True)
             summary_table.create_index("text", config=FTS(), replace=True)
+            if source_table is not None:
+                source_table.create_index("text", config=FTS(), replace=True)
             if evidence_table is not None:
                 evidence_table.create_index("text", config=FTS(), replace=True)
             if (
                 chunk_table.count_rows() != len(chunks)
                 or summary_table.count_rows() != len(summaries)
+                or (
+                    source_table is not None
+                    and source_table.count_rows() != len(source_records)
+                )
                 or (
                     evidence_table is not None
                     and evidence_table.count_rows() != len(evidence_records)
@@ -426,6 +568,7 @@ class CorpusIndexBuilder:
                                 str(item["record_id"])
                                 for item in chunks
                                 + summaries
+                                + source_records
                                 + evidence_records
                             ]
                         )
@@ -535,6 +678,75 @@ class CorpusIndexBuilder:
         """
 
     @staticmethod
+    def _source_query() -> str:
+        return """
+        SELECT eo.evidence_object_id AS record_id,
+               'evidence_object' AS record_kind,
+               p.active_run_id AS run_id, p.paper_id, p.title,
+               eo.document_version_id, eo.extraction_id,
+               CASE WHEN eo.source_locator_kind = 'chunk'
+                    THEN eo.source_locator_id ELSE NULL END AS chunk_id,
+               NULL AS span_id, eo.object_kind AS section,
+               eo.page_start, eo.page_end,
+               (p.title || '\n' || eo.object_kind || '\n' ||
+                eo.display_text) AS text,
+               CASE WHEN eo.source_authority = 'human_correction'
+                    THEN 'human_reviewed' ELSE 'source_faithful' END
+                 AS verification_status,
+               CASE eo.object_kind
+                 WHEN 'prose' THEN 1.0
+                 WHEN 'algorithm' THEN 1.0
+                 WHEN 'table' THEN 0.95
+                 WHEN 'formula' THEN 0.9
+                 ELSE 0.8
+               END AS rank_weight,
+               json_object(
+                 'source_authority', eo.source_authority,
+                 'source_kind', eo.object_kind,
+                 'evidence_object_id', eo.evidence_object_id,
+                 'source_locator_kind', eo.source_locator_kind,
+                 'source_locator_id', eo.source_locator_id,
+                 'content_sha256', eo.content_sha256,
+                 'page_start', eo.page_start,
+                 'page_end', eo.page_end
+               ) AS metadata_json
+        FROM papers p
+        JOIN current_evidence_objects eo
+          ON eo.paper_id = p.paper_id AND eo.run_id = p.active_run_id
+        WHERE p.status = 'active' AND p.active_run_id = eo.run_id
+          AND eo.verification_state = 'accepted'
+        UNION ALL
+        SELECT ('parser-table:' || pt.table_id) AS record_id,
+               'parser_table' AS record_kind,
+               p.active_run_id AS run_id, p.paper_id, p.title,
+               e.document_version_id, e.extraction_id, NULL AS chunk_id,
+               NULL AS span_id, pt.caption AS section,
+               pt.page_start, pt.page_end,
+               (p.title || '\n' || coalesce(pt.caption, '') || '\n' ||
+                coalesce(pt.linearized_text, '')) AS text,
+               'parser_grounded' AS verification_status,
+               0.9 AS rank_weight,
+               json_object(
+                 'source_authority', 'immutable_i1_parse',
+                 'source_kind', 'table',
+                 'table_id', pt.table_id,
+                 'page_start', pt.page_start,
+                 'page_end', pt.page_end
+               ) AS metadata_json
+        FROM papers p
+        JOIN extractions e ON e.paper_id = p.paper_id AND e.is_current = 1
+        JOIN parsed_tables pt ON pt.parse_id = e.parse_id
+        WHERE p.status = 'active' AND p.active_run_id = e.run_id
+          AND pt.extraction_status = 'structured'
+          AND length(trim(coalesce(pt.linearized_text, ''))) > 0
+          AND NOT EXISTS (
+            SELECT 1 FROM evidence_objects existing
+            WHERE existing.extraction_id = e.extraction_id
+          )
+        ORDER BY 4, 2, 1
+        """
+
+    @staticmethod
     def _evidence_query() -> str:
         return """
         SELECT rr.retrieval_record_id AS record_id,
@@ -608,6 +820,17 @@ class CorpusRetrievalService:
             ),
             "structured_claim": self._structured_claim_search(query, channel_limit),
         }
+        try:
+            source_table = db.open_table("sources")
+        except (KeyError, ValueError):
+            source_table = None
+        if source_table is not None:
+            channels["source_lexical"] = self._lance_search(
+                source_table, query, "fts", active_runs, channel_limit
+            )
+            channels["source_dense"] = self._lance_search(
+                source_table, vector, "vector", active_runs, channel_limit
+            )
         try:
             evidence_table = db.open_table("evidence")
         except (KeyError, ValueError):
@@ -766,7 +989,13 @@ class CorpusRetrievalService:
                     verification_status = item.get("verification_status")
                     record_kind = str(item["record_kind"])
                     factual = record_kind in FACTUAL_RECORD_KINDS and (
-                        verification_status in {"verified", "qualified"}
+                        verification_status
+                        in {
+                            "verified",
+                            "qualified",
+                            "source_faithful",
+                            "human_reviewed",
+                        }
                         or channel == "structured_claim"
                     )
                     candidate["evidence"].append(

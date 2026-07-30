@@ -388,6 +388,50 @@ class InvalidOutputProvider:
         raise AnswerValidationError("raw model contract details must stay internal")
 
 
+class PartiallyInvalidTripleAnswerProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        self.calls += 1
+        if self.calls == 2:
+            return InvalidCitationProvider().answer(
+                question=question,
+                paper=paper,
+                ledger=ledger,
+            )
+        return CrossPaperAnswerProvider().answer(
+            question=question,
+            paper=paper,
+            ledger=ledger,
+        )
+
+
+class DisagreeingTripleAnswerProvider:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def answer(self, *, question, paper, ledger) -> AnswerDraft:
+        self.calls += 1
+        if self.calls == 1:
+            return CrossPaperAnswerProvider().answer(
+                question=question,
+                paper=paper,
+                ledger=ledger,
+            )
+        if self.calls == 2:
+            return FirstPaperOnlyAnswerProvider().answer(
+                question=question,
+                paper=paper,
+                ledger=ledger,
+            )
+        return InvalidCitationProvider().answer(
+            question=question,
+            paper=paper,
+            ledger=ledger,
+        )
+
+
 class FixtureEmbeddingProvider:
     model_name = "test-bge-m3"
 
@@ -758,7 +802,6 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
         create_app(
             configured,
             embedding_provider=embeddings,
-            relevance_provider=FixtureRelevanceProvider(),
         )
     ) as client:
         preview = client.get(
@@ -777,6 +820,9 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
     assert preview.json()["candidates"][0]["paper_id"] == registration.paper_id
     assert coverage_preview.status_code == 200
     assert coverage_preview.json()["judged_relevant_count"] == 1
+    assert coverage_preview.json()["relevance_model"] == (
+        "deterministic-title-evidence-v1"
+    )
     assert coverage_preview.json()["coverage_manifest"]["manifest_sha256"]
     assert no_match_answer.status_code == 200
     assert no_match_answer.json()["abstained"] is True
@@ -784,6 +830,7 @@ def test_phase2_corpus_index_builds_and_fuses_active_retrieval_channels(
         "no_relevant_papers"
     )
     assert no_match_answer.json()["retrieval"]["coverage_manifest_sha256"]
+    assert no_match_answer.json()["query_timing"]["hard_cutoff_met"] is True
 
     with database.connection() as connection, connection:
         connection.execute(
@@ -1518,6 +1565,92 @@ def test_p2_3_schema_synthesis_persists_trace_and_rejects_unsafe_aggregation(
         )
 
 
+def test_triple_synthesis_rejects_bad_candidate_and_accepts_two_pass_consensus(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="triple synthesis consensus",
+        title="Consensus Second Paper",
+        doi="10.1000/triple-consensus",
+    )
+    coverage = {
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {"paper_id": second.paper_id, "title": "Consensus Second Paper"},
+        ],
+    }
+    provider = PartiallyInvalidTripleAnswerProvider()
+
+    result = AskService(database, settings, provider).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+
+    assert provider.calls == 3
+    triple = result["retrieval"]["triple_synthesis"]
+    assert triple["accepted_candidate_count"] == 2
+    assert [item["status"] for item in triple["candidates"]] == [
+        "accepted",
+        "rejected",
+        "accepted",
+    ]
+    assert triple["candidates"][1]["error_code"] == "answer_validation_failed"
+    adjudication = result["retrieval"]["synthesis_adjudication"]
+    assert adjudication["status"] == "deterministic_consensus_passed"
+    assert adjudication["decision"] == "select"
+    assert result["abstained"] is False
+    assert result["verified"] is True
+    assert result["automatic_review"]["status"] == "passed"
+
+
+def test_triple_synthesis_abstains_when_candidates_disagree_without_adjudicator(
+    database: Database, settings
+) -> None:
+    first, _ = run_i1_i2_i3_i6(database, settings)
+    second, _ = run_i1_i2_i3_i6(
+        database,
+        settings,
+        marker="triple synthesis disagreement",
+        title="Disagreement Second Paper",
+        doi="10.1000/triple-disagreement",
+    )
+    coverage = {
+        "coverage_status": "complete",
+        "synthesis_eligible": True,
+        "selected_candidates": [
+            {"paper_id": first.paper_id, "title": "Phase One Paper"},
+            {
+                "paper_id": second.paper_id,
+                "title": "Disagreement Second Paper",
+            },
+        ],
+    }
+
+    result = AskService(
+        database,
+        settings,
+        DisagreeingTripleAnswerProvider(),
+    ).ask_corpus(
+        question="What approach did these papers use?",
+        coverage=coverage,
+    )
+
+    assert result["abstained"] is True
+    assert result["verified"] is False
+    adjudication = result["retrieval"]["synthesis_adjudication"]
+    assert adjudication["status"] == "safe_abstention"
+    assert adjudication["decision"] == "abstain"
+    assert result["automatic_review"]["status"] == "needs_review"
+    assert {
+        issue["code"] for issue in result["automatic_review"]["issues"]
+    } == {"answerable_evidence_abstained"}
+
+
 def test_p2_4_review_passes_complete_answer_and_persists_immutable_history(
     database: Database, settings
 ) -> None:
@@ -1546,8 +1679,9 @@ def test_p2_4_review_passes_complete_answer_and_persists_immutable_history(
         coverage=coverage,
     )
 
-    review = AnswerReviewService(database).review(result["query_run_id"])
+    review = result["automatic_review"]
 
+    assert review is not None
     assert review["format"] == "verified-rag-answer-review-v1"
     assert review["policy_version"] == "answer-review-v1"
     assert review["status"] == "passed"
@@ -1697,6 +1831,33 @@ def test_p2_4_blocks_dropped_qualification_miscitation_and_stale_source(
         coverage=coverage,
     )
     original_retrieval = json.loads(canonical_json(result["retrieval"]))
+    adjudication_tampered = json.loads(canonical_json(original_retrieval))
+    adjudication = adjudication_tampered["synthesis_adjudication"]
+    adjudication["ledger_manifest_sha256"] = "wrong-ledger"
+    adjudication_payload = {
+        key: value
+        for key, value in adjudication.items()
+        if key != "manifest_sha256"
+    }
+    adjudication["manifest_sha256"] = hashlib.sha256(
+        canonical_json(adjudication_payload).encode("utf-8")
+    ).hexdigest()
+    with database.connection() as connection, connection:
+        connection.execute(
+            "UPDATE query_runs SET retrieval_json = ? WHERE query_run_id = ?",
+            (
+                canonical_json(adjudication_tampered),
+                result["query_run_id"],
+            ),
+        )
+    adjudication_review = AnswerReviewService(database).review(
+        result["query_run_id"]
+    )
+    assert adjudication_review["status"] == "blocked"
+    assert "adjudication_ledger_identity_mismatch" in {
+        item["code"] for item in adjudication_review["issues"]
+    }
+
     retrieval = json.loads(canonical_json(original_retrieval))
     final = retrieval["final_answer_manifest"]
     final["statements"][0]["qualification"] = None
@@ -1830,14 +1991,37 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
             ],
         }
     )
+    adjudication_output = json.dumps(
+        {
+            "decision": "select",
+            "primary_candidate_number": "1",
+            "secondary_candidate_number": "none",
+            "tertiary_candidate_number": "none",
+            "rationale": "Candidate one is complete and ledger-supported.",
+            **json.loads(raw_output),
+        }
+    )
     model_requests: list[dict[str, object]] = []
 
     def transport(request: httpx.Request) -> httpx.Response:
-        model_requests.append(json.loads(request.read()))
+        payload = json.loads(request.read())
+        model_requests.append(payload)
+        schema_name = payload["response_format"]["json_schema"]["name"]
         return httpx.Response(
             200,
             json={
-                "choices": [{"message": {"content": raw_output}}],
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                adjudication_output
+                                if schema_name
+                                == "ledger_grounded_synthesis_adjudication"
+                                else raw_output
+                            )
+                        }
+                    }
+                ],
                 "usage": {"prompt_tokens": 144, "completion_tokens": 34},
             },
         )
@@ -1854,16 +2038,13 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
             relevance_provider=FixtureRelevanceProvider(),
         )
     ) as client:
-        answer_response = client.post(
-            "/api/ask/corpus",
-            json={"question": "What approach did these papers use?"},
-        )
-        assert answer_response.status_code == 200
-        answer = answer_response.json()
-        review_response = client.post(
-            f"/api/query-runs/{answer['query_run_id']}/review"
-        )
-        detail_response = client.get(f"/api/query-runs/{answer['query_run_id']}")
+            answer_response = client.post(
+                "/api/ask/corpus",
+                json={"question": "What approach did these papers use?"},
+            )
+            assert answer_response.status_code == 200
+            answer = answer_response.json()
+            detail_response = client.get(f"/api/query-runs/{answer['query_run_id']}")
 
     assert {item["paper_id"] for item in answer["papers"]} == {
         first.paper_id,
@@ -1883,8 +2064,8 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
     assert model_requests[0]["response_format"]["json_schema"]["name"] == (
         "corpus_grounded_answer"
     )
-    assert review_response.status_code == 200
-    assert review_response.json()["status"] == "passed"
+    assert answer["automatic_review"]["status"] == "passed"
+    assert answer["verified"] is True
     detail = detail_response.json()
     assert detail["status"] == "completed"
     assert detail["reviewer_status"] == "answer_review_passed"
@@ -1895,6 +2076,27 @@ def test_end_to_end_phase2_database_prompt_and_answer_review(
         "prompt_tokens": 144,
         "completion_tokens": 34,
     }
+    assert len(model_requests) == 4
+    assert [
+        request["response_format"]["json_schema"]["name"]
+        for request in model_requests
+    ] == [
+        "corpus_grounded_answer",
+        "corpus_grounded_answer",
+        "corpus_grounded_answer",
+        "ledger_grounded_synthesis_adjudication",
+    ]
+    triple = detail["retrieval"]["triple_synthesis"]
+    assert triple["accepted_candidate_count"] == 3
+    assert [item["perspective"] for item in triple["candidates"]] == [
+        "direct",
+        "skeptical",
+        "coverage",
+    ]
+    adjudication = detail["retrieval"]["synthesis_adjudication"]
+    assert adjudication["decision"] == "select"
+    assert adjudication["candidate_numbers"] == [1]
+    assert adjudication["status"] == "adjudication_passed"
     assert detail["answer_claims"][0]["citations"]
     assert len(detail["answer_reviews"]) == 1
     with database.connection() as connection:

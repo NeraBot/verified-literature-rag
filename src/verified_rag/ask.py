@@ -15,11 +15,23 @@ from verified_rag.db import Database, utc_now
 from verified_rag.extraction import DOCUMENT_BOUNDARY
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService
-from verified_rag.providers import ProviderPolicyError, model_endpoint
+from verified_rag.model_profiles import role_max_output_tokens
+from verified_rag.providers import (
+    ProviderPolicyError,
+    model_endpoint,
+    normalize_ollama_optional_strings,
+    structured_chat_completion,
+)
+from verified_rag.source_summary import (
+    EvidenceSummaryService,
+    SourceSummaryProvider,
+)
 
 SINGLE_PAPER_RETRIEVAL_VERSION = "single_paper_plain_language_v2"
 CORPUS_EVIDENCE_LEDGER_VERSION = "corpus-evidence-ledger-v1"
 CORPUS_SYNTHESIS_POLICY_VERSION = "corpus-schema-synthesis-v1"
+TRIPLE_SYNTHESIS_POLICY_VERSION = "triple-synthesis-ledger-adjudication-v1"
+SYNTHESIS_CANDIDATE_ROLES = ("direct", "skeptical", "coverage")
 SynthesisStatementType = Literal[
     "paper_finding",
     "cross_paper_agreement",
@@ -126,7 +138,7 @@ class AnswerClaimDraft(StrictModel):
     relationship_id: str | None = None
 
     @model_validator(mode="after")
-    def relationship_is_explicit(self) -> "AnswerClaimDraft":
+    def relationship_is_explicit(self) -> AnswerClaimDraft:
         if self.statement_type == "paper_finding" and self.relationship_id is not None:
             raise ValueError("a paper finding cannot carry a cross-paper relationship")
         if self.statement_type != "paper_finding" and not self.relationship_id:
@@ -140,7 +152,7 @@ class AnswerDraft(StrictModel):
     answer_claims: list[AnswerClaimDraft] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def answer_or_abstention_is_explicit(self) -> "AnswerDraft":
+    def answer_or_abstention_is_explicit(self) -> AnswerDraft:
         if self.abstained:
             if self.answer_claims:
                 raise ValueError(
@@ -165,7 +177,7 @@ class ModelAnswerClaimDraft(StrictModel):
     relationship_key: str | None = None
 
     @model_validator(mode="after")
-    def relationship_is_explicit(self) -> "ModelAnswerClaimDraft":
+    def relationship_is_explicit(self) -> ModelAnswerClaimDraft:
         if self.statement_type == "paper_finding" and self.relationship_key is not None:
             raise ValueError("a paper finding cannot carry a cross-paper relationship")
         if self.statement_type != "paper_finding" and not self.relationship_key:
@@ -179,7 +191,7 @@ class ModelAnswerDraft(StrictModel):
     answer_claims: list[ModelAnswerClaimDraft] = Field(default_factory=list)
 
     @model_validator(mode="after")
-    def answer_or_abstention_is_explicit(self) -> "ModelAnswerDraft":
+    def answer_or_abstention_is_explicit(self) -> ModelAnswerDraft:
         if self.abstained:
             if self.answer_claims:
                 raise ValueError(
@@ -190,6 +202,57 @@ class ModelAnswerDraft(StrictModel):
         elif not self.answer_claims:
             raise ValueError("a non-abstaining answer requires cited answer claims")
         return self
+
+
+class ModelSynthesisAdjudication(StrictModel):
+    decision: Literal["select", "merge", "abstain"]
+    primary_candidate_number: Literal["1", "2", "3"]
+    secondary_candidate_number: Literal["1", "2", "3", "none"] = "none"
+    tertiary_candidate_number: Literal["1", "2", "3", "none"] = "none"
+    rationale: str = Field(min_length=1, max_length=4000)
+    abstained: bool = False
+    abstention_reason: str | None = None
+    answer_claims: list[ModelAnswerClaimDraft] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def decision_is_consistent(self) -> ModelSynthesisAdjudication:
+        numbers = self.candidate_numbers
+        if len(numbers) != len(set(numbers)):
+            raise ValueError("candidate numbers must be unique")
+        if self.decision == "select" and len(numbers) != 1:
+            raise ValueError("select requires exactly one candidate")
+        if self.decision == "merge" and len(numbers) < 2:
+            raise ValueError("merge requires at least two candidates")
+        if self.decision == "abstain" and not self.abstained:
+            raise ValueError("an abstention decision requires an abstaining final answer")
+        if self.decision != "abstain" and self.abstained:
+            raise ValueError("a non-abstention decision requires a factual final answer")
+        ModelAnswerDraft(
+            abstained=self.abstained,
+            abstention_reason=self.abstention_reason,
+            answer_claims=self.answer_claims,
+        )
+        return self
+
+    @property
+    def candidate_numbers(self) -> list[int]:
+        return [
+            int(number)
+            for number in (
+                self.primary_candidate_number,
+                self.secondary_candidate_number,
+                self.tertiary_candidate_number,
+            )
+            if number != "none"
+        ]
+
+    @property
+    def final_answer(self) -> ModelAnswerDraft:
+        return ModelAnswerDraft(
+            abstained=self.abstained,
+            abstention_reason=self.abstention_reason,
+            answer_claims=self.answer_claims,
+        )
 
 
 class AskRequest(StrictModel):
@@ -208,7 +271,7 @@ class AnswerProvider(Protocol):
         question: str,
         paper: dict[str, object],
         ledger: list[dict[str, object]],
-    ) -> AnswerDraft | "AnswerGenerationResult": ...
+    ) -> AnswerDraft | AnswerGenerationResult: ...
 
 
 @dataclass(frozen=True)
@@ -227,6 +290,15 @@ class AnswerGenerationResult:
     @property
     def abstention_reason(self) -> str | None:
         return self.draft.abstention_reason
+
+
+@dataclass(frozen=True)
+class AnswerAdjudicationResult:
+    draft: AnswerDraft
+    decision: Literal["select", "merge", "abstain"]
+    candidate_numbers: tuple[int, ...]
+    rationale: str
+    trace: dict[str, object]
 
 
 class AnswerGenerationError(RuntimeError):
@@ -259,12 +331,47 @@ class OpenAICompatibleAnswerProvider:
         self.settings = settings
         self.transport = transport
 
+    def _structured_completion(
+        self,
+        *,
+        endpoint: object,
+        messages: list[dict[str, str]],
+        response_schema: dict[str, object],
+        schema_name: str,
+        max_output_tokens: int,
+    ) -> tuple[dict[str, object], str, dict[str, object]]:
+        result = structured_chat_completion(
+            settings=self.settings,
+            endpoint=endpoint,
+            messages=messages,
+            response_schema=response_schema,
+            schema_name=schema_name,
+            max_output_tokens=max_output_tokens,
+            transport=self.transport,
+        )
+        return result.envelope, result.protocol, result.request_controls
+
     def answer(
         self,
         *,
         question: str,
         paper: dict[str, object],
         ledger: list[dict[str, object]],
+    ) -> AnswerGenerationResult:
+        return self.answer_candidate(
+            question=question,
+            paper=paper,
+            ledger=ledger,
+            perspective="direct",
+        )
+
+    def answer_candidate(
+        self,
+        *,
+        question: str,
+        paper: dict[str, object],
+        ledger: list[dict[str, object]],
+        perspective: Literal["direct", "skeptical", "coverage"],
     ) -> AnswerGenerationResult:
         try:
             endpoint = model_endpoint(self.settings, "answer")
@@ -320,6 +427,20 @@ class OpenAICompatibleAnswerProvider:
         response_schema["$defs"]["ModelCitationReference"]["properties"][
             "citation_key"
         ]["enum"] = sorted(citation_pairs)
+        perspective_instruction = {
+            "direct": (
+                "Produce the clearest minimal answer supported by the ledger. "
+                "Do not include background material."
+            ),
+            "skeptical": (
+                "Act as a skeptical synthesizer. Prefer abstention over an inference, "
+                "preserve every limitation, and surface unresolved differences."
+            ),
+            "coverage": (
+                "Act as a coverage-focused synthesizer. Account for every supported "
+                "selected paper while avoiding unsupported generalization."
+            ),
+        }[perspective]
         prompt = (
             "Answer the question using only the supplied verified claim/evidence ledger. "
             "Every factual statement must cite one or more citation_key values exactly as "
@@ -329,7 +450,11 @@ class OpenAICompatibleAnswerProvider:
             "A cross_paper_agreement statement may use only an exact_statement_agreement "
             "relationship. A cross_paper_difference statement may use only an "
             "unresolved_numeric_tension relationship and may state only that the supplied "
-            "values differ. Qualified cited claims require a concise qualification field.\n\n"
+            "values differ. Qualified cited claims require a concise qualification field. "
+            "When the response schema requires an optional string field, use an empty "
+            "string when no value applies. "
+            + perspective_instruction
+            + "\n\n"
             + canonical_json(
                 {
                     "question": question,
@@ -339,40 +464,23 @@ class OpenAICompatibleAnswerProvider:
                 }
             )
         )
-        url = endpoint.base_url + "/chat/completions"
         try:
-            with httpx.Client(
-                timeout=self.settings.llm_timeout_seconds,
-                transport=self.transport,
-                headers=endpoint.headers,
-            ) as client:
-                response = client.post(
-                    url,
-                    json={
-                        "model": endpoint.model,
-                        "temperature": 0,
-                        "max_tokens": self.settings.answer_max_output_tokens,
-                        "messages": [
-                            {"role": "system", "content": DOCUMENT_BOUNDARY},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": (
-                                    "corpus_grounded_answer"
-                                    if paper.get("scope")
-                                    == "selected_active_papers"
-                                    else "single_paper_grounded_answer"
-                                ),
-                                "strict": True,
-                                "schema": response_schema,
-                            },
-                        },
-                    },
-                )
-                response.raise_for_status()
-                envelope = response.json()
+            envelope, protocol, request_controls = self._structured_completion(
+                endpoint=endpoint,
+                messages=[
+                    {"role": "system", "content": DOCUMENT_BOUNDARY},
+                    {"role": "user", "content": prompt},
+                ],
+                response_schema=response_schema,
+                schema_name=(
+                    "corpus_grounded_answer"
+                    if paper.get("scope") == "selected_active_papers"
+                    else "single_paper_grounded_answer"
+                ),
+                max_output_tokens=role_max_output_tokens(
+                    self.settings, "answer"
+                ),
+            )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise AnswerUnavailable(f"Answer model is unreachable: {exc}") from exc
         except httpx.HTTPStatusError as exc:
@@ -393,6 +501,8 @@ class OpenAICompatibleAnswerProvider:
             if isinstance(content, str):
                 content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip())
                 content = json.loads(content)
+            if protocol == "ollama_native_chat":
+                content = normalize_ollama_optional_strings(content)
             model_draft = ModelAnswerDraft.model_validate(content)
             draft = AnswerDraft(
                 abstained=model_draft.abstained,
@@ -427,8 +537,13 @@ class OpenAICompatibleAnswerProvider:
                         else "single-paper-schema-answer-v1"
                     ),
                     "provider": endpoint.public_provenance(),
+                    "provider_protocol": protocol,
                     "temperature": 0,
-                    "max_output_tokens": self.settings.answer_max_output_tokens,
+                    "max_output_tokens": role_max_output_tokens(
+                        self.settings, "answer"
+                    ),
+                    "request_controls": request_controls,
+                    "candidate_perspective": perspective,
                     "prompt": prompt,
                     "prompt_sha256": hashlib.sha256(
                         prompt.encode("utf-8")
@@ -446,6 +561,248 @@ class OpenAICompatibleAnswerProvider:
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise AnswerValidationError(
                 f"Answer output failed its contract: {exc}"
+            ) from exc
+
+    def adjudicate(
+        self,
+        *,
+        question: str,
+        paper: dict[str, object],
+        ledger: list[dict[str, object]],
+        candidates: list[tuple[int, AnswerDraft]],
+    ) -> AnswerAdjudicationResult:
+        try:
+            endpoint = model_endpoint(self.settings, "answer")
+        except ProviderPolicyError as exc:
+            raise AnswerValidationError(str(exc)) from exc
+        if endpoint.model == "unconfigured":
+            raise AnswerValidationError(
+                "VRAG_ANSWER_MODEL or VRAG_EXTRACTION_MODEL must configure an "
+                "answer model."
+            )
+
+        citation_pairs: dict[str, tuple[str, str]] = {}
+        inverse_citations: dict[tuple[str, str], str] = {}
+        model_ledger: list[dict[str, object]] = []
+        for item in ledger:
+            model_item = {
+                key: value for key, value in item.items() if key != "claim_id"
+            }
+            model_evidence: list[dict[str, object]] = []
+            for span in item["evidence"]:
+                citation_key = f"citation-{len(citation_pairs) + 1}"
+                pair = (str(item["claim_id"]), str(span["span_id"]))
+                citation_pairs[citation_key] = pair
+                inverse_citations[pair] = citation_key
+                model_evidence.append(
+                    {
+                        **{
+                            key: value
+                            for key, value in span.items()
+                            if key != "span_id"
+                        },
+                        "citation_key": citation_key,
+                    }
+                )
+            model_item["evidence"] = model_evidence
+            model_ledger.append(model_item)
+
+        relationship_pairs: dict[str, str] = {}
+        inverse_relationships: dict[str, str] = {}
+        model_relationships: list[dict[str, object]] = []
+        for relationship in paper.get("relationship_candidates") or []:
+            relationship_key = f"relationship-{len(relationship_pairs) + 1}"
+            relationship_id = str(relationship["relationship_id"])
+            relationship_pairs[relationship_key] = relationship_id
+            inverse_relationships[relationship_id] = relationship_key
+            model_relationships.append(
+                {
+                    **{
+                        key: value
+                        for key, value in relationship.items()
+                        if key != "relationship_id"
+                    },
+                    "relationship_key": relationship_key,
+                }
+            )
+
+        model_candidates: list[dict[str, object]] = []
+        for candidate_number, draft in candidates:
+            model_candidates.append(
+                {
+                    "candidate_number": candidate_number,
+                    "answer": {
+                        "abstained": draft.abstained,
+                        "abstention_reason": draft.abstention_reason,
+                        "answer_claims": [
+                            {
+                                "statement": item.statement,
+                                "citations": [
+                                    {
+                                        "citation_key": inverse_citations[
+                                            (
+                                                citation.claim_id,
+                                                citation.span_id,
+                                            )
+                                        ]
+                                    }
+                                    for citation in item.citations
+                                ],
+                                "statement_type": item.statement_type,
+                                "qualification": item.qualification,
+                                "relationship_key": (
+                                    inverse_relationships[item.relationship_id]
+                                    if item.relationship_id
+                                    else None
+                                ),
+                            }
+                            for item in draft.answer_claims
+                        ],
+                    },
+                }
+            )
+
+        response_schema = ModelSynthesisAdjudication.model_json_schema()
+        response_schema["$defs"]["ModelCitationReference"]["properties"][
+            "citation_key"
+        ]["enum"] = sorted(citation_pairs)
+        prompt = (
+            "Adjudicate three independently generated candidate answers using only "
+            "the supplied verified evidence ledger. Recheck every statement and "
+            "citation against the ledger. Prefer the answer with complete supported "
+            "coverage and preserved qualifications. Select an unchanged candidate "
+            "when one is fully supported; merge only supported candidate content; "
+            "correct only by removing or restating content directly supported by the "
+            "ledger; abstain when no safe answer remains. Do not introduce outside "
+            "facts, new calculations, causal force, or relationships absent from the "
+            "ledger. Candidate-number fields are strings: \"1\", \"2\", or "
+            "\"3\". Put the first relied-on candidate in "
+            "primary_candidate_number; "
+            "use secondary_candidate_number and tertiary_candidate_number only for a "
+            "merge, otherwise return them as \"none\". The answer fields in the response "
+            "are the final adjudicated answer. Return a concise rationale that "
+            "describes the evidence decision, not hidden chain-of-thought.\n\n"
+            "When the response schema requires an optional string field, use an "
+            "empty string when no value applies.\n\n"
+            + canonical_json(
+                {
+                    "question": question,
+                    "paper": paper,
+                    "ledger": model_ledger,
+                    "relationship_candidates": model_relationships,
+                    "candidates": model_candidates,
+                }
+            )
+        )
+        try:
+            envelope, protocol, request_controls = self._structured_completion(
+                endpoint=endpoint,
+                messages=[
+                    {"role": "system", "content": DOCUMENT_BOUNDARY},
+                    {"role": "user", "content": prompt},
+                ],
+                response_schema=response_schema,
+                schema_name="ledger_grounded_synthesis_adjudication",
+                max_output_tokens=role_max_output_tokens(
+                    self.settings, "adjudication"
+                ),
+            )
+        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+            raise AnswerUnavailable(
+                f"Synthesis adjudicator is unreachable: {exc}"
+            ) from exc
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500:
+                raise AnswerUnavailable(
+                    "Synthesis adjudicator returned HTTP "
+                    f"{exc.response.status_code}"
+                ) from exc
+            raise AnswerValidationError(
+                "Synthesis adjudication was rejected: HTTP "
+                f"{exc.response.status_code}"
+            ) from exc
+        except (ValueError, KeyError, TypeError) as exc:
+            raise AnswerValidationError(
+                f"Synthesis adjudication response was not valid JSON: {exc}"
+            ) from exc
+
+        try:
+            raw_content = envelope["choices"][0]["message"]["content"]
+            content = raw_content
+            if isinstance(content, str):
+                content = re.sub(
+                    r"^```(?:json)?\s*|\s*```$", "", content.strip()
+                )
+                content = json.loads(content)
+            if protocol == "ollama_native_chat":
+                content = normalize_ollama_optional_strings(content)
+            model_result = ModelSynthesisAdjudication.model_validate(content)
+            model_draft = model_result.final_answer
+            draft = AnswerDraft(
+                abstained=model_draft.abstained,
+                abstention_reason=model_draft.abstention_reason,
+                answer_claims=[
+                    AnswerClaimDraft(
+                        statement=item.statement,
+                        citations=[
+                            CitationReference(
+                                claim_id=citation_pairs[
+                                    citation.citation_key
+                                ][0],
+                                span_id=citation_pairs[
+                                    citation.citation_key
+                                ][1],
+                            )
+                            for citation in item.citations
+                        ],
+                        statement_type=item.statement_type,
+                        qualification=item.qualification,
+                        relationship_id=(
+                            relationship_pairs[item.relationship_key]
+                            if item.relationship_key
+                            else None
+                        ),
+                    )
+                    for item in model_draft.answer_claims
+                ],
+            )
+            trace = _canonical_manifest(
+                {
+                    "format": "verified-rag-synthesis-adjudication-trace-v1",
+                    "policy_version": TRIPLE_SYNTHESIS_POLICY_VERSION,
+                    "provider": endpoint.public_provenance(),
+                    "provider_protocol": protocol,
+                    "temperature": 0,
+                    "max_output_tokens": role_max_output_tokens(
+                        self.settings, "adjudication"
+                    ),
+                    "request_controls": request_controls,
+                    "candidate_numbers": model_result.candidate_numbers,
+                    "decision": model_result.decision,
+                    "rationale": model_result.rationale,
+                    "prompt": prompt,
+                    "prompt_sha256": hashlib.sha256(
+                        prompt.encode("utf-8")
+                    ).hexdigest(),
+                    "response_schema": response_schema,
+                    "response_schema_sha256": hashlib.sha256(
+                        canonical_json(response_schema).encode("utf-8")
+                    ).hexdigest(),
+                    "raw_output": raw_content,
+                    "parsed_output": content,
+                    "usage": envelope.get("usage"),
+                }
+            )
+            return AnswerAdjudicationResult(
+                draft=draft,
+                decision=model_result.decision,
+                candidate_numbers=tuple(model_result.candidate_numbers),
+                rationale=model_result.rationale,
+                trace=trace,
+            )
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise AnswerValidationError(
+                f"Synthesis adjudication output failed its contract: {exc}"
             ) from exc
 
 
@@ -996,6 +1353,7 @@ class AskService:
         settings: Settings,
         provider: AnswerProvider | None = None,
         retriever: SinglePaperRetriever | None = None,
+        source_summary_provider: SourceSummaryProvider | None = None,
     ):
         self.database = database
         self.settings = settings
@@ -1006,9 +1364,31 @@ class AskService:
             self.retriever,
         )
         self.lookup = LookupService(database)
+        self.source_summary = EvidenceSummaryService(
+            database,
+            settings,
+            source_summary_provider,
+        )
 
     @staticmethod
     def question_guide(resolved: dict[str, object]) -> dict[str, object]:
+        extraction = resolved.get("extraction") or {}
+        if extraction.get("extraction_mode") == "parser_grounded":
+            return {
+                "available_topics": [
+                    "methods",
+                    "reported results",
+                    "data",
+                    "limitations",
+                    "tables and formulas",
+                ],
+                "pending_review_topics": [],
+                "suggested_questions": [
+                    "What method does this paper report?",
+                    "What results does this paper report?",
+                    "What limitations do the authors state?",
+                ],
+            }
         coverage = resolved.get("coverage") or {}
         active_kinds = list(coverage.get("active_claim_kinds") or [])
         excluded_kinds = list(coverage.get("excluded_claim_kinds") or [])
@@ -1020,6 +1400,15 @@ class AskService:
 
     def ask(self, *, paper: str, question: str) -> dict[str, object]:
         resolved = self.lookup.lookup(paper)
+        if (
+            resolved.get("extraction")
+            and resolved["extraction"].get("extraction_mode")
+            == "parser_grounded"
+        ):
+            return self.source_summary.ask_single(
+                resolved=resolved,
+                question=question,
+            )
         ledger = self.retriever.retrieve(resolved, question)
         guide = self.question_guide(resolved)
         retrieval = {
@@ -1131,6 +1520,17 @@ class AskService:
         for candidate in selected:
             paper_id = str(candidate["paper_id"])
             resolved_papers.append(self.lookup.lookup(paper_id))
+        if resolved_papers and all(
+            resolved.get("extraction")
+            and resolved["extraction"].get("extraction_mode")
+            == "parser_grounded"
+            for resolved in resolved_papers
+        ):
+            return self.source_summary.ask_corpus(
+                question=question,
+                coverage=coverage,
+                resolved_papers=resolved_papers,
+            )
         evidence_ledger = self.corpus_ledger.build(
             question=question,
             coverage=coverage,
@@ -1174,45 +1574,42 @@ class AskService:
             coverage=coverage,
             retrieval=retrieval,
         )
+        paper_scope = {
+            "scope": "selected_active_papers",
+            "ledger_manifest_sha256": evidence_ledger["manifest_sha256"],
+            "papers": [
+                {
+                    "paper_id": resolved["paper"]["paper_id"],
+                    "title": resolved["paper"]["title"],
+                    "authors": resolved["paper"]["authors"],
+                }
+                for resolved in resolved_papers
+            ],
+            "relationship_candidates": evidence_ledger[
+                "relationship_candidates"
+            ],
+        }
         try:
             if ledger:
-                try:
-                    generated = self.provider.answer(
-                        question=question,
-                        paper={
-                            "scope": "selected_active_papers",
-                            "ledger_manifest_sha256": evidence_ledger[
-                                "manifest_sha256"
-                            ],
-                            "papers": [
-                                {
-                                    "paper_id": resolved["paper"]["paper_id"],
-                                    "title": resolved["paper"]["title"],
-                                    "authors": resolved["paper"]["authors"],
-                                }
-                                for resolved in resolved_papers
-                            ],
-                            "relationship_candidates": evidence_ledger[
-                                "relationship_candidates"
-                            ],
-                        },
-                        ledger=ledger,
-                    )
-                    draft, trace = self._unwrap_generation(
-                        generated,
-                        self.provider,
-                    )
-                    retrieval["synthesis_trace"] = trace
-                except AnswerValidationError:
-                    retrieval["answer_resolution"] = "invalid_model_output_abstained"
-                    draft = AnswerDraft(
-                        abstained=True,
-                        abstention_reason=(
-                            "I found potentially relevant verified evidence across the "
-                            "selected papers, but the local answer model did not produce "
-                            "a safely cited synthesis. Nothing was guessed."
-                        ),
-                    )
+                (
+                    draft,
+                    candidate_manifest,
+                    adjudication_manifest,
+                    compatibility_trace,
+                ) = self._triple_synthesize(
+                    question=question,
+                    paper=paper_scope,
+                    ledger=ledger,
+                    relationships=list(
+                        evidence_ledger["relationship_candidates"]
+                    ),
+                )
+                retrieval["triple_synthesis"] = candidate_manifest
+                retrieval["synthesis_adjudication"] = adjudication_manifest
+                retrieval["synthesis_trace"] = compatibility_trace
+                retrieval["answer_resolution"] = str(
+                    adjudication_manifest["status"]
+                )
             elif not synthesis_eligible:
                 draft = AnswerDraft(
                     abstained=True,
@@ -1274,6 +1671,31 @@ class AskService:
                 step_name="Q_synthesis_answer",
             )
             raise
+        automatic_review: dict[str, object] | None = None
+        automatic_review_error: str | None = None
+        try:
+            from verified_rag.answer_review import AnswerReviewService
+
+            automatic_review = AnswerReviewService(self.database).review(
+                query_run_id
+            )
+        except Exception as exc:  # noqa: BLE001 - automatic review must fail closed
+            automatic_review_error = type(exc).__name__
+            with self.database.connection() as connection, connection:
+                connection.execute(
+                    "UPDATE query_runs SET reviewer_status = "
+                    "'answer_review_failed' WHERE query_run_id = ?",
+                    (query_run_id,),
+                )
+        reviewer_status = (
+            f"answer_review_{automatic_review['status']}"
+            if automatic_review is not None
+            else (
+                "answer_review_failed"
+                if automatic_review_error is not None
+                else "unreviewed_trial"
+            )
+        )
         return {
             "query_run_id": query_run_id,
             "pipeline_run_id": run_id,
@@ -1289,7 +1711,13 @@ class AskService:
             "answer_claims": answer_claims,
             "abstained": draft.abstained,
             "abstention_reason": draft.abstention_reason,
-            "reviewer_status": "unreviewed_trial",
+            "reviewer_status": reviewer_status,
+            "automatic_review": automatic_review,
+            "automatic_review_error": automatic_review_error,
+            "verified": (
+                automatic_review is not None
+                and automatic_review["status"] == "passed"
+            ),
             "coverage": coverage,
             "retrieval": retrieval,
             "suggested_questions": [
@@ -1298,6 +1726,283 @@ class AskService:
                 "How do the papers differ?",
             ],
         }
+
+    def _triple_synthesize(
+        self,
+        *,
+        question: str,
+        paper: dict[str, object],
+        ledger: list[dict[str, object]],
+        relationships: list[dict[str, object]],
+    ) -> tuple[
+        AnswerDraft,
+        dict[str, object],
+        dict[str, object],
+        dict[str, object],
+    ]:
+        accepted: list[tuple[int, AnswerDraft]] = []
+        candidate_records: list[dict[str, object]] = []
+        candidate_method = getattr(self.provider, "answer_candidate", None)
+        for candidate_number, perspective in enumerate(
+            SYNTHESIS_CANDIDATE_ROLES, start=1
+        ):
+            try:
+                if callable(candidate_method):
+                    generated = candidate_method(
+                        question=question,
+                        paper=paper,
+                        ledger=ledger,
+                        perspective=perspective,
+                    )
+                else:
+                    generated = self.provider.answer(
+                        question=question,
+                        paper=paper,
+                        ledger=ledger,
+                    )
+                candidate, trace = self._unwrap_generation(
+                    generated,
+                    self.provider,
+                )
+                assembled = self._validate_and_assemble(
+                    candidate,
+                    ledger,
+                    relationships=relationships,
+                )
+                final_manifest = self._final_answer_manifest(
+                    draft=candidate,
+                    answer_claims=assembled,
+                    ledger_manifest_sha256=str(
+                        paper["ledger_manifest_sha256"]
+                    ),
+                )
+                accepted.append((candidate_number, candidate))
+                candidate_records.append(
+                    _canonical_manifest(
+                        {
+                            "candidate_number": candidate_number,
+                            "perspective": perspective,
+                            "status": "accepted",
+                            "trace": trace,
+                            "final_answer_manifest": final_manifest,
+                        }
+                    )
+                )
+            except AnswerGenerationError as exc:
+                candidate_records.append(
+                    _canonical_manifest(
+                        {
+                            "candidate_number": candidate_number,
+                            "perspective": perspective,
+                            "status": "rejected",
+                            "error_code": exc.code,
+                            "error_type": type(exc).__name__,
+                        }
+                    )
+                )
+
+        candidate_manifest = _canonical_manifest(
+            {
+                "format": "verified-rag-triple-synthesis-v1",
+                "policy_version": TRIPLE_SYNTHESIS_POLICY_VERSION,
+                "execution": "sequential_single_resident_model",
+                "candidate_count": len(SYNTHESIS_CANDIDATE_ROLES),
+                "accepted_candidate_count": len(accepted),
+                "ledger_manifest_sha256": paper["ledger_manifest_sha256"],
+                "candidates": candidate_records,
+            }
+        )
+
+        adjudicator = getattr(self.provider, "adjudicate", None)
+        if accepted and callable(adjudicator):
+            try:
+                adjudicated = adjudicator(
+                    question=question,
+                    paper=paper,
+                    ledger=ledger,
+                    candidates=accepted,
+                )
+                accepted_numbers = {
+                    candidate_number for candidate_number, _draft in accepted
+                }
+                if not set(adjudicated.candidate_numbers).issubset(
+                    accepted_numbers
+                ):
+                    raise AnswerValidationError(
+                        "The adjudicator referenced a rejected candidate."
+                    )
+                final_claims = self._validate_and_assemble(
+                    adjudicated.draft,
+                    ledger,
+                    relationships=relationships,
+                )
+                final_manifest = self._final_answer_manifest(
+                    draft=adjudicated.draft,
+                    answer_claims=final_claims,
+                    ledger_manifest_sha256=str(
+                        paper["ledger_manifest_sha256"]
+                    ),
+                )
+                if adjudicated.decision == "select":
+                    selected = dict(accepted)[
+                        adjudicated.candidate_numbers[0]
+                    ]
+                    if (
+                        canonical_json(selected.model_dump(mode="json"))
+                        != canonical_json(
+                            adjudicated.draft.model_dump(mode="json")
+                        )
+                    ):
+                        raise AnswerValidationError(
+                            "A select adjudication altered the selected candidate."
+                        )
+                adjudication_manifest = _canonical_manifest(
+                    {
+                        "format": "verified-rag-synthesis-adjudication-v1",
+                        "policy_version": TRIPLE_SYNTHESIS_POLICY_VERSION,
+                        "status": "adjudication_passed",
+                        "decision": adjudicated.decision,
+                        "candidate_numbers": list(
+                            adjudicated.candidate_numbers
+                        ),
+                        "rationale": adjudicated.rationale,
+                        "candidate_manifest_sha256": candidate_manifest[
+                            "manifest_sha256"
+                        ],
+                        "ledger_manifest_sha256": paper[
+                            "ledger_manifest_sha256"
+                        ],
+                        "final_answer_manifest_sha256": final_manifest[
+                            "manifest_sha256"
+                        ],
+                        "trace": adjudicated.trace,
+                    }
+                )
+                return (
+                    adjudicated.draft,
+                    candidate_manifest,
+                    adjudication_manifest,
+                    adjudicated.trace,
+                )
+            except AnswerGenerationError:
+                pass
+
+        (
+            fallback_draft,
+            fallback_decision,
+            fallback_numbers,
+            fallback_reason,
+            fallback_trace,
+        ) = self._deterministic_adjudication(accepted)
+        fallback_claims = self._validate_and_assemble(
+            fallback_draft,
+            ledger,
+            relationships=relationships,
+        )
+        fallback_final = self._final_answer_manifest(
+            draft=fallback_draft,
+            answer_claims=fallback_claims,
+            ledger_manifest_sha256=str(paper["ledger_manifest_sha256"]),
+        )
+        adjudication_manifest = _canonical_manifest(
+            {
+                "format": "verified-rag-synthesis-adjudication-v1",
+                "policy_version": TRIPLE_SYNTHESIS_POLICY_VERSION,
+                "status": (
+                    "deterministic_consensus_passed"
+                    if fallback_decision == "select"
+                    else "safe_abstention"
+                ),
+                "decision": fallback_decision,
+                "candidate_numbers": fallback_numbers,
+                "rationale": fallback_reason,
+                "candidate_manifest_sha256": candidate_manifest[
+                    "manifest_sha256"
+                ],
+                "ledger_manifest_sha256": paper["ledger_manifest_sha256"],
+                "final_answer_manifest_sha256": fallback_final[
+                    "manifest_sha256"
+                ],
+                "trace": fallback_trace,
+            }
+        )
+        compatibility_trace = (
+            next(
+                (
+                    record["trace"]
+                    for record in candidate_records
+                    if record["candidate_number"] in fallback_numbers
+                    and record["status"] == "accepted"
+                ),
+                fallback_trace,
+            )
+            if fallback_decision == "select"
+            else fallback_trace
+        )
+        return (
+            fallback_draft,
+            candidate_manifest,
+            adjudication_manifest,
+            compatibility_trace,
+        )
+
+    @staticmethod
+    def _deterministic_adjudication(
+        accepted: list[tuple[int, AnswerDraft]],
+    ) -> tuple[
+        AnswerDraft,
+        Literal["select", "abstain"],
+        list[int],
+        str,
+        dict[str, object],
+    ]:
+        by_payload: dict[str, list[tuple[int, AnswerDraft]]] = {}
+        for candidate_number, draft in accepted:
+            key = canonical_json(draft.model_dump(mode="json"))
+            by_payload.setdefault(key, []).append((candidate_number, draft))
+        consensus = sorted(
+            by_payload.values(),
+            key=lambda group: (-len(group), group[0][0]),
+        )
+        if consensus and len(consensus[0]) >= 2:
+            numbers = [number for number, _draft in consensus[0]]
+            trace = AskService._non_model_trace(
+                "two_of_three_exact_consensus",
+                "DeterministicLedgerAdjudicator",
+            )
+            return (
+                consensus[0][0][1],
+                "select",
+                [numbers[0]],
+                (
+                    "At least two independently generated candidates were "
+                    "byte-identical after schema normalization and passed the "
+                    "ledger guard."
+                ),
+                trace,
+            )
+        draft = AnswerDraft(
+            abstained=True,
+            abstention_reason=(
+                "The independent local synthesis passes did not reach a safely "
+                "adjudicated answer. The system abstained rather than selecting an "
+                "unsupported or unresolved candidate."
+            ),
+        )
+        trace = AskService._non_model_trace(
+            "no_safe_candidate_consensus",
+            "DeterministicLedgerAdjudicator",
+        )
+        return (
+            draft,
+            "abstain",
+            [number for number, _draft in accepted] or [1],
+            (
+                "No two accepted candidates were identical and the model "
+                "adjudicator did not return a valid ledger-grounded result."
+            ),
+            trace,
+        )
 
     @staticmethod
     def _unwrap_generation(
@@ -1806,6 +2511,23 @@ class AskService:
                 """,
                 (query_run_id,),
             ).fetchall()
+            source_rows = connection.execute(
+                """
+                SELECT statement.statement_key, statement.statement_text,
+                       statement.paper_id, statement.source_fidelity_status,
+                       citation.evidence_object_id, object.page_start,
+                       object.object_kind
+                FROM source_summary_statements statement
+                JOIN source_summary_citations citation
+                  ON citation.query_run_id = statement.query_run_id
+                 AND citation.statement_key = statement.statement_key
+                JOIN evidence_objects object
+                  ON object.evidence_object_id = citation.evidence_object_id
+                WHERE statement.query_run_id = ?
+                ORDER BY statement.statement_key, citation.evidence_object_id
+                """,
+                (query_run_id,),
+            ).fetchall()
             review_rows = connection.execute(
                 """
                 SELECT answer_review_run_id, policy_version, status,
@@ -1842,6 +2564,29 @@ class AskService:
                     "claim_id": row["claim_id"],
                     "span_id": row["span_id"],
                     "reviewer_verdict": row["reviewer_verdict"],
+                }
+            )
+        for row in source_rows:
+            item = grouped.setdefault(
+                row["statement_key"],
+                {
+                    "answer_claim_key": row["statement_key"],
+                    "statement_key": row["statement_key"],
+                    "statement": row["statement_text"],
+                    "paper_id": row["paper_id"],
+                    "statement_type": "paper_report",
+                    "source_fidelity_status": row["source_fidelity_status"],
+                    "citations": [],
+                },
+            )
+            item["citations"].append(
+                {
+                    "evidence_object_id": row["evidence_object_id"],
+                    "claim_id": row["evidence_object_id"],
+                    "span_id": row["evidence_object_id"],
+                    "page_start": row["page_start"],
+                    "object_kind": row["object_kind"],
+                    "reviewer_verdict": None,
                 }
             )
         result = dict(query)

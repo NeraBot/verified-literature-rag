@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 import pytest
+
 from verified_rag.benchmark_manifest import (
     load_benchmark_manifest,
     validate_benchmark_manifest,
@@ -14,7 +15,6 @@ from verified_rag.parser_gold import (
     load_parser_gold,
     validate_parser_gold_sources,
 )
-
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 CORPUS = (

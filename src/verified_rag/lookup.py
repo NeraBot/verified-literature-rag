@@ -42,7 +42,8 @@ class LookupService:
             extraction = connection.execute(
                 """
                 SELECT extraction_id, document_version_id, run_id, parse_id,
-                       prompt_version, model_config_version, navigation_summary, created_at
+                       prompt_version, model_config_version, navigation_summary,
+                       extraction_mode, created_at
                 FROM extractions WHERE paper_id = ? AND is_current = 1
                 """,
                 (paper["paper_id"],),
@@ -72,11 +73,30 @@ class LookupService:
                 }
                 - set(active_kinds)
             )
+            evidence_objects = [
+                {
+                    **dict(row),
+                    "bbox": json.loads(row["bbox_json"]),
+                }
+                for row in connection.execute(
+                    """
+                    SELECT evidence_object_id, object_kind, display_text,
+                           page_start, page_end, bbox_json, source_authority,
+                           verification_state, verified_at
+                    FROM current_evidence_objects
+                    WHERE paper_id = ? AND verification_state = 'accepted'
+                    ORDER BY page_start, object_kind, evidence_object_id
+                    LIMIT 500
+                    """,
+                    (paper["paper_id"],),
+                )
+            ]
         return {
             "paper": {**dict(paper), "authors": json.loads(paper["authors_json"])},
             "extraction": dict(extraction) if extraction else None,
             "claims": claims,
             "study_attributes": attributes,
+            "evidence_objects": evidence_objects,
             "coverage": {
                 "active_claim_kinds": active_kinds,
                 "excluded_claim_kinds": excluded_kinds,
@@ -182,6 +202,13 @@ class LookupService:
         return list(claims.values())
 
     def evidence_detail(self, span_id: str) -> dict[str, object]:
+        if span_id.startswith("eo-"):
+            from verified_rag.evidence_objects import EvidenceObjectService
+
+            try:
+                return EvidenceObjectService(self.database).detail(span_id)
+            except KeyError as exc:
+                raise PaperNotFound(span_id) from exc
         with self.database.connection() as connection:
             row = connection.execute(
                 """

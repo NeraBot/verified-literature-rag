@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from conftest import make_pdf
+
 from verified_rag.pdf_probe import inspect_pdf
 from verified_rag.pdf_render import render_pdf_page
 

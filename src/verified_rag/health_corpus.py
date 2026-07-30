@@ -18,7 +18,6 @@ from verified_rag.retrieval import EmbeddingProvider
 from verified_rag.uploads import UploadService
 from verified_rag.verification import requeue_failed_verification
 
-
 HEALTH_CORPUS_VERSION = "dialogue-retrieval-v1"
 
 
@@ -980,7 +979,7 @@ class Phase2HealthHarness:
                 if relevance_checked
                 else set()
             )
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - each health case reports its error
             return {
                 "question_id": row["question_id"],
                 "kind": row["kind"],

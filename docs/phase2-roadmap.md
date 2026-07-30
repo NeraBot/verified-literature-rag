@@ -11,7 +11,9 @@ critical defects that block Phase 2.
 The following Phase 2 foundations are already implemented and tested:
 
 - versioned, embedded LanceDB corpus generations;
-- dense and full-text chunk, verified-evidence, and summary channels;
+- dense and full-text chunk, parser-source, verified-evidence, and summary
+  channels;
+- a model-free parser-grounded I2 activation path for normal ingestion;
 - structured verified-claim retrieval;
 - paper-level reciprocal-rank fusion with channel provenance;
 - SQLite filtering through the active paper/run boundary;
@@ -139,7 +141,7 @@ verified claims. See
 
 ## P2.5 — Phase 2 evaluation and activation
 
-Status: **planned**
+Status: **complete on the frozen six-case development suite; alpha-eligible**
 
 Evaluate the full path separately by component:
 
@@ -156,12 +158,304 @@ Parser unseen gold remains a separate promotion dependency. Phase 2 development
 may proceed on verified claims and deterministic fixtures, but final end-to-end
 promotion must disclose that parser generalization is still pending.
 
-## Immediate work order
+Closeout: `phase2-component-evaluation-v1` binds a six-case suite and its
+observations by SHA-256, measures every component separately, records resource
+accounting, and persists immutable activation reports. All 14 development gates
+pass; alpha activation is allowed with disclosure, while production promotion
+remains false because the split is development and parser validation is still
+pending. See
+[`p2-5-phase2-evaluation-activation-2026-07-28.md`](p2-5-phase2-evaluation-activation-2026-07-28.md).
 
-1. define the P2.5 component evaluation manifest and frozen fixture boundary;
-2. measure retrieval, coverage, evidence, synthesis, and reviewer metrics
-   separately;
-3. run negative controls and resource/latency accounting before activation.
+## P2.6 - Access-equitable local inference
 
-Parser unseen-gold promotion remains a separate dependency and is not inferred
-from Phase 2 development fixtures.
+Status: **implementation complete through P2.6c with the first P2.6e
+user-facing setup slice; clean profile matrix and packaging validation
+pending**
+
+Make portable, standard, and workstation installations first-class local
+deployment profiles. Hardware capacity may change model size, context packing,
+batch width, processing time, and review burden; it may not change the
+application's citation, provenance, qualification, contradiction, review, or
+abstention standards.
+
+Build on the existing evidence-unit checkpoints and deterministic merge path:
+
+- add a versioned local model-profile registry with exact artifact digests,
+  maximum/native reasoning, runtime limits, and certification state;
+- distinguish total-system-memory profiles from model-process budgets and
+  select profiles using measured RAM, VRAM, disk, context, and runtime
+  headroom;
+- add recommended-one, custom, install-all, later-download, and safe-removal
+  model-management flows under one application build;
+- make portable extraction smaller and sequential, with focused multi-pass
+  work and additional verification instead of weaker gates;
+- preserve paper coverage through deterministic sub-batches when a smaller
+  context cannot hold the complete evidence ledger;
+- enforce loopback-only inference and embedding with no cloud model, telemetry,
+  or remote fallback during local alpha operation;
+- persist exact profile, model digest, quantization, context, reasoning state,
+  adaptive strategy, and resolved hardware with every generated result; and
+- certify each exact profile independently on the same real-provider
+  development cases, including interruption/resume, semantic parity, review
+  behavior, peak memory, and wall time.
+
+Gate: one application build supports a CPU-capable portable installation and
+larger local profiles; every profile passes the same source, citation,
+qualification, contradiction, abstention, reviewer, and local-only safety
+floor; measured memory stays inside its declared hardware boundary; and users
+can install one model, all compatible models, or another model later without
+invalidating prior records.
+
+The application now routes an unconfigured first launch to `/models`. The
+hardware-aware page exposes recommended, compatible-pack, and individual
+profile flows; installed/active/candidate/certified state; exact local artifact
+digests; local-only provider status; and the actionable alpha-readiness gates.
+Once a profile is selected, the root route returns to the normal Ask workflow.
+
+The complete change map and staged work order are defined in
+[`p2-6-access-equitable-local-inference.md`](p2-6-access-equitable-local-inference.md).
+
+## P2.7 — Triple synthesis and ledger adjudication
+
+Status: **implemented and complete on deterministic/adversarial fixtures;
+standard-profile adjudicator smoke passed; clean profile matrix pending**
+
+Corpus synthesis now runs three independent sequential passes over the same
+immutable ledger:
+
+1. a direct, minimal synthesis;
+2. a skeptical pass that favors qualification and abstention; and
+3. a coverage pass that checks every supported selected paper.
+
+Every candidate crosses the P2.3 deterministic ledger guard independently.
+Accepted candidates then enter a separate schema-constrained adjudication
+request that can select, merge, correct by ledger-supported restatement, or
+abstain. The adjudicated result crosses the deterministic guard again. If the
+adjudicator is unavailable or invalid, only an exact two-of-three normalized
+consensus can pass; disagreement fails closed to abstention.
+
+The query persists hashed candidate, trace, adjudication, ledger, and final
+answer bindings. P2.4 review now runs automatically after corpus-answer
+persistence and rechecks the new bindings. The user-facing app labels only a
+passed automatic review as a ledger-reviewed answer.
+
+All passes execute sequentially through one selected local profile, preserving
+the 8 GiB access-equity path at the cost of latency rather than weaker
+correctness. See
+[`p2-7-triple-synthesis-ledger-adjudication-2026-07-29.md`](p2-7-triple-synthesis-ledger-adjudication-2026-07-29.md).
+
+The real standard-profile adjudicator completed locally in 129.117 seconds
+with a schema-valid, ledger-cited selection under enforced 8,192-token context
+and high reasoning. Managed synthesis calls now use Ollama's native local chat
+transport because its OpenAI-compatible endpoint cannot enforce context size.
+
+Gate: the clean P2.6 profile matrix must measure all four local generation
+calls, final review behavior, latency, and peak memory. Deterministic fixtures
+or a single standard-profile smoke do not certify the installed 4B, 9B, or
+27B artifacts.
+
+## Pre-alpha ingestion redesign — Parser-first I2
+
+Status: **implemented, focused tests passed, and isolated Adam canary passed**
+
+Normal ingestion now treats the immutable I1 parse as the authoritative source
+representation. I2 records a checksum-bound parser-grounded extraction
+boundary without calling a language model, then proceeds directly to I6
+activation and hybrid indexing. The index contains prose chunks plus structured
+parser tables and notes, each with explicit source authority and a
+`parser_grounded` trust label.
+
+Semantic claim enrichment is no longer a mandatory second reading of the
+paper. It remains available through an explicit `re_extraction` run, where the
+bounded semantic extractor and I3 verifier populate the formal verified-claim
+ledger. Parser-grounded sources may nominate evidence for retrieval, but they
+are never relabelled as independently verified claims.
+
+An isolated exact-artifact Adam canary reused the completed I1 parse, made zero
+generation requests, activated 72 chunks and 32 structured parser-source
+records, built the local BGE-M3 index, and returned Adam through lexical and
+dense retrieval. The warm run completed I2 in 0.049 seconds, I6 in 0.082
+seconds, indexing in 6.539 seconds, and retrieval in 0.994 seconds. No live
+database, corpus generation, parser artifact, or gold file was modified.
+
+P2.7A closes the former source-grounded answer boundary with immutable evidence
+objects, deterministic I3 state transitions, accepted-object indexing, and
+direct evidence-object citations. Parser-only records can now support
+source-faithful answers without being relabelled as semantic claims.
+
+## P2.7A — Evidence-first retrieval and summarization realignment
+
+Status: **implementation complete; alpha promotion blocked on stress rerun**
+
+P2.7A realigns the product around a high-trust, local, promptable research
+database. I1 parser objects become first-class evidence after deterministic
+source-fidelity verification or human review. Normal ingestion remains
+generation-free; ambiguous objects are routed to review rather than being
+reparsed by a language model.
+
+At query time, hybrid retrieval assembles a temporary ledger from accepted
+source objects. Generation is limited to citation-bound summarization of
+explicit source content. The system may retrieve, quote, compress, and report
+what multiple papers state with attribution, but it does not judge validity,
+infer causality, reconcile disagreement, or draw scientific conclusions for
+the user.
+
+This milestone supersedes semantic-claim enrichment as a prerequisite for
+answers while preserving legacy claims as inspectable provenance. The complete
+schema, ingestion, verification, indexing, summarization, UX, access-equity,
+migration, and acceptance checklist is in
+[`p2-7a-evidence-first-realignment.md`](p2-7a-evidence-first-realignment.md).
+
+Gate: every factual summary statement must cite accepted evidence objects;
+normal ingestion must make zero model requests; ambiguous objects must fail
+closed to review; queries must target 60 seconds and terminate by 120 seconds;
+and the evidence and safety boundary must remain identical across 8, 16, and
+32 GiB profiles with zero off-device requests.
+
+Implemented checkpoint:
+
+- migration 20 adds immutable evidence objects, append-only state events,
+  review links, human-correction supersession, and source-summary citations;
+- normal I2 admits parser objects with zero model requests and I3 applies
+  deterministic fidelity/review routing before I6 activation;
+- accepted objects feed lexical and dense source channels; needs-review and
+  quarantined objects cannot support answers;
+- single-paper queries construct exact, citation-bound source answers without
+  a model call when the accepted objects answer directly;
+- multi-paper answers default to deterministic, paper-attributed, extractive
+  construction with the same citation and source guards; an explicitly
+  supplied custom compressor remains bounded and fails safely to excerpts; and
+- API, query detail, evidence inspection, and review decisions expose the new
+  source-fidelity states without rewriting legacy claims.
+
+An isolated Adam run reused the completed I1 parse rather than rerunning the
+parser. I2 through I6 completed in 0.277 seconds, indexing in 13.022 seconds,
+and retrieval in 0.730 seconds. It accepted 107 source objects (67 prose,
+5 algorithm, 32 note, and 3 figure) and held 51 ambiguous objects for review
+(47 formula and 4 figure). The final question, "What is the method of Adam?",
+returned two exact page-1 method statements with one immutable evidence-object
+citation in 0.043 seconds, with zero model and off-device requests.
+
+The clean exact-artifact 8/16/32 GiB matrix, multi-paper component quality,
+interruption/restart/duplicate/review recovery, isolated package installation,
+and live Adam activation gates passed on 2026-07-30. All profiles produced
+identical evidence-state, answer, and citation hashes with zero off-device
+requests. The live API answered Adam in 0.186 seconds and
+the former `alpha-readiness-v3` reported `ready`. Two earlier development attempts to
+compress Adam with the standard 9B model exhausted 120-second and 55-second
+budgets; those failures remain visible and motivated deterministic extraction
+for both single- and multi-paper source answers.
+
+Checksum-disjoint unseen parser validation remains a production-promotion
+dependency. A separate pre-alpha blocker now requires a clean ten-trial
+end-to-end stress rerun after the deterministic coverage, centrality ranking,
+paper-label, review-link, and deadline remediation.
+
+## P2.8 — Retrieval transformation, reranking, and domain adaptation
+
+Status: **planned after the bounded local alpha gate**
+
+P2.8 improves retrieval without weakening the immutable evidence boundary.
+Generated queries, similarity scores, and reranker decisions nominate evidence
+only; they never become evidence and never bypass claim/span verification.
+
+### P2.8a — Provenance-preserving query transformation
+
+- Retain the original user question unchanged as the synthesis question.
+- Generate a bounded set of retrieval-only transformations: terminology
+  expansion, entity resolution, intent-focused phrasing, and decomposed
+  subquestions where justified.
+- Reject transformations that introduce entities, comparisons, causal force,
+  or constraints absent from the original question.
+- Retrieve against the original and transformed forms, fuse ranked lists
+  deterministically, and record which query nominated every candidate.
+- Measure paper and evidence recall separately for the original query,
+  transformed queries, and fused result.
+
+### P2.8b — Local cross-encoder reranking
+
+- Rerank the bounded hybrid-retrieval union using the question and candidate
+  passage jointly.
+- Preserve dense, sparse, metadata, transformation, fusion, and reranker
+  scores as separate provenance fields.
+- Apply the same reranking semantics across hardware profiles. Smaller
+  profiles process deterministic sequential sub-batches rather than silently
+  dropping candidates.
+- Measure recall before reranking, precision/ranking quality after reranking,
+  paper coverage, ledger membership, latency, and memory.
+- Retain the conservative coverage check after reranking.
+
+### P2.8c — Bi-encoder baseline and model decision
+
+- Treat the existing BGE-M3 dense/sparse retrieval path as the initial
+  bi-encoder baseline.
+- Compare any replacement or adapter against frozen retrieval cases before
+  changing the active index model.
+- Require atomic index rebuild and activation, exact model provenance, and
+  rollback compatibility for every embedding-model change.
+
+### P2.8d — Contrastive-training data
+
+- Collect reviewer-confirmed positive question/evidence pairs and explicit
+  hard negatives from alpha retrieval and review outcomes.
+- Include same-paper near misses, terminology-overlap distractors,
+  cross-paper confounders, and candidates demoted by adjudication.
+- Keep development, parser, and future checksum-disjoint promotion gold out of
+  training.
+- Version and checksum the training set independently from all evaluation
+  manifests.
+
+### P2.8e — Contrastive bi-encoder adaptation
+
+- Train only after the independent feedback set is large and diverse enough
+  to justify adaptation.
+- Compare the adapted model with the unchanged BGE-M3 baseline on held-out
+  questions, paper recall, evidence recall, ranking metrics, downstream
+  ledger quality, abstention, and reviewer outcomes.
+- Promote only when gains hold across the portable, standard, and workstation
+  paths without increasing unsafe retrieval escapes.
+
+Gate: P2.8 promotion requires a contamination audit, frozen held-out retrieval
+evaluation, deterministic fusion/reranking provenance, access-equity profile
+parity, and no regression in ledger-grounded answer review.
+
+## Alpha-readiness work order
+
+Completed component gates:
+
+1. exact P2.6 profile/provenance certification for installed 8/16/32 GiB
+   artifacts;
+2. loopback-only local provider and high-reasoning enforcement;
+3. real Adam activation from the completed immutable parse without using gold
+   as runtime evidence;
+4. active BGE-M3/LanceDB corpus indexing and live citation-bound API prompt;
+5. accepted-versus-review evidence separation and append-only review recovery;
+6. isolated package, migration, first-launch, model-setup, restart, and
+   recovery validation; and
+7. historical `alpha-readiness-v3` component status `ready`.
+
+Required before alpha:
+
+- [x] rerun ten isolated upload-to-query trials;
+- [x] obtain 10/10 pipeline completion, exact accepted citations,
+  requested-paper coverage, unsupported-question abstention, local-only
+  execution, and the 120-second cutoff;
+- [x] obtain zero retries, duplicates, off-device requests, and unlinked
+  pending parser reviews;
+- [x] manually audit all ten answers for semantic relevance and disclose that
+  end-user human relevance validation is deferred to alpha; and
+- [x] certify a complete `evidence-first-alpha-promotion-v2` report against
+  the installed 8/16/32 GiB artifact inventory.
+
+During alpha, after that gate passes:
+
+- collect human relevance, usability, retrieval, abstention, and review
+  outcomes without using evaluation gold as training data;
+- keep the 60-second soft target and unconditional 120-second cutoff; and
+- retain checksum-disjoint parser validation as a separate
+  production-promotion dependency.
+
+Release engineering proceeds under
+[`release-engineering-roadmap.md`](release-engineering-roadmap.md). The first
+candidate must be built from the certified source commit and retain the
+local-only, evidence-first, 60/120-second, and exact-artifact boundaries.

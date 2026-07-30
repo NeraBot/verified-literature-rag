@@ -5,9 +5,9 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-
 from conftest import make_pdf
 from test_parsing import VALID_TEI
+
 from verified_rag.cli import build_parser
 from verified_rag.docling import (
     DoclingParse,
@@ -30,7 +30,6 @@ from verified_rag.parsing import (
     SourceBox,
     parse_grobid_tei,
 )
-
 
 BOX = SourceBox(page=1, x=10, y=10, width=100, height=20)
 

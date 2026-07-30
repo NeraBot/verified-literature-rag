@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import time
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 
+import httpx
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import (
     FileResponse,
@@ -13,6 +15,7 @@ from fastapi.responses import (
     Response,
 )
 
+from verified_rag.alpha_readiness import AlphaReadinessService
 from verified_rag.answer_review import (
     AnswerReviewError,
     AnswerReviewService,
@@ -33,23 +36,33 @@ from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
+from verified_rag.model_profiles import LocalModelManager, selected_profile_id
+from verified_rag.parser_first import (
+    ParserGroundedRecoveryError,
+    ParserGroundedRecoveryService,
+)
 from verified_rag.parser_review import ParserReviewError, ParserReviewService
 from verified_rag.pdf_rendering import (
     PdfRenderError,
     render_pdf_page_isolated,
     render_source_region_isolated,
 )
+from verified_rag.phase2_evaluation import Phase2EvaluationHarness
 from verified_rag.retrieval import (
     CorpusCoverageService,
     CorpusIndexError,
     CorpusRetrievalService,
     CoverageCheckError,
+    DeterministicRelevanceProvider,
     EmbeddingProvider,
     OpenAICompatibleEmbeddingProvider,
-    OpenAICompatibleRelevanceProvider,
     RelevanceProvider,
 )
 from verified_rag.review import ManualReviewService, ReviewError
+from verified_rag.source_summary import (
+    SourceSummaryError,
+    SourceSummaryProvider,
+)
 from verified_rag.timing import estimate_run_timing
 from verified_rag.ui import (
     ask_view,
@@ -57,6 +70,7 @@ from verified_rag.ui import (
     evidence_view,
     help_view,
     library_view,
+    models_view,
     paper_view,
     pdf_page_view,
     review_archive_view,
@@ -101,6 +115,7 @@ def create_app(
     answer_provider: AnswerProvider | None = None,
     embedding_provider: EmbeddingProvider | None = None,
     relevance_provider: RelevanceProvider | None = None,
+    source_summary_provider: SourceSummaryProvider | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     database = Database(resolved_settings)
@@ -112,7 +127,12 @@ def create_app(
         app.state.database = database
         app.state.uploads = UploadService(database, resolved_settings)
         app.state.lookup = LookupService(database)
-        app.state.ask = AskService(database, resolved_settings, answer_provider)
+        app.state.ask = AskService(
+            database,
+            resolved_settings,
+            answer_provider,
+            source_summary_provider=source_summary_provider,
+        )
         app.state.answer_review = AnswerReviewService(database)
         app.state.review = ManualReviewService(database, resolved_settings)
         app.state.parser_review = ParserReviewService(database)
@@ -124,10 +144,15 @@ def create_app(
         app.state.coverage = CorpusCoverageService(
             app.state.retrieval,
             resolved_settings,
-            relevance_provider or OpenAICompatibleRelevanceProvider(resolved_settings),
+            relevance_provider or DeterministicRelevanceProvider(),
         )
         app.state.goldens = Phase1GoldenHarness(database)
         app.state.feedback = HumanFeedbackService(database)
+        app.state.phase2_evaluation = Phase2EvaluationHarness(database)
+        app.state.alpha_readiness = AlphaReadinessService(
+            database, resolved_settings
+        )
+        app.state.local_models = LocalModelManager(resolved_settings)
         yield
 
     app = FastAPI(title="Verified Literature RAG", version="0.1.0", lifespan=lifespan)
@@ -153,6 +178,15 @@ def create_app(
         return JSONResponse(
             status_code=exc.http_status,
             content={"detail": {"code": exc.code, "message": exc.message}},
+        )
+
+    @app.exception_handler(SourceSummaryError)
+    async def handle_source_summary_error(
+        _request: Request, exc: SourceSummaryError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.http_status,
+            content={"detail": {"code": exc.code, "message": str(exc)}},
         )
 
     @app.exception_handler(AnswerReviewError)
@@ -222,9 +256,72 @@ def create_app(
     def retrieval_health(request: Request) -> dict[str, object]:
         return HealthCorpusManager(request.app.state.settings).latest_summary()
 
+    @app.get("/api/health/alpha")
+    def alpha_readiness(request: Request) -> dict[str, object]:
+        return request.app.state.alpha_readiness.status()
+
+    @app.get("/api/evaluations/phase2/latest")
+    def latest_phase2_evaluation(request: Request) -> dict[str, object]:
+        latest = request.app.state.phase2_evaluation.latest()
+        if latest is None:
+            raise HTTPException(
+                status_code=404, detail="No Phase 2 evaluation has been run"
+            )
+        return latest
+
+    @app.get("/api/local-models")
+    def local_models(request: Request) -> dict[str, object]:
+        return request.app.state.local_models.inventory()
+
+    @app.post("/api/local-models/{profile_id}/select")
+    def select_local_model(
+        request: Request, profile_id: str
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.local_models.select(profile_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/local-models/{profile_id}/install")
+    def install_local_model(
+        request: Request, profile_id: str
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.local_models.install(profile_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Local model installation failed: {exc}",
+            ) from exc
+
+    @app.delete("/api/local-models/{profile_id}")
+    def remove_local_model(
+        request: Request, profile_id: str
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.local_models.remove(profile_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Local model removal failed: {exc}",
+            ) from exc
+
     @app.get("/", include_in_schema=False)
-    def root() -> RedirectResponse:
-        return RedirectResponse("/ask")
+    def root(request: Request) -> RedirectResponse:
+        destination = (
+            "/models"
+            if selected_profile_id(request.app.state.settings) == "custom"
+            else "/ask"
+        )
+        return RedirectResponse(destination)
+
+    @app.get("/models", response_class=HTMLResponse, include_in_schema=False)
+    def models_page() -> str:
+        return models_view()
 
     @app.get("/ask", response_class=HTMLResponse, include_in_schema=False)
     def ask_page(request: Request) -> str:
@@ -382,7 +479,7 @@ def create_app(
         paper_id: str,
         page: int = Query(default=1, ge=1),
     ) -> str:
-        row, path = _active_pdf(request, paper_id)
+        row, _path = _active_pdf(request, paper_id)
         page_count = int(row["page_count"])
         if page > page_count:
             raise HTTPException(status_code=404, detail="PDF page not found")
@@ -862,6 +959,79 @@ def create_app(
             status_code = 404 if str(exc) == "Run not found" else 409
             raise HTTPException(status_code=status_code, detail=str(exc)) from exc
 
+    @app.post("/api/runs/{run_id}/retry-parse")
+    def retry_parse(request: Request, run_id: str) -> dict[str, object]:
+        """Retry a failed parse checkpoint without creating a duplicate paper or run."""
+        now = utc_now()
+        with request.app.state.database.connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                run = connection.execute(
+                    """
+                    SELECT status, current_step, lease_owner, lease_expires_at
+                    FROM pipeline_runs WHERE run_id = ?
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if run is None:
+                    raise HTTPException(status_code=404, detail="Run not found")
+                if run["status"] != "failed" or run["current_step"] != "I1_parse":
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Only a failed I1 parse can be retried.",
+                    )
+                if run["lease_owner"] is not None or run["lease_expires_at"] is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="The failed parse still has an active worker lease.",
+                    )
+                persisted_parse = connection.execute(
+                    "SELECT 1 FROM document_parses WHERE run_id = ? LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if persisted_parse is not None:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "A parse checkpoint already exists for this run; "
+                            "refusing to create a duplicate."
+                        ),
+                    )
+                connection.execute(
+                    """
+                    UPDATE pipeline_runs
+                    SET status = 'queued', retry_count = 0,
+                        error_code = NULL, error_message = NULL,
+                        finished_at = NULL, updated_at = ?,
+                        cancel_requested = 0, pause_requested = 0
+                    WHERE run_id = ?
+                    """,
+                    (now, run_id),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO pipeline_run_events (
+                      event_id, run_id, event_type, from_status, to_status,
+                      details_json, created_at
+                    ) VALUES (?, ?, 'requeued', 'failed', 'queued', ?, ?)
+                    """,
+                    (
+                        new_id("event"),
+                        run_id,
+                        json.dumps({"step": "I1_parse", "reason": "manual_parse_retry"}),
+                        now,
+                    ),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return {
+            "run_id": run_id,
+            "status": "queued",
+            "current_step": "I1_parse",
+        }
+
     @app.post("/api/runs/{run_id}/retry-extraction", status_code=201)
     def retry_extraction(request: Request, run_id: str) -> dict[str, object]:
         now = utc_now()
@@ -954,6 +1124,19 @@ def create_app(
             "config_version": config_version,
         }
 
+    @app.post("/api/runs/{run_id}/recover-parser-grounded", status_code=201)
+    def recover_parser_grounded(
+        request: Request, run_id: str
+    ) -> dict[str, object]:
+        try:
+            return ParserGroundedRecoveryService(
+                request.app.state.database
+            ).recover(run_id)
+        except ParserGroundedRecoveryError as exc:
+            message = str(exc)
+            status_code = 404 if message == "Source run not found" else 409
+            raise HTTPException(status_code=status_code, detail=message) from exc
+
     @app.get("/api/lookup")
     def lookup(request: Request, paper: str = Query(min_length=1)) -> dict[str, object]:
         try:
@@ -1019,11 +1202,23 @@ def create_app(
 
     @app.post("/api/ask/corpus")
     def ask_corpus(request: Request, payload: CorpusAskRequest) -> dict[str, object]:
+        started = time.monotonic()
         coverage = request.app.state.coverage.check(payload.question)
-        return request.app.state.ask.ask_corpus(
+        result = request.app.state.ask.ask_corpus(
             question=payload.question,
             coverage=coverage,
         )
+        elapsed = round(time.monotonic() - started, 3)
+        result["query_timing"] = {
+            "wall_seconds": elapsed,
+            "soft_target_seconds": 60,
+            "hard_cutoff_seconds": 120,
+            "soft_target_met": elapsed <= 60,
+            "hard_cutoff_met": elapsed <= 120,
+            "extension_used": elapsed > 60,
+            "extension_improvement_recorded": False,
+        }
+        return result
 
     @app.post("/api/reviews/claims/{claim_id}")
     def approve_reviewed_claim(
@@ -1165,7 +1360,7 @@ def create_app(
     @app.post("/api/uploads", status_code=201)
     def upload_pdf(
         request: Request,
-        file: UploadFile = File(...),
+        file: UploadFile = File(...),  # noqa: B008 - FastAPI dependency marker
         title: str | None = Form(default=None),
         authors_json: str = Form(default="[]"),
         doi: str | None = Form(default=None),

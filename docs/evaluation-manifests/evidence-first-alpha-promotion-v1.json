@@ -1,0 +1,94 @@
+{
+  "format": "verified-rag-evidence-first-alpha-promotion-report-v1",
+  "policy_version": "evidence-first-alpha-promotion-v1",
+  "profiles": [
+    {
+      "profile_id": "portable-8g-system-v1",
+      "model": "qwen3.5:4b-q4_K_M",
+      "artifact_digest": "2a654d98e6fba55d452b7043684e9b57a947e393bbffa62485a7aac05ee4eefd",
+      "local_only_verified": true,
+      "off_device_request_count": 0,
+      "reasoning_effort": "high",
+      "ingestion_model_request_count": 0,
+      "evidence_state_sha256": "0d8f67472bc4f95e6ee8dd64d2491df827f413766c9d3a1ec4bb89fd95782c05",
+      "answer_sha256": "fcedd6072cf3d95aa5628fb577e0a628e31bb990975b5768fafe3897b4e47e0e",
+      "citation_sha256": "c82c5cb35a3ac81c9b6ea282ae582b00b97ba1a346dd8d08772c54af470788c1",
+      "single_paper_wall_seconds": 0.0456,
+      "hard_cutoff_enforced": true,
+      "peak_process_memory_bytes": 58466304
+    },
+    {
+      "profile_id": "standard-16g-system-v1",
+      "model": "qwen3.5:9b-q4_K_M",
+      "artifact_digest": "6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7",
+      "local_only_verified": true,
+      "off_device_request_count": 0,
+      "reasoning_effort": "high",
+      "ingestion_model_request_count": 0,
+      "evidence_state_sha256": "0d8f67472bc4f95e6ee8dd64d2491df827f413766c9d3a1ec4bb89fd95782c05",
+      "answer_sha256": "fcedd6072cf3d95aa5628fb577e0a628e31bb990975b5768fafe3897b4e47e0e",
+      "citation_sha256": "c82c5cb35a3ac81c9b6ea282ae582b00b97ba1a346dd8d08772c54af470788c1",
+      "single_paper_wall_seconds": 0.0423,
+      "hard_cutoff_enforced": true,
+      "peak_process_memory_bytes": 58630144
+    },
+    {
+      "profile_id": "workstation-32g-system-v1",
+      "model": "qwen3.5:27b-q4_K_M",
+      "artifact_digest": "7653528ba5cba4dd8e19da24aaddc7f4d0b5ecd93571c0825dfd4137958ec06e",
+      "local_only_verified": true,
+      "off_device_request_count": 0,
+      "reasoning_effort": "high",
+      "ingestion_model_request_count": 0,
+      "evidence_state_sha256": "0d8f67472bc4f95e6ee8dd64d2491df827f413766c9d3a1ec4bb89fd95782c05",
+      "answer_sha256": "fcedd6072cf3d95aa5628fb577e0a628e31bb990975b5768fafe3897b4e47e0e",
+      "citation_sha256": "c82c5cb35a3ac81c9b6ea282ae582b00b97ba1a346dd8d08772c54af470788c1",
+      "single_paper_wall_seconds": 0.098,
+      "hard_cutoff_enforced": true,
+      "peak_process_memory_bytes": 57991168
+    }
+  ],
+  "multi_paper": {
+    "paper_count": 2,
+    "every_statement_cited": true,
+    "paper_attribution_preserved": true,
+    "differences_not_resolved": true,
+    "unsupported_question_abstained": true,
+    "model_request_count": 0,
+    "off_device_request_count": 0,
+    "wall_seconds": 0.0908,
+    "soft_target_met": true,
+    "extension_used": false,
+    "extension_improvement_recorded": false,
+    "hard_cutoff_enforced": true
+  },
+  "recovery": {
+    "interruption_resume_passed": true,
+    "restart_passed": true,
+    "duplicate_accepted_record_count": 0,
+    "review_refresh_passed": true,
+    "rollback_passed": true,
+    "migration_upgrade_passed": true
+  },
+  "package": {
+    "wheel_built": true,
+    "clean_install_passed": true,
+    "migrations_passed": true,
+    "first_launch_passed": true,
+    "model_setup_flows_passed": true,
+    "ingestion_passed": true,
+    "query_passed": true,
+    "restart_passed": true,
+    "recovery_passed": true
+  },
+  "full_test_suite_passed": true,
+  "lint_passed": true,
+  "diff_check_passed": true,
+  "unseen_production_validation_pending": true,
+  "notes": [
+    "Development alpha certification only; unseen production validation remains pending.",
+    "Adam I1 artifacts and parser gold were not rerun or modified.",
+    "Parser-grounded single- and multi-paper answers used exact accepted source objects with zero model requests.",
+    "The installed-wheel ingestion canary used a local deterministic GROBID fixture inside an isolated data/config root."
+  ]
+}

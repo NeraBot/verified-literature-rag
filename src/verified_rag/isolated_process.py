@@ -5,10 +5,10 @@ import os
 import signal
 import subprocess
 import time
+from collections.abc import Sequence
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
 
 
 class IsolationError(RuntimeError):
@@ -48,7 +48,7 @@ def run_isolated_python(
         stderr=subprocess.PIPE,
         close_fds=True,
         start_new_session=start_new_session,
-        preexec_fn=preexec_fn,
+        preexec_fn=preexec_fn,  # noqa: PLW1509 - POSIX resource limits require it
         creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
     )
     job_handle = None

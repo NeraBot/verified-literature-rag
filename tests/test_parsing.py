@@ -7,8 +7,8 @@ from pathlib import Path
 
 import httpx
 import pytest
-
 from conftest import make_pdf
+
 from verified_rag.config import Settings
 from verified_rag.db import Database
 from verified_rag.parsing import (
@@ -18,9 +18,9 @@ from verified_rag.parsing import (
     PageSurface,
     ParsedFigure,
     ParserOutputLimitExceeded,
+    SourceAnchorFailure,
     SourceBox,
     SpecialistRoutingFailure,
-    SourceAnchorFailure,
     normalize_pixel_box,
     normalize_prose_text,
     parse_grobid_tei,
@@ -29,7 +29,6 @@ from verified_rag.parsing import (
 )
 from verified_rag.uploads import UploadService
 from verified_rag.worker import PipelineWorker, WorkerRepository
-
 
 VALID_TEI = b"""<?xml version="1.0" encoding="UTF-8"?>
 <TEI xmlns="http://www.tei-c.org/ns/1.0">

@@ -20,6 +20,7 @@ PREFIXES = {
     "evaluation": "er",
     "parse": "dp",
     "table": "tb",
+    "note": "nt",
     "reference": "rf",
     "chunk": "ch",
     "verification": "vf",
@@ -42,6 +43,8 @@ PREFIXES = {
     "fixture_candidate": "fc",
     "parser_review": "prv",
     "checkpoint": "ck",
+    "evidence_object": "eo",
+    "evidence_object_event": "eoe",
 }
 
 

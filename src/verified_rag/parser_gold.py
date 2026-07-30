@@ -7,7 +7,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pypdf import PdfReader
 
-
 ParserGoldKind = Literal[
     "table",
     "formula",

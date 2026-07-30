@@ -93,7 +93,7 @@ class StageMeasurement:
     started_write: int | None
 
     @classmethod
-    def start(cls) -> "StageMeasurement":
+    def start(cls) -> StageMeasurement:
         read_bytes, write_bytes = _process_io()
         return cls(time.perf_counter(), os.times(), read_bytes, write_bytes)
 

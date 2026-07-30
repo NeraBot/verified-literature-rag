@@ -18,13 +18,35 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 13}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 21}
     assert retrieval_health.status_code == 200
     assert retrieval_health.json()["configured"] is False
     assert retrieval_health.json()["last_evaluation"] is None
     assert response.status_code == 201
     assert response.json()["status"] == "queued"
     assert response.json()["current_step"] == "I1_parse"
+
+
+def test_first_launch_routes_to_local_model_setup(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        first_launch = client.get("/", follow_redirects=False)
+        models_page = client.get("/models")
+        client.app.state.local_models.select("portable-8g-system-v1")
+        configured_launch = client.get("/", follow_redirects=False)
+
+    assert first_launch.status_code == 307
+    assert first_launch.headers["location"] == "/models"
+    assert models_page.status_code == 200
+    assert "Choose your reasoning engine" in models_page.text
+    assert "Use recommended profile" in models_page.text
+    assert "Install compatible profiles" in models_page.text
+    assert "Installed does not mean certified" in models_page.text
+    assert "Local-only inference is enforced" in models_page.text
+    assert 'href="/models">Local Models</a>' in models_page.text
+    assert "/api/local-models" in models_page.text
+    assert "/api/health/alpha" in models_page.text
+    assert configured_launch.status_code == 307
+    assert configured_launch.headers["location"] == "/ask"
 
 
 def test_retrieval_preview_requires_an_active_corpus_index(settings: Settings) -> None:
@@ -200,3 +222,59 @@ def test_failed_run_exposes_plain_language_help(settings: Settings) -> None:
     assert help_page.status_code == 200
     assert "The paper was deliberately not activated" in help_page.text
     assert uploaded["run_id"] in help_page.text
+
+
+def test_failed_parse_can_be_retried_without_duplicate_run(settings: Settings) -> None:
+    with TestClient(create_app(settings)) as client:
+        uploaded = client.post(
+            "/api/uploads",
+            files={
+                "file": ("paper.pdf", make_pdf(marker="retry parse"), "application/pdf")
+            },
+            data={"title": "Retry parse paper"},
+        ).json()
+        with client.app.state.database.connection() as connection, connection:
+            connection.execute(
+                """
+                UPDATE pipeline_runs
+                SET status = 'failed', retry_count = 1,
+                    error_code = 'permanent_step_failure',
+                    error_message = 'Checkpoint persistence failed.',
+                    finished_at = updated_at
+                WHERE run_id = ?
+                """,
+                (uploaded["run_id"],),
+            )
+
+        retried = client.post(f"/api/runs/{uploaded['run_id']}/retry-parse")
+        repeated = client.post(f"/api/runs/{uploaded['run_id']}/retry-parse")
+
+        with client.app.state.database.connection() as connection:
+            run = connection.execute(
+                """
+                SELECT status, current_step, retry_count, error_code,
+                       error_message, finished_at
+                FROM pipeline_runs WHERE run_id = ?
+                """,
+                (uploaded["run_id"],),
+            ).fetchone()
+            events = connection.execute(
+                """
+                SELECT event_type, from_status, to_status, details_json
+                FROM pipeline_run_events
+                WHERE run_id = ? AND event_type = 'requeued'
+                """,
+                (uploaded["run_id"],),
+            ).fetchall()
+
+    assert retried.status_code == 200
+    assert retried.json() == {
+        "run_id": uploaded["run_id"],
+        "status": "queued",
+        "current_step": "I1_parse",
+    }
+    assert repeated.status_code == 409
+    assert tuple(run) == ("queued", "I1_parse", 0, None, None, None)
+    assert len(events) == 1
+    assert tuple(events[0][:3]) == ("requeued", "failed", "queued")
+    assert '"step": "I1_parse"' in events[0]["details_json"]

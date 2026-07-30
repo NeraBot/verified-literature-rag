@@ -45,7 +45,6 @@ from verified_rag.review_routing import (
 )
 from verified_rag.worker import StepFailure
 
-
 PARSER_AB_PROTOCOL = "parser_ab_v2"
 PARSER_AB_REPLAY_PROTOCOL = "parser_ab_replay_v1"
 
@@ -409,7 +408,7 @@ def _replay_pair(
             "specialist": specialist_summary,
             "comparison": comparison,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - replay must emit an auditable failure
         return {
             "repetition": 1,
             "status": "failed",
@@ -509,7 +508,7 @@ def _run_pair(
         tei_path = attempt_directory / "document.grobid.tei.xml"
         tei_path.write_bytes(parsed.tei_xml)
         baseline = _baseline_summary(parsed, structure_seconds, routing, tei_path)
-    except Exception as exc:  # one failed arm must still produce an auditable report
+    except Exception as exc:  # noqa: BLE001 - preserve an auditable failed arm
         return {
             "repetition": repetition,
             "status": "failed",
@@ -611,7 +610,7 @@ def _run_pair(
             layout_seconds=layout_seconds,
         )
         status = "completed"
-    except Exception as exc:  # retain the successful baseline when Docling fails
+    except Exception as exc:  # noqa: BLE001 - retain a successful baseline
         selection = ConditionalHybridSelection(
             policy_version="grobid-degraded-fallback-v1",
             grobid_table_ordinals=[table.ordinal for table in parsed.tables],
@@ -1755,7 +1754,7 @@ def _probe_pdf(
         raise ValueError("PDF preflight omitted a valid page count")
     profile = payload.get("pdf_profile")
     if not isinstance(profile, dict):
-        raise ValueError("PDF preflight omitted page-level routing signals")
+        raise TypeError("PDF preflight omitted page-level routing signals")
     return page_count, profile
 
 

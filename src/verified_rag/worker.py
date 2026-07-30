@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from threading import Event, Thread
-from typing import Callable, Mapping, Protocol, Sequence
+from typing import Protocol
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
@@ -608,7 +609,7 @@ class PipelineWorker:
             while not stop.wait(self.heartbeat_interval_seconds):
                 try:
                     self.repository.renew_lease(claim)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001 - heartbeat failure is captured
                     heartbeat_errors.append(exc)
                     return
 
@@ -757,7 +758,7 @@ class PipelineWorker:
                 status="cancelled",
             )
             return claim
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - worker boundary records all failures
             self._fail_if_owned(
                 claim,
                 attempt,
@@ -788,7 +789,7 @@ class PipelineWorker:
                 manifest=outcome.artifact_manifest,
             )
             return claim
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - persistence boundary is fail-closed
             self._fail_if_owned(
                 claim,
                 attempt,

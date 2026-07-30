@@ -5,8 +5,8 @@ from io import BytesIO
 from pathlib import Path
 
 import pytest
-
 from conftest import make_pdf
+
 from verified_rag.config import Settings
 from verified_rag.db import Database
 from verified_rag.uploads import (

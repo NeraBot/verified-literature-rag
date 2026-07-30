@@ -10,7 +10,16 @@ from pathlib import Path
 
 import uvicorn
 
+from verified_rag.access_equity import (
+    AccessEquityCertificationService,
+    load_profile_certification_report,
+)
 from verified_rag.activation import I6ActivationHandler
+from verified_rag.alpha_promotion import (
+    AlphaPromotionCertificationService,
+    load_alpha_promotion_report,
+)
+from verified_rag.alpha_readiness import AlphaReadinessService
 from verified_rag.api import create_app
 from verified_rag.benchmark_manifest import (
     load_benchmark_manifest,
@@ -18,6 +27,10 @@ from verified_rag.benchmark_manifest import (
 )
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
+from verified_rag.evidence_objects import (
+    EvidenceObjectService,
+    I3EvidenceFidelityHandler,
+)
 from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.health_corpus import (
@@ -30,11 +43,16 @@ from verified_rag.milestone_benchmark import (
     build_milestone_report,
     compare_hardware_canonical_parity,
 )
+from verified_rag.model_profiles import LocalModelManager
 from verified_rag.operational_quality import build_detection_review_outcomes
 from verified_rag.parser_ab import (
     parser_ab_cli_summary,
     replay_parser_ab,
     run_parser_ab,
+)
+from verified_rag.parser_first import (
+    I2ParserFirstHandler,
+    ParserGroundedRecoveryService,
 )
 from verified_rag.parser_gold import (
     load_parser_gold,
@@ -46,6 +64,11 @@ from verified_rag.parser_scoring import (
     select_evaluation_cases,
 )
 from verified_rag.parsing import I1ParseHandler
+from verified_rag.phase2_evaluation import (
+    Phase2EvaluationHarness,
+    load_phase2_observations,
+    load_phase2_suite,
+)
 from verified_rag.retrieval import (
     CorpusCoverageService,
     CorpusIndexBuilder,
@@ -86,6 +109,87 @@ def build_parser() -> argparse.ArgumentParser:
         "phase2-rebuild-index",
         help="Build and atomically activate the LanceDB corpus retrieval index",
     )
+    phase2_evaluate = subparsers.add_parser(
+        "phase2-evaluate",
+        help="Score and persist a frozen Phase 2 component evaluation",
+    )
+    phase2_evaluate.add_argument("--suite", type=Path, required=True)
+    phase2_evaluate.add_argument("--observations", type=Path, required=True)
+    phase2_evaluate.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional JSON report path",
+    )
+    subparsers.add_parser(
+        "alpha-init",
+        help="Initialize alpha storage and print the remaining readiness blockers",
+    )
+    subparsers.add_parser(
+        "evidence-realign",
+        help=(
+            "Backfill first-class evidence objects from existing parser-grounded "
+            "I1 artifacts without rerunning the parser"
+        ),
+    )
+    parser_grounded_recover = subparsers.add_parser(
+        "parser-grounded-recover",
+        help=(
+            "Reuse a completed immutable I1 parse in a new model-free normal "
+            "ingestion run; never invokes semantic re-extraction"
+        ),
+    )
+    parser_grounded_recover.add_argument("--run-id", required=True)
+    alpha_readiness = subparsers.add_parser(
+        "alpha-readiness",
+        help="Check database, providers, corpus, index, and P2.5 activation",
+    )
+    alpha_readiness.add_argument(
+        "--no-provider-probe",
+        action="store_true",
+        help="Validate configuration without contacting model endpoints",
+    )
+    alpha_certify = subparsers.add_parser(
+        "alpha-promotion-certify",
+        help=(
+            "Validate and persist a complete evidence-first alpha promotion "
+            "report for the exact installed local models"
+        ),
+    )
+    alpha_certify.add_argument("--report", type=Path, required=True)
+    local_models = subparsers.add_parser(
+        "local-models",
+        help="List P2.6 local model profiles and measured compatibility",
+    )
+    local_models.add_argument(
+        "--no-provider-probe",
+        action="store_true",
+        help="Do not contact the loopback Ollama inventory endpoint",
+    )
+    local_model_select = subparsers.add_parser(
+        "local-model-select",
+        help="Select an installed P2.6 profile for subsequent local runs",
+    )
+    local_model_select.add_argument("profile_id")
+    local_model_install = subparsers.add_parser(
+        "local-model-install",
+        help="Download exactly one P2.6 profile through the local Ollama service",
+    )
+    local_model_install.add_argument("profile_id")
+    subparsers.add_parser(
+        "local-model-install-all",
+        help="Download every P2.6 candidate model through local Ollama",
+    )
+    local_model_remove = subparsers.add_parser(
+        "local-model-remove",
+        help="Remove an inactive P2.6 model while preserving application data",
+    )
+    local_model_remove.add_argument("profile_id")
+    local_model_certify = subparsers.add_parser(
+        "local-model-certify",
+        help="Persist a passing clean P2.6 report for an exact installed artifact",
+    )
+    local_model_certify.add_argument("--report", type=Path, required=True)
     subparsers.add_parser(
         "health-corpus-bootstrap",
         help="Download, verify, and register the isolated health fixture corpus",
@@ -274,8 +378,15 @@ def build_worker(database: Database, settings: Settings, owner: str) -> Pipeline
         owner=owner,
         handlers={
             "I1_parse": I1ParseHandler(database, settings),
-            "I2_extract": I2ExtractHandler(database, settings, extraction),
-            "I3_verify": I3VerifyHandler(database, settings, verification),
+            "I2_extract": I2ParserFirstHandler(
+                database,
+                settings,
+                I2ExtractHandler(database, settings, extraction),
+            ),
+            "I3_verify": I3EvidenceFidelityHandler(
+                database,
+                I3VerifyHandler(database, settings, verification),
+            ),
             "I6_activate": I6ActivationHandler(database, settings),
         },
     )
@@ -328,6 +439,101 @@ def main(argv: list[str] | None = None) -> None:
             OpenAICompatibleEmbeddingProvider(settings),
         ).build()
         print(canonical_json(result))
+        return
+    if args.command == "phase2-evaluate":
+        database = Database(settings)
+        database.initialize()
+        report = Phase2EvaluationHarness(database).run(
+            load_phase2_suite(args.suite),
+            load_phase2_observations(args.observations),
+        )
+        if args.output:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(
+                canonical_json(report) + "\n", encoding="utf-8"
+            )
+        print(canonical_json(report))
+        return
+    if args.command == "alpha-init":
+        service = AlphaReadinessService(Database(settings), settings)
+        print(canonical_json(service.initialize()))
+        return
+    if args.command == "evidence-realign":
+        database = Database(settings)
+        database.initialize()
+        print(
+            canonical_json(
+                EvidenceObjectService(database).backfill_parser_grounded()
+            )
+        )
+        return
+    if args.command == "parser-grounded-recover":
+        database = Database(settings)
+        database.initialize()
+        print(
+            canonical_json(
+                ParserGroundedRecoveryService(database).recover(args.run_id)
+            )
+        )
+        return
+    if args.command == "alpha-readiness":
+        service = AlphaReadinessService(Database(settings), settings)
+        print(
+            canonical_json(
+                service.status(probe_providers=not args.no_provider_probe)
+            )
+        )
+        return
+    if args.command == "alpha-promotion-certify":
+        database = Database(settings)
+        database.initialize()
+        service = AlphaPromotionCertificationService(
+            database,
+            LocalModelManager(settings),
+        )
+        print(
+            canonical_json(
+                service.certify(load_alpha_promotion_report(args.report))
+            )
+        )
+        return
+    if args.command == "local-models":
+        manager = LocalModelManager(settings)
+        print(
+            canonical_json(
+                manager.inventory(probe=not args.no_provider_probe)
+            )
+        )
+        return
+    if args.command == "local-model-select":
+        manager = LocalModelManager(settings)
+        print(canonical_json(manager.select(args.profile_id)))
+        return
+    if args.command == "local-model-install":
+        manager = LocalModelManager(settings)
+        print(canonical_json(manager.install(args.profile_id)))
+        return
+    if args.command == "local-model-install-all":
+        manager = LocalModelManager(settings)
+        print(canonical_json(manager.install_all()))
+        return
+    if args.command == "local-model-remove":
+        manager = LocalModelManager(settings)
+        print(canonical_json(manager.remove(args.profile_id)))
+        return
+    if args.command == "local-model-certify":
+        database = Database(settings)
+        database.initialize()
+        service = AccessEquityCertificationService(
+            database, LocalModelManager(settings)
+        )
+        print(
+            canonical_json(
+                service.certify(
+                    load_profile_certification_report(args.report)
+                )
+            )
+        )
         return
     if args.command == "health-corpus-bootstrap":
         manager = HealthCorpusManager(settings)

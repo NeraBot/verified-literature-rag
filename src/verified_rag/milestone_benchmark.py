@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from verified_rag.config import canonical_json
 from verified_rag.operational_quality import score_review_routing
 
-
 CANONICAL_ARM = "grobid_plus_selective_docling"
 HARDWARE_PARITY_POLICY = "hardware-canonical-parity-v2"
 HARDWARE_PARITY_BBOX_DECIMALS = 5

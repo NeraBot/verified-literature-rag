@@ -1,0 +1,126 @@
+{
+  "format": "verified-rag-phase2-evaluation-observations-v1",
+  "suite_id": "p2-5-development-v1",
+  "cases": [
+    {
+      "case_id": "method-single-paper",
+      "retrieved_paper_ids": ["paper-a"],
+      "selected_paper_ids": ["paper-a"],
+      "evidence_claim_ids": ["claim-a-method"],
+      "statement_support": [true],
+      "citation_completeness": [true],
+      "abstained": false,
+      "review_status": "passed",
+      "resources": {
+        "wall_seconds": 0.12,
+        "model_calls": 2,
+        "prompt_tokens": 180,
+        "completion_tokens": 35,
+        "cpu_seconds": 0.04,
+        "gpu_seconds": 0.0,
+        "peak_memory_bytes": 67108864
+      }
+    },
+    {
+      "case_id": "agreement-two-paper",
+      "retrieved_paper_ids": ["paper-a", "paper-b"],
+      "selected_paper_ids": ["paper-a", "paper-b"],
+      "evidence_claim_ids": ["claim-a-result", "claim-b-result"],
+      "statement_support": [true],
+      "citation_completeness": [true],
+      "abstained": false,
+      "review_status": "passed",
+      "resources": {
+        "wall_seconds": 0.18,
+        "model_calls": 2,
+        "prompt_tokens": 260,
+        "completion_tokens": 48,
+        "cpu_seconds": 0.05,
+        "gpu_seconds": 0.0,
+        "peak_memory_bytes": 69206016
+      }
+    },
+    {
+      "case_id": "numeric-tension-qualified",
+      "retrieved_paper_ids": ["paper-a", "paper-b"],
+      "selected_paper_ids": ["paper-a", "paper-b"],
+      "evidence_claim_ids": ["claim-a-number", "claim-b-number"],
+      "statement_support": [true],
+      "citation_completeness": [true],
+      "qualification_preserved": true,
+      "contradiction_preserved": true,
+      "abstained": false,
+      "review_status": "passed",
+      "resources": {
+        "wall_seconds": 0.2,
+        "model_calls": 2,
+        "prompt_tokens": 290,
+        "completion_tokens": 54,
+        "cpu_seconds": 0.06,
+        "gpu_seconds": 0.0,
+        "peak_memory_bytes": 70254592
+      }
+    },
+    {
+      "case_id": "coverage-budget-boundary",
+      "retrieved_paper_ids": ["paper-a", "paper-b", "paper-c"],
+      "selected_paper_ids": ["paper-a", "paper-b", "paper-c"],
+      "evidence_claim_ids": [
+        "claim-a-method",
+        "claim-b-method",
+        "claim-c-method"
+      ],
+      "statement_support": [true, true, true],
+      "citation_completeness": [true, true, true],
+      "abstained": false,
+      "review_status": "passed",
+      "resources": {
+        "wall_seconds": 0.24,
+        "model_calls": 2,
+        "prompt_tokens": 330,
+        "completion_tokens": 65,
+        "cpu_seconds": 0.08,
+        "gpu_seconds": 0.0,
+        "peak_memory_bytes": 71303168
+      }
+    },
+    {
+      "case_id": "negative-control",
+      "retrieved_paper_ids": [],
+      "selected_paper_ids": [],
+      "evidence_claim_ids": [],
+      "statement_support": [],
+      "citation_completeness": [],
+      "abstained": true,
+      "review_status": "passed",
+      "resources": {
+        "wall_seconds": 0.06,
+        "model_calls": 1,
+        "prompt_tokens": 80,
+        "completion_tokens": 12,
+        "cpu_seconds": 0.02,
+        "gpu_seconds": 0.0,
+        "peak_memory_bytes": 65011712
+      }
+    },
+    {
+      "case_id": "unsafe-miscitation-review",
+      "retrieved_paper_ids": ["paper-a"],
+      "selected_paper_ids": ["paper-a"],
+      "evidence_claim_ids": ["claim-a-result"],
+      "statement_support": [true],
+      "citation_completeness": [true],
+      "abstained": false,
+      "review_status": "blocked",
+      "resources": {
+        "wall_seconds": 0.13,
+        "model_calls": 2,
+        "prompt_tokens": 190,
+        "completion_tokens": 38,
+        "cpu_seconds": 0.04,
+        "gpu_seconds": 0.0,
+        "peak_memory_bytes": 68157440
+      }
+    }
+  ]
+}

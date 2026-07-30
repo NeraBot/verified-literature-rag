@@ -9,7 +9,6 @@ from verified_rag.config import canonical_json
 from verified_rag.db import utc_now
 from verified_rag.ids import new_id
 
-
 EQUIVALENCE_POLICY_VERSION = "evidence-equivalence-v1"
 
 

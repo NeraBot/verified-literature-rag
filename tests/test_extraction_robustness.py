@@ -5,10 +5,12 @@ from collections import Counter
 from io import BytesIO
 
 import httpx
-
 from conftest import make_pdf
 from test_parsing import VALID_TEI, grobid_transport
-from test_phase1_vertical import FixtureExtractor
+from test_phase1_vertical import FixtureEmbeddingProvider, FixtureExtractor
+
+from verified_rag.activation import I6ActivationHandler
+from verified_rag.evidence_objects import I3EvidenceFidelityHandler
 from verified_rag.extraction import (
     ClaimProposal,
     EvidenceProposal,
@@ -22,17 +24,149 @@ from verified_rag.extraction import (
     ModelExtractionPayload,
     OpenAICompatibleExtractionProvider,
     build_model_evidence_units,
+    discover_extraction_candidates,
     resolve_evidence,
 )
+from verified_rag.parser_first import I2ParserFirstHandler
 from verified_rag.parsing import GrobidClient, I1ParseHandler
+from verified_rag.retrieval import CorpusIndexBuilder
 from verified_rag.uploads import UploadService
-from verified_rag.worker import PipelineWorker, WorkerRepository
 from verified_rag.verification import (
     I3VerifyHandler,
     VerificationDecision,
     VerificationUnavailable,
     _verification_context,
 )
+from verified_rag.worker import (
+    PipelineWorker,
+    RunClaim,
+    StepOutcome,
+    WorkerRepository,
+)
+
+
+def test_parser_first_i2_activates_and_indexes_without_model_or_claims(
+    database, settings
+) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="parser first")),
+        filename="parser-first.pdf",
+        content_type="application/pdf",
+        title="Parser First Paper",
+    )
+
+    def semantic_must_not_run(_claim):
+        raise AssertionError("Normal ingestion must not run semantic enrichment")
+
+    worker = PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-first-worker",
+        handlers={
+            "I1_parse": I1ParseHandler(
+                database,
+                settings,
+                client=GrobidClient(settings, transport=grobid_transport()),
+            ),
+            "I2_extract": I2ParserFirstHandler(
+                database,
+                settings,
+                semantic_must_not_run,
+            ),
+            "I3_verify": I3EvidenceFidelityHandler(
+                database,
+                semantic_must_not_run,
+            ),
+            "I6_activate": I6ActivationHandler(database, settings),
+        },
+    )
+
+    worker.run_once()
+    worker.run_once()
+    worker.run_once()
+    worker.run_once()
+
+    with database.connection() as connection:
+        run = connection.execute(
+            "SELECT status, current_step FROM pipeline_runs WHERE run_id = ?",
+            (registration.run_id,),
+        ).fetchone()
+        extraction = connection.execute(
+            """
+            SELECT extraction_id, extraction_mode, navigation_summary
+            FROM extractions WHERE run_id = ?
+            """,
+            (registration.run_id,),
+        ).fetchone()
+        claim_count = connection.execute(
+            "SELECT count(*) FROM claims WHERE extraction_id = ?",
+            (extraction["extraction_id"],),
+        ).fetchone()[0]
+        verification_step = connection.execute(
+            """
+            SELECT status FROM pipeline_steps
+            WHERE run_id = ? AND step_name = 'I3_verify'
+            """,
+            (registration.run_id,),
+        ).fetchone()
+        evidence_states = {
+            row["verification_state"]: row["count"]
+            for row in connection.execute(
+                """
+                SELECT verification_state, count(*) AS count
+                FROM current_evidence_objects
+                WHERE extraction_id = ?
+                GROUP BY verification_state
+                """,
+                (extraction["extraction_id"],),
+            )
+        }
+
+    assert tuple(run) == ("active", None)
+    assert extraction["extraction_mode"] == "parser_grounded"
+    assert extraction["navigation_summary"] is None
+    assert claim_count == 0
+    assert verification_step["status"] == "completed"
+    assert evidence_states["accepted"] > 0
+    assert "admitted" not in evidence_states
+
+    built = CorpusIndexBuilder(
+        database,
+        settings,
+        FixtureEmbeddingProvider(),
+    ).build()
+    assert built["chunk_count"] > 0
+    assert built["summary_count"] == 1
+    assert built["source_record_count"] > 0
+    assert built["evidence_record_count"] == 0
+
+
+def test_parser_first_i2_routes_explicit_reextraction_to_semantic_enrichment(
+    database, settings
+) -> None:
+    received: list[str] = []
+
+    def semantic_enrichment(claim: RunClaim) -> StepOutcome:
+        received.append(claim.run_id)
+        return StepOutcome(next_step="I3_verify")
+
+    claim = RunClaim(
+        run_id="r-semantic",
+        paper_id="p-semantic",
+        document_version_id="dv-semantic",
+        run_kind="re_extraction",
+        current_step="I2_extract",
+        config_version="cfg-semantic",
+        owner="test",
+        lease_expires_at="2099-01-01T00:00:00+00:00",
+    )
+    outcome = I2ParserFirstHandler(
+        database,
+        settings,
+        semantic_enrichment,
+    )(claim)
+
+    assert received == ["r-semantic"]
+    assert outcome.next_step == "I3_verify"
 
 
 def test_verification_context_includes_bounded_adjacent_immutable_chunks() -> None:
@@ -115,6 +249,85 @@ def test_table_evidence_units_repeat_caption_and_row_column_headers() -> None:
         "column_headers": ["Mortality"],
         "row_headers": ["Treatment"],
     }
+
+
+def test_candidate_discovery_builds_only_exact_source_literal_claims() -> None:
+    units, aliases = build_model_evidence_units(
+        ExtractionDocument(
+            paper_id="p-test",
+            document_version_id="dv-test",
+            parse_id="dp-test",
+            title="Candidate routing",
+            chunks=[
+                {
+                    "source_id": "ch-methods",
+                    "section": "Methods",
+                    "page_start": 2,
+                    "page_end": 2,
+                    "text": (
+                        "The study used stochastic gradient optimization. "
+                        "Background material is provided next."
+                    ),
+                }
+            ],
+            tables=[],
+        )
+    )
+
+    plan = discover_extraction_candidates(units, aliases)
+
+    assert len(plan.deterministic_claims) == 1
+    claim = plan.deterministic_claims[0]
+    assert claim.claim_kind == "method"
+    assert claim.claim_text == "The study used stochastic gradient optimization."
+    assert claim.evidence[0].quote_text == claim.claim_text
+    assert claim.evidence[0].source_id == "ch-methods"
+    assert claim.evidence[0].source_offset_start == 0
+    assert plan.ignored_aliases == ("evidence-2",)
+    assert plan.model_request_required is False
+
+
+def test_candidate_discovery_routes_kind_conflicts_and_numeric_tables_to_model() -> None:
+    units, aliases = build_model_evidence_units(
+        ExtractionDocument(
+            paper_id="p-test",
+            document_version_id="dv-test",
+            parse_id="dp-test",
+            title="Ambiguity routing",
+            chunks=[
+                {
+                    "source_id": "ch-ambiguous",
+                    "section": "Methods and data",
+                    "page_start": 3,
+                    "page_end": 3,
+                    "text": "We used the benchmark dataset for training.",
+                }
+            ],
+            tables=[
+                {
+                    "source_id": "tb-ambiguous",
+                    "caption": "Accuracy",
+                    "page_start": 4,
+                    "page_end": 4,
+                    "text": "Model | Score | Adam | 94.1%",
+                    "cells": [
+                        {"row": 0, "column": 0, "text": "Model", "role": "head"},
+                        {"row": 0, "column": 1, "text": "Score", "role": "head"},
+                        {"row": 1, "column": 0, "text": "Adam"},
+                        {"row": 1, "column": 1, "text": "94.1%"},
+                    ],
+                }
+            ],
+        )
+    )
+
+    plan = discover_extraction_candidates(units, aliases)
+
+    assert plan.deterministic_claims == ()
+    assert "evidence-1" in plan.ambiguous_aliases
+    assert "evidence-5" in plan.ambiguous_aliases
+    assert plan.model_request_required is True
+    assert plan.manifest()["model_request_count"] == 1
 
 
 def test_model_selects_an_exact_sentence_alias_without_copying_or_ambiguity(

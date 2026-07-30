@@ -8,7 +8,6 @@ from typing import Literal
 from pydantic import Field, SecretStr, computed_field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 ReviewerPolicy = Literal[
     "local_only",
     "remote_allowed",
@@ -106,6 +105,8 @@ class Settings(BaseSettings):
     docling_worker_batch_max_pages: int = Field(default=8, ge=1, le=100)
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     remote_processing_enabled: bool = False
+    local_inference_only: bool = True
+    local_model_profile: str = "custom"
     extraction_provider_location: ProviderLocation = "local"
     verification_provider_location: ProviderLocation = "local"
     answer_provider_location: ProviderLocation = "local"
@@ -127,11 +128,12 @@ class Settings(BaseSettings):
     coverage_model: str = "unconfigured"
     embedding_model: str = "bge-m3"
     embedding_batch_size: int = Field(default=16, ge=1, le=256)
-    llm_timeout_seconds: float = Field(default=300.0, gt=0)
+    llm_timeout_seconds: float = Field(default=1800.0, gt=0)
     extraction_max_output_tokens: int = Field(default=2048, ge=512, le=8192)
     verification_max_output_tokens: int = Field(default=512, ge=128, le=4096)
     verification_batch_size: int = Field(default=4, ge=1, le=20)
     answer_max_output_tokens: int = Field(default=768, ge=128, le=4096)
+    adjudication_max_output_tokens: int = Field(default=4096, ge=512, le=8192)
     coverage_max_output_tokens: int = Field(default=768, ge=128, le=4096)
     coverage_batch_size: int = Field(default=5, ge=1, le=20)
     coverage_candidate_limit: int = Field(default=20, ge=1, le=100)
@@ -141,6 +143,8 @@ class Settings(BaseSettings):
     corpus_ledger_total_limit: int = Field(default=30, ge=1, le=200)
     extraction_unit_max_chars: int = Field(default=12000, ge=1000, le=100000)
     extraction_evidence_batch_size: int = Field(default=16, ge=1, le=100)
+    extraction_request_timeout_seconds: float = Field(default=180.0, gt=0, le=1800)
+    extraction_document_budget_seconds: float = Field(default=1200.0, gt=0, le=7200)
 
     @model_validator(mode="before")
     @classmethod
@@ -158,7 +162,15 @@ class Settings(BaseSettings):
         return resolved
 
     @model_validator(mode="after")
-    def lease_outlasts_parser_request(self) -> "Settings":
+    def lease_outlasts_parser_request(self) -> Settings:
+        if (
+            self.extraction_document_budget_seconds
+            < self.extraction_request_timeout_seconds
+        ):
+            raise ValueError(
+                "extraction_document_budget_seconds must be at least "
+                "extraction_request_timeout_seconds"
+            )
         if self.worker_lease_seconds <= self.grobid_timeout_seconds + 15:
             raise ValueError(
                 "worker_lease_seconds must exceed grobid_timeout_seconds by more than 15 seconds"
@@ -204,6 +216,7 @@ class Settings(BaseSettings):
             "page-images",
             "index",
             "staged/uploads",
+            "local-models",
             "logs",
             "exports",
         ):

@@ -717,3 +717,242 @@ answer, answer-claim mappings, verified claims, or evidence.
 audit and evaluation. Keeping source and revision separately addressable makes
 review outcomes reproducible and prevents answer feedback from silently
 becoming evidence authority.
+
+## ADR-035 — Phase 2 alpha activation is component-gated and reversible
+
+**Decision:** Phase 2 evaluation binds a frozen suite and complete observation
+set by SHA-256, scores retrieval, coverage, evidence, synthesis, abstention,
+review, and resources independently, and stores an immutable report. Alpha
+eligibility and production-promotion eligibility are separate decisions.
+Development fixtures may authorize bounded local alpha use only when every
+component gate passes. Production promotion additionally requires a promotion
+split and passed checksum-disjoint parser validation.
+
+Runtime readiness is checked separately from evaluation quality. A local alpha
+instance is blocked until its database is current, providers are configured,
+papers are active, a corpus index is active, and an alpha-eligible P2.5 report
+exists. Provider reachability, failed run history, and the parser promotion
+dependency remain visible.
+
+**Why:** One end-to-end score can hide whether failure came from retrieval,
+budgeting, evidence, generation, or review. Conversely, perfect fixture metrics
+do not create a usable database or model runtime. Separating quality activation
+from operational readiness makes limited alpha use auditable and prevents it
+from being mistaken for production promotion.
+
+## ADR-036 — Access equity trades memory for time, never for evidence safety
+
+**Decision:** Portable, standard, and workstation generation profiles share one
+application, schema, evidence ledger, citation contract, reviewer, abstention
+policy, and local-only boundary. Every profile uses native/maximum reasoning.
+Hardware capacity may change the exact local model, context ceiling, evidence
+unit size, focused extraction passes, batch width, concurrency, latency, and
+review burden. It may not suppress relevant papers, admit unsupported content,
+or bypass a deterministic gate.
+
+The selected profile is resolved locally behind the existing role provider
+boundary. Its exact model, digest, quantization, context, reasoning setting,
+adaptive strategy, runtime, and resolved hardware enter durable provenance and
+stage-cache fingerprints. Profile selection is persisted separately from
+research records; changing or removing an inactive model never relabels earlier
+results.
+
+Local alpha mode rejects remote provider locations, non-loopback endpoints,
+cloud model aliases, and hidden fallback. A profile becomes certified only
+when the exact installed digest passes every P2.5 component gate, produces no
+off-device requests, resumes without duplicate accepted records, and remains
+inside its measured memory boundary.
+
+**Why:** Smaller hardware cannot make a smaller model equally capable, but it
+can remain equally honest. Sequential focused work, durable checkpoints, and
+additional review exchange time for memory while preserving the safety floor.
+Exact-artifact certification prevents a model family name or nominal download
+size from being mistaken for measured compatibility.
+
+## ADR-037 — Corpus answers use sequential triple synthesis and ledger adjudication
+
+**Decision:** Every evidence-eligible corpus question produces three
+independent, schema-constrained candidate answers before a final answer is
+accepted. The passes use direct, skeptical, and coverage-focused instructions.
+They share only the immutable question, paper boundary, deterministic
+relationship candidates, and verified evidence ledger; no pass sees another
+candidate. Each pass runs in a separate local request and must independently
+pass the P2.3 ledger guard.
+
+The accepted candidates then enter a fourth schema-constrained adjudication
+request. The adjudicator may select one unchanged candidate, merge supported
+candidate content, remove or restate unsupported content from the ledger, or
+abstain. Its result passes the same deterministic claim/span, qualification,
+relationship, numeric, causal, and aggregation checks before persistence. A
+provider without a valid adjudication result may select only a two-of-three
+byte-identical normalized consensus; otherwise the system abstains.
+
+Candidate, trace, adjudication, ledger, and final-answer identities are bound
+by SHA-256 in query provenance. After persistence, the independent P2.4
+reviewer runs automatically and rechecks those bindings as well as the active
+source boundary. Only `answer_review_passed` is exposed as a ledger-reviewed
+answer. A blocked, needs-review, or failed review is disclosed and is never
+labelled verified.
+
+All four generation requests execute sequentially with one resident model.
+Portable, standard, and workstation profiles therefore use the same
+correctness architecture while trading additional wall time for bounded
+memory.
+
+**Why:** One fluent generation can be schema-valid while omitting a paper,
+dampening a qualification, or choosing a fragile interpretation. Independent
+perspectives expose those disagreements before answer selection. Deterministic
+guards and fail-closed consensus prevent the adjudicator itself from becoming
+a new source of evidence.
+
+## ADR-038 — Managed Ollama synthesis uses the native local chat contract
+
+**Decision:** When one of the managed 8/16/32 GiB local profiles is selected,
+answer, synthesis, and adjudication requests use Ollama's loopback-only native
+`/api/chat` endpoint. Requests explicitly set the profile context ceiling,
+maximum reasoning, sequential execution, output ceiling, and a normalized
+JSON-schema grammar. The normalized schema is only a generation wire format:
+the complete strict application model and deterministic evidence-ledger guards
+remain authoritative after parsing. Custom providers retain the
+OpenAI-compatible endpoint.
+
+Every native trace records the protocol, effective context, reasoning state,
+output ceiling, usage, and wire-schema hash. Empty optional wire strings are
+normalized back to application nulls before strict validation.
+
+**Why:** Ollama's OpenAI-compatible endpoint does not expose per-request
+context control. It silently left the standard adjudicator at the default 4K
+context, allowing high reasoning to consume the entire allowance without a
+final payload. The native endpoint makes the access-equity profile boundary
+effective and auditable. Normalizing only the wire schema accommodates the
+local grammar engine without weakening the post-generation safety contract.
+
+## ADR-039 — Normal ingestion projects the authoritative I1 parse without a second model parse
+
+**Status:** Superseded in part by ADR-040. The model-free I2 boundary remains,
+but parser-grounded runs now pass through deterministic source-fidelity I3
+before I6 activation.
+
+**Decision:** Normal `ingestion` runs use a model-free parser-grounded I2. I2
+selects the run's immutable staged or active I1 parse, records its checksum and
+source counts, creates an extraction with `extraction_mode=parser_grounded`,
+and proceeds directly to I6 activation. A parser-grounded activation may
+contain zero semantic claims, but it must still satisfy the immutable parse,
+active-run, unresolved-field, and supported-evidence integrity checks.
+
+The corpus index exposes prose chunks and structured parser tables and notes
+through separate lexical and dense channels. These records retain
+`parser_grounded` verification status and `immutable_i1_parse` source authority.
+They may nominate source material for retrieval, but they do not enter the
+formal verified-claim evidence ledger.
+
+Semantic claim enrichment remains explicit and optional. A `re_extraction` run
+uses the bounded schema-constrained semantic extractor and then I3 verification.
+Only independently verified or qualified semantic claims can enter the formal
+answer ledger. Existing semantic extractions retain
+`extraction_mode=semantic_enrichment` through the migration default.
+
+**Why:** I1 already performs the rigorous, expensive document interpretation
+needed to preserve structure, coordinates, tables, formulas, and source text.
+Re-reading every sentence with a general language model during mandatory I2
+duplicated parsing work, created unbounded ingestion latency, and did not make
+the immutable source more authoritative. Parser-first activation makes the
+paper searchable immediately while preserving optional semantic enrichment
+where it adds a distinct verified-claim capability.
+
+## ADR-040 — The product verifies and summarizes source objects; scientific inference remains human
+
+**Decision:** The application's primary evidence unit is an immutable I1 parser
+object that has passed deterministic source-fidelity verification or append-only
+human review. The ledger records accepted source objects, exact locators,
+verification and review state, citations, and provenance. It is not a second
+language-model-derived interpretation of the paper.
+
+Normal ingestion performs no whole-document language-model extraction. I2
+admits parser objects through deterministic integrity checks. I3 verifies
+payload, structure, coordinates, canonicality, qualifications, and critical
+numeric/operator fidelity, then accepts, quarantines, or routes ambiguous
+objects to review. Accepted objects are indexed directly.
+
+At query time, retrieval and reranking nominate accepted evidence objects.
+Generation may compress explicit source content into a citation-bound summary,
+but every factual statement must map to accepted objects and cross deterministic
+support guards. The system may attribute differing reports to their papers; it
+must not determine scientific truth, infer unstated causality, reconcile
+conflicts, make recommendations, or perform an implicit meta-analysis.
+
+When accepted objects directly answer a single- or multi-paper question,
+deterministic extractive construction is preferred over generation.
+Multi-paper construction preserves paper attribution and may report differing
+source statements without resolving them. An explicitly supplied custom
+compressor may use one bounded high-reasoning local request, but invalid,
+unavailable, or over-budget output falls back to the same paper-attributed
+source excerpts.
+
+Hardware profiles share the same accepted evidence, guards, review rules, and
+abstention behavior. Hardware may change latency and phrasing quality, but not
+what counts as evidence. Legacy semantic claims remain inspectable for
+provenance but are no longer a prerequisite for answering.
+
+This decision preserves ADR-039's parser-first ingestion boundary and
+supersedes its temporary requirement that formal generated answers depend on
+semantic-enrichment claims once the P2.7A direct-source citation contract is
+implemented.
+
+**Why:** Researchers need rapid, private access to faithful source material and
+transparent summaries more than an automated system that attempts to interpret
+the literature for them. Making source objects first-class evidence reduces
+compute, improves access equity and latency, keeps uncertainty visible, and
+places scientific judgment with the human researcher.
+
+## ADR-041 — Parser-grounded recovery is distinct from semantic re-extraction
+
+**Decision:** A failed or cancelled I2 run with a reusable staged or active I1
+parse can create an idempotent replacement through
+`parser-grounded-recover`. The replacement is a normal `ingestion` run at
+`I2_extract`; I1 is recorded as skipped with the exact reused parse ID. It
+therefore follows model-free parser-grounded I2, deterministic evidence-fidelity
+I3, and I6 activation.
+
+The existing `retry-extraction` action remains an explicit legacy semantic
+`re_extraction`. It is not used to recover normal parser-grounded ingestion.
+Repeated parser-grounded recovery requests return the same nonterminal or
+active replacement, and failed/cancelled replacements may be retried through a
+new auditable recovery event.
+
+**Why:** Reusing a valid immutable parse should not silently opt the user back
+into the expensive second language-model reading that parser-first ingestion
+removed. Separate actions make cost, trust semantics, and audit provenance
+unambiguous while retaining legacy semantic enrichment for users who choose it.
+
+## ADR-042 — Interactive coverage is deterministic and stress-certified
+
+**Decision:** The normal corpus-query critical path uses hybrid dense/lexical
+retrieval followed by a deterministic title-and-factual-evidence relevance
+gate. A model relevance judge is optional, explicit, and bounded to 40 seconds
+total; it is not required for local alpha use. Accepted-object ranking adds
+source centrality: author-stated contributions in titles, abstracts,
+introductions, methods, and algorithms outrank incidental matches in
+background, references, comparator tables, and footnotes.
+
+Rendered multi-paper answers label every exact source excerpt with its paper
+title. Parser-native review identities are mapped through source-region IDs,
+object keys, chunk ordinals, chunk spans, and the canonical metadata object.
+Pending matched reviews force linked evidence into `needs_review`, excluding
+it from retrieval until an append-only decision resolves it.
+
+Alpha readiness requires a v2 promotion report containing ten unique
+end-to-end trials. Every trial must complete upload, parse, model-free
+admission, verification/review routing, activation, indexing, restart, and
+query; remain local-only; finish the query by 120 seconds; cover every
+requested relevant paper; use exact accepted citations; pass strict human
+relevance review; abstain on an unsupported control; and produce no retry,
+duplicate, or unlinked pending-review record. A failed stress report is
+evidence of a blocker and cannot be persisted as a passing certification.
+
+**Why:** The first ten-trial exercise showed that model-based relevance could
+consume most or all of the interaction budget and still select exact but
+incidental excerpts. It also exposed parser review keys that could not match
+UUID-only evidence links. The deterministic path makes latency and selection
+auditable, while the stricter certification ensures component tests cannot
+mask an unusable end-to-end experience.

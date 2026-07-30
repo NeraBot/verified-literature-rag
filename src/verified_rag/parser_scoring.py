@@ -9,7 +9,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-
 ArmName = Literal["grobid_only", "grobid_plus_selective_docling"]
 ItemKind = Literal["table", "formula", "algorithm", "figure", "chart", "prose"]
 ARMS: tuple[ArmName, ...] = (
@@ -244,7 +243,7 @@ def _validate_report_identity(
     for annotated in annotations.cases:
         source = report_cases[annotated.case_id].get("source", {})
         if not isinstance(source, dict):
-            raise ValueError(f"parser report case {annotated.case_id} has no source")
+            raise TypeError(f"parser report case {annotated.case_id} has no source")
         if source.get("sha256") != annotated.source_sha256:
             raise ValueError(f"source checksum mismatch for {annotated.case_id}")
         if source.get("page_count") != annotated.page_count:

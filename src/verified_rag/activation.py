@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
@@ -37,7 +38,29 @@ class I6ActivationHandler:
                 (claim.run_id, claim.paper_id, claim.document_version_id),
             ).fetchone()
             if extraction is None:
-                raise ActivationIntegrityFailure("I6 requires a verified staged extraction")
+                raise ActivationIntegrityFailure("I6 requires a staged extraction")
+            parser_grounded = extraction["extraction_mode"] == "parser_grounded"
+            evidence_state_rows = connection.execute(
+                """
+                SELECT verification_state, count(*) AS count
+                FROM current_evidence_objects
+                WHERE extraction_id = ?
+                GROUP BY verification_state
+                """,
+                (extraction["extraction_id"],),
+            ).fetchall()
+            evidence_state_counts = {
+                str(row["verification_state"]): int(row["count"])
+                for row in evidence_state_rows
+            }
+            if parser_grounded and (
+                evidence_state_counts.get("accepted", 0) == 0
+                or evidence_state_counts.get("admitted", 0) > 0
+            ):
+                raise ActivationIntegrityFailure(
+                    "Parser-grounded activation requires at least one accepted "
+                    "evidence object and no unverified admitted objects."
+                )
             invalid = connection.execute(
                 """
                 SELECT count(*) FROM claims
@@ -73,10 +96,16 @@ class I6ActivationHandler:
                 """,
                 (extraction["extraction_id"], extraction["parse_id"]),
             ).fetchone()[0]
-            if invalid or invalid_attributes or unsupported or active_claim_count == 0:
+            if (
+                invalid
+                or invalid_attributes
+                or unsupported
+                or (not parser_grounded and active_claim_count == 0)
+            ):
                 raise ActivationIntegrityFailure(
-                    "Activation requires at least one verified claim, no unresolved fields, "
-                    "and supporting evidence from the extraction's immutable parse."
+                    "Semantic activation requires at least one verified claim; all "
+                    "activation modes require no unresolved fields and any verified "
+                    "claim must have supporting evidence from the immutable parse."
                 )
             chunks = [
                 dict(row)
@@ -184,6 +213,30 @@ class I6ActivationHandler:
                     ORDER BY ordinal
                     """,
                     (extraction["parse_id"],),
+                )
+            ]
+            evidence_objects = [
+                {
+                    **dict(row),
+                    "canonical_payload": json.loads(
+                        row["canonical_payload_json"]
+                    ),
+                    "bbox": json.loads(row["bbox_json"]),
+                }
+                for row in connection.execute(
+                    """
+                    SELECT evidence_object_id, object_kind,
+                           source_locator_kind, source_locator_id,
+                           source_region_id, display_text,
+                           canonical_payload_json, content_sha256,
+                           page_start, page_end, bbox_json,
+                           source_authority, verification_state,
+                           verification_reason_code, verified_at
+                    FROM current_evidence_objects
+                    WHERE extraction_id = ?
+                    ORDER BY object_kind, page_start, evidence_object_id
+                    """,
+                    (extraction["extraction_id"],),
                 )
             ]
             pending_parser_review_count = connection.execute(
@@ -384,6 +437,7 @@ class I6ActivationHandler:
             "paper_id": claim.paper_id,
             "document_version_id": claim.document_version_id,
             "extraction_id": extraction["extraction_id"],
+            "extraction_mode": extraction["extraction_mode"],
             "parse_id": extraction["parse_id"],
             "config_version": claim.config_version,
             "paper": {
@@ -401,6 +455,8 @@ class I6ActivationHandler:
             "retrieval_records": retrieval_records,
             "references": references,
             "typed_source_candidates": source_candidates,
+            "evidence_objects": evidence_objects,
+            "evidence_object_state_counts": evidence_state_counts,
             "typed_handoffs": {
                 "algorithms": algorithms,
                 "footnotes_and_notes": notes,
@@ -499,6 +555,10 @@ class I6ActivationHandler:
                             "chunk_count": len(chunks),
                             "claim_evidence_count": len(claims),
                             "attribute_count": len(attributes),
+                            "extraction_mode": extraction["extraction_mode"],
+                            "accepted_evidence_object_count": (
+                                evidence_state_counts.get("accepted", 0)
+                            ),
                         }
                     ),
                     activated_at,
@@ -521,7 +581,8 @@ class I6ActivationHandler:
                     activated_at,
                 ),
             )
-            for step_name in ("I4_link", "I5_adjudicate"):
+            skipped_steps = ["I4_link", "I5_adjudicate"]
+            for step_name in skipped_steps:
                 connection.execute(
                     """
                     INSERT OR IGNORE INTO pipeline_steps (
@@ -617,9 +678,14 @@ class I6ActivationHandler:
                 "index_bytes": len(encoded),
                 "policy_fingerprint": activation_policy_fingerprint,
                 "activation_policy": (
-                    "verified-subset-with-review-quarantine-v1"
+                    "parser-grounded-source-index-v1"
+                    if parser_grounded
+                    else "verified-subset-with-review-quarantine-v1"
                 ),
+                "extraction_mode": extraction["extraction_mode"],
+                "semantic_enrichment_deferred": parser_grounded,
                 "pending_parser_review_count": pending_parser_review_count,
+                "evidence_object_state_counts": evidence_state_counts,
             },
             persist=persist,
         )

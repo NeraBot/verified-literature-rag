@@ -5,8 +5,8 @@ from io import BytesIO
 from threading import Event
 
 import pytest
-
 from conftest import make_pdf
+
 from verified_rag.config import Settings
 from verified_rag.db import Database
 from verified_rag.uploads import UploadService
@@ -17,7 +17,6 @@ from verified_rag.worker import (
     StepOutcome,
     WorkerRepository,
 )
-
 
 NOW = datetime(2026, 7, 17, 1, 0, tzinfo=UTC)
 

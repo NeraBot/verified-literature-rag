@@ -29,6 +29,8 @@ from verified_rag.docling import (
 )
 from verified_rag.docling_worker import (
     _bounded_page_groups as _worker_bounded_page_groups,
+)
+from verified_rag.docling_worker import (
     _contiguous_ranges,
     _flash_attention2_available,
     _resolve_execution_profile,

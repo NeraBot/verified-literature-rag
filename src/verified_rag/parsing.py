@@ -7,9 +7,10 @@ import sqlite3
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 from statistics import median
-from typing import Any, Iterable, Literal
+from typing import Any, Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -30,7 +31,6 @@ from verified_rag.worker import (
     RunClaim,
     StepOutcome,
 )
-
 
 TEI_NAMESPACE = "http://www.tei-c.org/ns/1.0"
 NS = {"tei": TEI_NAMESPACE}
@@ -166,7 +166,7 @@ class ParsedChunk(StrictParseModel):
     section_path: list[str] = Field(default_factory=list)
     tei_id: str | None = None
     ref_targets: list[str] = Field(default_factory=list)
-    sentences: list["ParsedSentence"] = Field(default_factory=list)
+    sentences: list[ParsedSentence] = Field(default_factory=list)
 
 
 class ParsedSentence(StrictParseModel):
@@ -219,7 +219,7 @@ class ParsedTable(StrictParseModel):
     boxes: list[SourceBox]
 
     @model_validator(mode="after")
-    def cells_have_unique_grid_origins(self) -> "ParsedTable":
+    def cells_have_unique_grid_origins(self) -> ParsedTable:
         origins = [(cell.row, cell.column) for cell in self.cells]
         if len(origins) != len(set(origins)):
             raise ValueError("table cells must have unique row and column origins")
@@ -239,7 +239,7 @@ class ParsedFormula(StrictParseModel):
     source_text: str | None = None
 
     @model_validator(mode="after")
-    def has_symbol_preserving_representation(self) -> "ParsedFormula":
+    def has_symbol_preserving_representation(self) -> ParsedFormula:
         if not (self.latex or "").strip() and not (self.mathml or "").strip():
             raise ValueError("a parsed formula requires LaTeX or MathML")
         return self
@@ -272,7 +272,7 @@ class SpecialistPageSelection(StrictParseModel):
     ] = Field(default_factory=dict)
 
     @model_validator(mode="after")
-    def pages_and_reasons_match(self) -> "SpecialistPageSelection":
+    def pages_and_reasons_match(self) -> SpecialistPageSelection:
         if self.pages != sorted(set(self.pages)):
             raise ValueError("specialist pages must be sorted and unique")
         if set(self.pages) != set(self.reasons):
@@ -1277,8 +1277,7 @@ class GrobidClient:
             ) as client:
                 version_response = client.get(f"{base_url}/api/version")
                 version_response.raise_for_status()
-                with pdf_path.open("rb") as source:
-                    with client.stream(
+                with pdf_path.open("rb") as source, client.stream(
                         "POST",
                         f"{base_url}/api/processFulltextDocument",
                         files={"input": (pdf_path.name, source, "application/pdf")},
@@ -1288,14 +1287,14 @@ class GrobidClient:
                             "teiCoordinates": list(COORDINATE_ELEMENTS),
                         },
                     ) as response:
-                        response.raise_for_status()
-                        output = bytearray()
-                        for chunk in response.iter_bytes():
-                            output.extend(chunk)
-                            if len(output) > self.settings.parser_max_output_bytes:
-                                raise ParserOutputLimitExceeded(
-                                    "GROBID output exceeded the configured parser output limit"
-                                )
+                    response.raise_for_status()
+                    output = bytearray()
+                    for chunk in response.iter_bytes():
+                        output.extend(chunk)
+                        if len(output) > self.settings.parser_max_output_bytes:
+                            raise ParserOutputLimitExceeded(
+                                "GROBID output exceeded the configured parser output limit"
+                            )
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise GrobidUnavailable(f"GROBID is unreachable: {exc}") from exc
         except httpx.HTTPStatusError as exc:

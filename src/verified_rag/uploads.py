@@ -6,15 +6,15 @@ import os
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Sequence
+from typing import BinaryIO
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
 from verified_rag.isolated_process import IsolationError, run_isolated_python
-
 
 PDF_MIME_TYPES = {"application/pdf", "application/x-pdf", "application/octet-stream"}
 

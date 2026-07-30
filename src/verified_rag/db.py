@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
-from typing import Iterator
 
 from verified_rag.config import (
     DEFAULT_CONFIG,

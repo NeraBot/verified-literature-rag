@@ -194,6 +194,7 @@ class AnswerReviewService:
         evaluation = self._evaluate(
             proposed_source,
             require_persisted_answer=False,
+            require_adjudication_binding=False,
         )
         if evaluation["status"] != "passed":
             codes = ", ".join(
@@ -354,10 +355,14 @@ class AnswerReviewService:
         source: dict[str, object],
         *,
         require_persisted_answer: bool,
+        require_adjudication_binding: bool = True,
     ) -> dict[str, object]:
         final = source["final"]
         ledger = source["ledger"]
         coverage = source["coverage"]
+        retrieval = source["retrieval"]
+        triple_synthesis = retrieval.get("triple_synthesis") or {}
+        adjudication = retrieval.get("synthesis_adjudication") or {}
         issues: list[dict[str, object]] = []
         statements = list(final.get("statements") or [])
         if not final:
@@ -403,6 +408,76 @@ class AnswerReviewService:
                     "The answer does not bind to the persisted evidence ledger.",
                 )
             )
+        if (
+            require_adjudication_binding
+            and source["query"].get("route") == "synthesis"
+            and ledger
+        ):
+            if not triple_synthesis:
+                issues.append(
+                    _issue(
+                        "missing_triple_synthesis_manifest",
+                        "blocked",
+                        "The corpus answer has no three-pass synthesis manifest.",
+                    )
+                )
+            elif not _manifest_is_valid(triple_synthesis):
+                issues.append(
+                    _issue(
+                        "triple_synthesis_manifest_hash_mismatch",
+                        "blocked",
+                        "The three-pass synthesis manifest no longer matches its "
+                        "SHA-256 identity.",
+                    )
+                )
+            if not adjudication:
+                issues.append(
+                    _issue(
+                        "missing_synthesis_adjudication_manifest",
+                        "blocked",
+                        "The corpus answer has no ledger-grounded adjudication manifest.",
+                    )
+                )
+            elif not _manifest_is_valid(adjudication):
+                issues.append(
+                    _issue(
+                        "synthesis_adjudication_manifest_hash_mismatch",
+                        "blocked",
+                        "The synthesis adjudication manifest no longer matches its "
+                        "SHA-256 identity.",
+                    )
+                )
+            if triple_synthesis and adjudication:
+                if adjudication.get(
+                    "candidate_manifest_sha256"
+                ) != triple_synthesis.get("manifest_sha256"):
+                    issues.append(
+                        _issue(
+                            "adjudication_candidate_identity_mismatch",
+                            "blocked",
+                            "The adjudicator is not bound to the persisted candidate set.",
+                        )
+                    )
+                if adjudication.get("ledger_manifest_sha256") != ledger.get(
+                    "manifest_sha256"
+                ):
+                    issues.append(
+                        _issue(
+                            "adjudication_ledger_identity_mismatch",
+                            "blocked",
+                            "The adjudicator is not bound to the persisted evidence ledger.",
+                        )
+                    )
+                if adjudication.get(
+                    "final_answer_manifest_sha256"
+                ) != final.get("manifest_sha256"):
+                    issues.append(
+                        _issue(
+                            "adjudication_answer_identity_mismatch",
+                            "blocked",
+                            "The persisted final answer differs from the adjudicated answer.",
+                        )
+                    )
         if not final.get("abstained") and (
             coverage.get("synthesis_eligible") is False
             or (ledger and ledger.get("synthesis_eligible") is False)

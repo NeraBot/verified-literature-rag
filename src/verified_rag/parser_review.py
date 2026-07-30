@@ -8,6 +8,7 @@ from typing import Literal
 
 from verified_rag.config import canonical_json
 from verified_rag.db import Database, utc_now
+from verified_rag.evidence_objects import EvidenceObjectService
 from verified_rag.ids import new_id
 
 ReviewDecision = Literal["accepted", "edited", "rejected", "resolved"]
@@ -199,6 +200,42 @@ class ParserReviewService:
                         timestamp,
                     ),
                 )
+                EvidenceObjectService(self.database).apply_review_decision(
+                    connection,
+                    review_item_id=review_item_id,
+                    decision=decision,
+                    reviewer=reviewer_name,
+                    value=payload,
+                    created_at=timestamp,
+                )
+                active = connection.execute(
+                    """
+                    SELECT 1 FROM papers
+                    WHERE active_run_id = ? AND status = 'active'
+                    """,
+                    (item["run_id"],),
+                ).fetchone()
+                if active is not None:
+                    connection.execute(
+                        """
+                        INSERT INTO retrieval_refresh_queue (
+                          refresh_id, run_id, reason, status,
+                          error_message, created_at, updated_at
+                        ) VALUES (?, ?, 'evidence_review_decision', 'pending',
+                                  NULL, ?, ?)
+                        ON CONFLICT(run_id) DO UPDATE SET
+                          reason = excluded.reason,
+                          status = 'pending',
+                          error_message = NULL,
+                          updated_at = excluded.updated_at
+                        """,
+                        (
+                            new_id("retrieval_refresh"),
+                            item["run_id"],
+                            timestamp,
+                            timestamp,
+                        ),
+                    )
                 connection.commit()
             except Exception:
                 connection.rollback()

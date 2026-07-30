@@ -15,7 +15,6 @@ from verified_rag.parser_scoring import (
     select_evaluation_cases,
 )
 
-
 SHA = "a" * 64
 
 

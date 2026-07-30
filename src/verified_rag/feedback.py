@@ -8,7 +8,6 @@ from verified_rag.config import canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
 
-
 FeedbackVerdict = Literal["supported", "partially_supported", "unsupported"]
 
 

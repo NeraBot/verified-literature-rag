@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from statistics import median
-from typing import Mapping, Sequence
-
 
 INGESTION_STEPS = ("I1_parse", "I2_extract", "I3_verify", "I6_activate")
 
@@ -21,7 +20,7 @@ BASELINE_SECONDS: dict[str, tuple[float, float]] = {
 def _parse_timestamp(value: object) -> datetime | None:
     if not value:
         return None
-    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    parsed = datetime.fromisoformat(str(value))
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)

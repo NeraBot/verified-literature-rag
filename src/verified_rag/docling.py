@@ -19,7 +19,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
-from verified_rag.isolated_process import IsolationError, IsolationTimeout, run_isolated_python
+from verified_rag.isolated_process import (
+    IsolationError,
+    IsolationTimeout,
+    run_isolated_python,
+)
 from verified_rag.parsing import (
     FIGURE_CONTENT_POLICY,
     PageSurface,
@@ -28,13 +32,12 @@ from verified_rag.parsing import (
     ParsedFormula,
     ParsedTable,
     ParsedTableCell,
-    SpecialistPageSelection,
     SourceAnchorFailure,
     SourceBox,
+    SpecialistPageSelection,
     _validate_box_within_surface,
 )
 from verified_rag.worker import PermanentStepFailure, RetryableStepFailure
-
 
 RECONCILIATION_POLICY = "table-cell-v3"
 FORMULA_RECONCILIATION_POLICY = "formula-symbol-v4"
@@ -99,7 +102,7 @@ class DoclingParse:
     resource_usage: dict[str, int | float | str] = field(default_factory=dict)
     routing_filter: dict[str, int | str] = field(default_factory=dict)
     item_diagnostics: list[dict[str, object]] = field(default_factory=list)
-    formula_relationships: list["FormulaRelationship"] = field(
+    formula_relationships: list[FormulaRelationship] = field(
         default_factory=list
     )
 
@@ -281,9 +284,7 @@ def _select_figures(
             [structure_by_ordinal[value] for value in available_structure],
         )
         has_caption = bool((specialist.caption or "").strip())
-        if has_caption:
-            accepted_specialist.append(specialist.ordinal)
-        elif match is not None and _has_numbered_figure_caption(match):
+        if has_caption or match is not None and _has_numbered_figure_caption(match):
             accepted_specialist.append(specialist.ordinal)
         else:
             continue
@@ -2584,9 +2585,12 @@ def _signed_numbers(tokens: list[str]) -> list[str]:
         if not token[:1].isdigit():
             continue
         sign = ""
-        if index > 0 and tokens[index - 1] in {"+", "-"}:
-            if index == 1 or tokens[index - 2] in _OPERATORS | {"(", "[", ","}:
-                sign = tokens[index - 1]
+        if (
+            index > 0
+            and tokens[index - 1] in {"+", "-"}
+            and (index == 1 or tokens[index - 2] in _OPERATORS | {"(", "[", ","})
+        ):
+            sign = tokens[index - 1]
         result.append(f"{sign}{token}")
     return result
 

@@ -4,8 +4,8 @@ import hashlib
 import json
 
 import httpx
-
 from conftest import make_pdf
+
 from verified_rag.health_corpus import (
     HEALTH_PAPERS,
     HEALTH_QUESTIONS,

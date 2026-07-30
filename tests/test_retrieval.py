@@ -8,9 +8,52 @@ import pytest
 from verified_rag.config import Settings
 from verified_rag.retrieval import (
     CoverageCheckInvalidResponse,
+    DeterministicRelevanceProvider,
     OpenAICompatibleEmbeddingProvider,
     OpenAICompatibleRelevanceProvider,
 )
+
+
+def test_deterministic_relevance_uses_named_titles_and_rejects_weak_overlap() -> None:
+    candidates = [
+        {
+            "paper_id": "p-adam",
+            "title": "Adam: A Method for Stochastic Optimization",
+            "evidence": [
+                {
+                    "text": "We introduce Adam for stochastic optimization.",
+                    "factual": True,
+                }
+            ],
+        },
+        {
+            "paper_id": "p-telescope",
+            "title": "A Telescope Survey",
+            "evidence": [
+                {
+                    "text": "This paper reports observations of nearby stars.",
+                    "factual": True,
+                }
+            ],
+        },
+    ]
+
+    decisions = DeterministicRelevanceProvider().judge(
+        question="What is the method of Adam?",
+        candidates=candidates,
+    )
+
+    assert decisions[0]["relevant"] is True
+    assert decisions[0]["confidence"] == "high"
+    assert decisions[1]["relevant"] is False
+
+    unsupported = DeterministicRelevanceProvider().judge(
+        question=(
+            "What zorbaxium telescope measured Europa photosynthesis in 2088?"
+        ),
+        candidates=[candidates[0]],
+    )
+    assert not any(item["relevant"] for item in unsupported)
 
 
 def test_openai_compatible_embedding_provider_batches_and_orders_vectors(

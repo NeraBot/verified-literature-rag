@@ -8,6 +8,7 @@ from pydantic import SecretStr, ValidationError
 
 from verified_rag.config import Settings
 from verified_rag.db import Database
+from verified_rag.ids import new_id
 from verified_rag.policy import stage_policy_fingerprint
 from verified_rag.providers import (
     ProviderPolicyError,
@@ -51,6 +52,14 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (11, "0011_full_m35_utilization.sql"),
         (12, "0012_resilient_review_acceleration.sql"),
         (13, "0013_answer_review_revisions.sql"),
+        (14, "0014_phase2_evaluation_activation.sql"),
+        (15, "0015_access_equity_profiles.sql"),
+        (16, "0016_parser_review_object_kinds.sql"),
+        (17, "0017_parser_review_actions.sql"),
+        (18, "0018_extraction_request_telemetry.sql"),
+        (19, "0019_parser_first_ingestion.sql"),
+        (20, "0020_evidence_first_realignment.sql"),
+        (21, "0021_evidence_first_alpha_promotion.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -96,7 +105,38 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "answer_review_runs",
         "answer_statement_reviews",
         "answer_revisions",
+        "phase2_evaluation_runs",
+        "local_model_profile_certifications",
+        "evidence_objects",
+        "evidence_object_events",
+        "evidence_object_review_links",
+        "source_summary_statements",
+        "source_summary_citations",
+        "evidence_first_alpha_certifications",
+        "evidence_first_alpha_profile_observations",
     }.issubset(tables)
+
+
+def test_note_identifiers_support_tei_fidelity_persistence() -> None:
+    assert new_id("note").startswith("nt-")
+
+
+def test_parser_review_schema_accepts_tei_and_prose_review_kinds(
+    database: Database,
+) -> None:
+    with database.connection() as connection:
+        sql = connection.execute(
+            """
+            SELECT sql FROM sqlite_master
+            WHERE type = 'table' AND name = 'parser_review_items'
+            """
+        ).fetchone()[0]
+
+    assert "'note'" in sql
+    assert "'prose'" in sql
+    assert "'footnote'" in sql
+    assert "'confirm_coordinates'" in sql
+    assert "'inspect_relationship'" in sql
 
 
 def test_stage_policy_fingerprint_changes_with_runtime_model(
@@ -164,6 +204,19 @@ def test_worker_lease_must_outlast_parser_timeout(tmp_path) -> None:
         )
 
 
+def test_document_extraction_budget_must_cover_one_bounded_request(tmp_path) -> None:
+    with pytest.raises(
+        ValidationError,
+        match="extraction_document_budget_seconds",
+    ):
+        Settings(
+            _env_file=None,
+            data_dir=tmp_path,
+            extraction_request_timeout_seconds=181,
+            extraction_document_budget_seconds=180,
+        )
+
+
 @pytest.mark.parametrize(
     ("profile", "execution", "formula"),
     [
@@ -213,7 +266,12 @@ def test_remote_provider_requires_opt_in_and_never_exposes_its_secret(settings) 
         model_endpoint(blocked, "extraction")
     assert "super-secret" not in str(provider_provenance(blocked))
 
-    enabled = blocked.model_copy(update={"remote_processing_enabled": True})
+    enabled = blocked.model_copy(
+        update={
+            "remote_processing_enabled": True,
+            "local_inference_only": False,
+        }
+    )
     endpoint = model_endpoint(enabled, "extraction")
     assert endpoint.location == "remote"
     assert endpoint.base_url == "https://models.example/v1"

@@ -13,15 +13,20 @@ a durable ingestion run. The single worker then executes:
 
 1. `I1_parse`: GROBID structure, exact page coordinates, chunks, tables,
    structured table cells, and references;
-2. `I2_extract`: section-checkpointed, schema-constrained claims and study
-   attributes. The model selects bounded sentence/table-cell aliases; application
-   code reconstructs exact immutable evidence spans. Navigation summaries remain
-   separately labelled and unverified;
-3. `I3_verify`: deterministic quote/source-anchor checks plus contextual model
-   verification of faithfulness, qualifications, and hedges; and
-4. `I6_activate`: checksum a rebuildable run index, create provenance-bearing
-   verified retrieval records, schedule corpus refresh, and atomically expose
-   only the verified extraction in SQLite.
+2. `I2_extract`: model-free admission of immutable parser objects into the
+   source-evidence ledger;
+3. `I3_verify`: deterministic source-fidelity checks that accept mechanically
+   provable objects and route ambiguous objects to review; and
+4. `I6_activate`: checksum a rebuildable run index, schedule corpus refresh,
+   and atomically expose accepted source objects for hybrid lexical/vector
+   search.
+
+Semantic claim enrichment is optional and explicit. A `re_extraction` run uses
+the section-checkpointed schema-constrained extractor, followed by `I3_verify`.
+Legacy semantic claims remain inspectable, but normal answering no longer
+requires a second language-model interpretation of the paper. Parser-grounded
+objects retain source authority, canonical payload, exact locators, and an
+append-only accepted, needs-review, quarantined, or superseded state.
 
 Reusable extraction and verification results are keyed by source and complete
 runtime-policy fingerprints. Each production stage records wall/CPU time, peak
@@ -100,11 +105,10 @@ Both repairs are recorded through the same cell-validation audit data.
 
 Pending and staged papers are never queryable. Failed fields block activation
 until a changed extraction is retried or the field is explicitly excluded with
-an audit record. Uncertain parser objects are quarantined in
-`parser_review_items`; verified claims may still activate, but unresolved parser
-objects are never counted as strict successes or admitted as verified retrieval
-records. Fast lookup returns only current verified or qualified claims with
-inspectable evidence.
+an audit record. Uncertain parser objects enter `parser_review_items` and remain
+`needs_review`; they cannot support answers before an append-only review
+decision. Fast lookup uses accepted source objects and exposes every citation
+through the evidence inspector.
 
 `verified-rag parser-milestone-report` combines strict precision/recall/F1 and
 exact-content metrics with review capture, unsafe escape rate, reviewer burden,
@@ -112,12 +116,17 @@ post-review quality, crash recovery, checkpoint integrity, compute, and
 CPU/GPU canonical parity. Strict scoring is never weakened: “usable ingestion”
 means either strictly correct or safely quarantined for review.
 
-The first query loop remains available for one active paper. Phase 2 also
-supports coverage-gated multi-paper synthesis over a deterministic verified
-evidence ledger. Questions with no matching verified claim abstain before the
-answer model is called. Every generated answer begins as
-`unreviewed_trial`; P2.4 can then append an independent review decision and,
-when needed, an accepted linked revision without rewriting the original answer.
+The default single- and multi-paper query paths retrieve accepted source
+objects and return citation-bound source excerpts directly when they answer the
+question. These paths add no interpretive words, make no model request, and
+normally complete well inside the 60-second target. Multi-paper answers keep
+each statement attributed to its paper and report differences without
+resolving them. A custom provider may be enabled explicitly as a bounded
+compressor, but invalid, unavailable, or over-budget generation fails safely
+to the same attributed excerpts. Every factual statement must cite accepted
+evidence, and questions unsupported by accepted objects abstain. The legacy
+multi-candidate semantic-claim path remains available only for explicit legacy
+semantic-enrichment records.
 
 Phase 2 has begun with a versioned embedded LanceDB corpus index. The first
 increment builds dense and full-text chunk, verified-evidence, and summary
@@ -127,9 +136,11 @@ retrieval-channel provenance and verification status. Deterministic verified
 summaries and unverified navigation summaries remain separate ranking channels.
 SQLite still filters every result through the active paper/run boundary. Build the
 local corpus generation with `verified-rag phase2-rebuild-index`; the preview API
-is `GET /api/retrieval/preview?q=...`. Paper-level coverage then uses a bounded
-local model call to distinguish a retrieved candidate from a paper judged
-relevant. `GET /api/retrieval/coverage?q=...` reports candidates, relevance
+is `GET /api/retrieval/preview?q=...`. Paper-level coverage then uses a fast,
+deterministic title-and-evidence gate to distinguish a retrieved candidate from
+a paper judged relevant. An explicitly injected model judge is optional and
+bounded to 40 seconds total; it is not on the normal query path.
+`GET /api/retrieval/coverage?q=...` reports candidates, relevance
 decisions, the selection budget, and relevant-but-unselected papers separately.
 P2.1 adds SHA-256-addressed retrieval and coverage manifests, labels
 unverified chunks and navigation summaries as nomination-only, rejects stale
@@ -150,6 +161,28 @@ P2.4 independently rechecks manifest and citation identity, active-run
 integrity, support, qualification, comparison safety, and answer-level
 coverage. Review decisions and corrected answer revisions are immutable;
 accepted corrections remain linked to the original answer and evidence ledger.
+P2.5 freezes a six-case component suite and scores retrieval, coverage,
+verified evidence, synthesis, abstention, reviewer behavior, and resource use
+independently. Its immutable activation report distinguishes bounded alpha
+eligibility from production promotion; the latter remains blocked by the
+checksum-disjoint parser gate.
+P2.6 adds access-equitable local inference profiles. One application build can
+select a portable, standard, or workstation model while retaining maximum
+reasoning and the same evidence, citation, qualification, review, and
+abstention gates. Portable execution reduces evidence-unit and verification
+batch sizes rather than dropping papers or weakening checks. The model manager
+supports installing one profile, selecting another installed profile later,
+and inspecting measured hardware compatibility; alpha readiness blocks
+non-loopback inference, cloud aliases, uninstalled models, and uncertified
+artifact digests.
+P2.7 originally added sequential direct, skeptical, and coverage-focused
+synthesis plus a fourth local adjudication request for semantic-claim ledgers.
+P2.7A supersedes that architecture for parser-grounded papers: accepted source
+objects are retrieved directly, and both single- and multi-paper answers
+default to deterministic, extractive, citation-bound construction. Optional
+custom compression remains bounded and guarded. Managed local calls still use
+Ollama's native loopback contract; custom providers retain the
+OpenAI-compatible contract.
 Parser feature development is paused at development-validated M4.5 until the
 checksum-disjoint human-gold set is adjudicated. Phase 2 now proceeds through a
 deterministic multi-paper evidence ledger, schema-constrained synthesis, and an
@@ -181,11 +214,54 @@ verified-rag phase1-goldens
 verified-rag health-corpus-bootstrap
 verified-rag health-corpus-fast-index
 verified-rag health-corpus-check --tier fast
+verified-rag phase2-evaluate `
+  --suite docs/evaluation-manifests/p2-5-development-v1.json `
+  --observations docs/evaluation-manifests/p2-5-development-observations-v1.json
+verified-rag local-models
+verified-rag local-model-install portable-8g-system-v1
+verified-rag local-model-select portable-8g-system-v1
+verified-rag alpha-promotion-certify `
+  --report docs/evaluation-manifests/evidence-first-alpha-promotion-v2.json
+verified-rag alpha-readiness
 pytest
 ```
 
 Configuration uses `VRAG_` environment variables; see `.env.example`. Runtime
 state defaults to `./data` and is ignored by Git.
+The local web application opens `/models` on first launch until a P2.6 profile
+is selected. That page detects hardware, shows the recommended profile,
+supports recommended, complete-pack, and individual installation flows, and
+keeps installed, active, compatible, and certified states distinct. After a
+profile is selected, `/` opens the normal Ask view; model management remains
+available from the **Local Models** navigation item.
+`verified-rag alpha-init` applies current migrations, while
+`verified-rag alpha-readiness` checks provider configuration, active papers,
+accepted evidence, fail-closed parser-review links, the fresh corpus index,
+P2.5 activation, and an exact v2 profile-plus-ten-trial stress certification
+before local alpha use. The historical v1 certificate is retained for audit
+but no longer satisfies readiness. A failed or
+cancelled legacy I2 that already has a valid immutable parse can be recovered
+without reparsing or semantic re-extraction:
+
+```powershell
+verified-rag parser-grounded-recover --run-id <failed-run-id>
+verified-rag worker-once
+verified-rag worker-once
+verified-rag worker-once
+verified-rag phase2-rebuild-index
+```
+
+The same readiness status is available from `GET /api/health/alpha`; the latest
+P2.5 report is available from `GET /api/evaluations/phase2/latest`. See
+[`docs/release-engineering-roadmap.md`](docs/release-engineering-roadmap.md)
+for the release-candidate build, clean-machine matrix, delivery decisions, and
+alpha-operations checklist.
+[`docs/alpha-readiness-2026-07-28.md`](docs/alpha-readiness-2026-07-28.md).
+Packaging and one-model/all-model/later-model setup are documented in
+[`docs/alpha-package-and-installation.md`](docs/alpha-package-and-installation.md).
+The ten-trial findings, implemented remediation, and remaining promotion rerun
+are recorded in
+[`docs/alpha-stress-remediation-2026-07-30.md`](docs/alpha-stress-remediation-2026-07-30.md).
 
 ### Parser A/B evaluation
 
@@ -393,24 +469,32 @@ and the evidence inspector. `worker-once` remains
 available for development and processes one supported durable checkpoint.
 
 Extraction, verification, answering, coverage, and embeddings each resolve an
-independent OpenAI-compatible provider endpoint. They default to the local
-`VRAG_LLM_BASE_URL`; role-specific base URLs, model names, and API keys may be
-configured independently. External processing is always blocked unless
+independent provider endpoint. Custom endpoints use the OpenAI-compatible
+contract. Managed local answer, synthesis, and adjudication calls use Ollama's
+native loopback chat endpoint to enforce profile context and reasoning
+controls. All roles default to the local `VRAG_LLM_BASE_URL`; role-specific
+base URLs, model names, and API keys may be configured independently. External
+processing is always blocked unless
 `VRAG_REMOTE_PROCESSING_ENABLED=true` and the affected role is explicitly marked
 `remote`. API keys remain environment-only; durable run configuration records
 credential-free provider/model provenance. All providers use the same strict
 schemas, evidence checks, and activation boundary. Compatibility-sensitive
 decisions are recorded in `docs/architecture-decisions.md`.
 
-I2 groups immutable parse sources into bounded section units. Each successful
-unit is saved durably before the next model call, so retries reuse completed work
-and cancellation stops at a safe section boundary. I3 performs deterministic
-existence and page-anchor checks first, then batches only the eligible contextual
-model judgments. `VRAG_EXTRACTION_UNIT_MAX_CHARS` and
-`VRAG_EXTRACTION_EVIDENCE_BATCH_SIZE` bound input and structured output inside
-each durable extraction unit; `VRAG_VERIFICATION_BATCH_SIZE` bounds contextual
-verification calls. These provide conservative laptop tuning controls without
-discarding source material.
+Normal I2 ingestion makes no generation request. It admits checksum-bound I1
+objects into an immutable evidence-object ledger. I3 then verifies payload
+hashes, page and coordinate anchors, canonical structure, and review links
+before activation. The corpus index keeps independent dense and lexical
+channels for accepted prose and structured source objects. Needs-review and
+quarantined objects remain inspectable but cannot support answers.
+
+An explicit semantic `re_extraction` still groups immutable parse sources into
+bounded section units. Each successful unit is saved durably before the next
+model call, so retries reuse completed work and cancellation stops at a safe
+section boundary. I3 then performs deterministic existence and page-anchor
+checks before any contextual model judgment. These optional controls preserve
+the verified-claim ledger without putting a second exhaustive parsing pass on
+the normal ingestion path.
 
 The Compose service pins the official `grobid/grobid:0.9.0-full` image. The
 full image is selected for extraction accuracy; Docker-host GPU support should

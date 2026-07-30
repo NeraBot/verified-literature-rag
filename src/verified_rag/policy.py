@@ -3,10 +3,16 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from typing import Mapping
+from collections.abc import Mapping
 
 from verified_rag.config import Settings, canonical_json
-
+from verified_rag.model_profiles import (
+    adaptive_setting,
+    extraction_claim_passes,
+    profile_provenance,
+    role_max_output_tokens,
+    role_model,
+)
 
 POLICY_MANIFEST_VERSION = "m3.5-utilization-v1"
 
@@ -32,11 +38,17 @@ def stage_policy_manifest(
 
     if stage_name == "I2_extract":
         runtime = {
-            "model": settings.extraction_model,
+            "model": role_model(settings, "extraction"),
             "provider_location": settings.extraction_provider_location,
-            "max_output_tokens": settings.extraction_max_output_tokens,
-            "unit_max_chars": settings.extraction_unit_max_chars,
-            "evidence_batch_size": settings.extraction_evidence_batch_size,
+            "max_output_tokens": role_max_output_tokens(settings, "extraction"),
+            "unit_max_chars": adaptive_setting(
+                settings, "extraction_unit_max_chars"
+            ),
+            "evidence_batch_size": adaptive_setting(
+                settings, "extraction_evidence_batch_size"
+            ),
+            "claim_passes": extraction_claim_passes(settings),
+            "generation_profile": profile_provenance(settings),
         }
         config_fields = {
             "model": json.loads(row["extraction_model_json"]),
@@ -45,10 +57,15 @@ def stage_policy_manifest(
         }
     elif stage_name == "I3_verify":
         runtime = {
-            "model": settings.verification_model,
+            "model": role_model(settings, "verification"),
             "provider_location": settings.verification_provider_location,
-            "max_output_tokens": settings.verification_max_output_tokens,
-            "batch_size": settings.verification_batch_size,
+            "max_output_tokens": role_max_output_tokens(
+                settings, "verification"
+            ),
+            "batch_size": adaptive_setting(
+                settings, "verification_batch_size"
+            ),
+            "generation_profile": profile_provenance(settings),
         }
         config_fields = {
             "model": json.loads(row["reviewer_model_json"]),

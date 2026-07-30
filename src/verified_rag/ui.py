@@ -3,15 +3,252 @@ from __future__ import annotations
 import json
 from html import escape
 
-
 STYLE = """
-:root{color-scheme:light dark;font-family:Inter,system-ui,sans-serif;--bg:#0d1117;--panel:#161b22;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--ok:#3fb950;--warn:#d29922;--danger:#f85149}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;z-index:10;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}.error{color:var(--danger)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button.secondary{background:#21262d}button.danger-button{background:#8e1519}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}.file-summary{margin:-.5rem 0 1rem}.status-panel{border-left:4px solid var(--accent)}.status-panel.success{border-left-color:var(--ok)}.status-panel.failure{border-left-color:var(--danger)}.progress-track{height:.65rem;background:#21262d;border-radius:99px;overflow:hidden;margin:.75rem 0}.progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}.status-actions{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem}.activity.current{border-color:var(--accent)}.help-item{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}.pdf-page{display:block;width:100%;height:auto;background:white;border:1px solid var(--line);border-radius:8px}.back-button{display:inline-block;padding:.55rem .8rem;border:1px solid var(--line);border-radius:8px;background:#21262d;text-decoration:none}.reason-options{display:grid;gap:.55rem;margin:.5rem 0 1rem}.reason-option{display:flex;gap:.6rem;align-items:flex-start}.reason-option input{width:auto;margin:.2rem 0 0}.reason-option span{line-height:1.35}.other-reason-details[hidden]{display:none}.inline-evidence{margin:.75rem 0;border:1px solid var(--line);border-radius:8px;background:var(--bg)}.inline-evidence summary{cursor:pointer;padding:.75rem;color:var(--accent);font-weight:600}.inline-evidence[open] summary{border-bottom:1px solid var(--line)}.inline-evidence-content{padding:.75rem}.inline-evidence-content blockquote{margin-top:.5rem}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem;gap:.75rem;overflow-x:auto}main{padding:1rem}}
+:root{color-scheme:light dark;font-family:Inter,system-ui,sans-serif;--bg:#0d1117;--panel:#161b22;--panel-raised:#1c2330;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-soft:#1f3a5f;--ok:#3fb950;--warn:#d29922;--danger:#f85149}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;z-index:10;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}.error{color:var(--danger)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button.secondary{background:#21262d}button.danger-button{background:#8e1519}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}.file-summary{margin:-.5rem 0 1rem}.status-panel{border-left:4px solid var(--accent)}.status-panel.success{border-left-color:var(--ok)}.status-panel.failure{border-left-color:var(--danger)}.progress-track{height:.65rem;background:#21262d;border-radius:99px;overflow:hidden;margin:.75rem 0}.progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}.status-actions{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem}.activity.current{border-color:var(--accent)}.help-item{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}.pdf-page{display:block;width:100%;height:auto;background:white;border:1px solid var(--line);border-radius:8px}.back-button{display:inline-block;padding:.55rem .8rem;border:1px solid var(--line);border-radius:8px;background:#21262d;text-decoration:none}.reason-options{display:grid;gap:.55rem;margin:.5rem 0 1rem}.reason-option{display:flex;gap:.6rem;align-items:flex-start}.reason-option input{width:auto;margin:.2rem 0 0}.reason-option span{line-height:1.35}.other-reason-details[hidden]{display:none}.inline-evidence{margin:.75rem 0;border:1px solid var(--line);border-radius:8px;background:var(--bg)}.inline-evidence summary{cursor:pointer;padding:.75rem;color:var(--accent);font-weight:600}.inline-evidence[open] summary{border-bottom:1px solid var(--line)}.inline-evidence-content{padding:.75rem}.inline-evidence-content blockquote{margin-top:.5rem}.page-intro{max-width:760px;margin-bottom:1.5rem}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:.76rem;font-weight:700;color:var(--accent)}.privacy-banner{display:flex;gap:1rem;align-items:flex-start;background:linear-gradient(135deg,#132a22,var(--panel));border-color:#285d43}.privacy-mark{display:grid;place-items:center;flex:0 0 2.5rem;height:2.5rem;border-radius:50%;background:#173d2b;color:var(--ok);font-weight:800}.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:1rem 0}.summary-item{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:.85rem}.summary-item strong{display:block;font-size:1.12rem;margin-top:.25rem}.setup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.85rem}.setup-choice{background:var(--panel-raised);border:1px solid var(--line);border-radius:10px;padding:1rem;display:flex;flex-direction:column}.setup-choice p{flex:1}.model-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.model-card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:1.1rem;display:flex;flex-direction:column;min-height:390px}.model-card.recommended{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-soft)}.model-card.selected{border-color:var(--ok)}.model-title{display:flex;justify-content:space-between;gap:.75rem;align-items:flex-start}.model-title h3{margin:.35rem 0}.model-copy{min-height:3.6rem}.model-specs{display:grid;grid-template-columns:1fr 1fr;gap:.55rem;margin:1rem 0}.model-spec{background:var(--bg);border-radius:8px;padding:.65rem}.model-spec small{display:block;color:var(--muted)}.model-actions{display:flex;gap:.55rem;flex-wrap:wrap;margin-top:auto}.model-actions button{flex:1}.button-link{display:inline-block;background:#238636;color:white;text-decoration:none;padding:.65rem;border-radius:8px;border:1px solid var(--line)}.operation-panel{position:sticky;bottom:1rem;z-index:8;box-shadow:0 10px 30px #0008}.readiness-list{display:grid;gap:.55rem;margin-top:1rem}.readiness-item{display:flex;gap:.65rem;align-items:flex-start;padding:.65rem;border-radius:8px;background:var(--bg)}.readiness-icon{font-weight:800}.compact{margin:.35rem 0}.digest{font-family:ui-monospace,monospace;font-size:.78rem;word-break:break-all}.section-heading{display:flex;justify-content:space-between;gap:1rem;align-items:end;margin:2rem 0 1rem}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem;gap:.75rem;overflow-x:auto}main{padding:1rem}.model-specs{grid-template-columns:1fr}.section-heading{align-items:start;flex-direction:column}}
 """
 
 
 def shell(title: str, body: str) -> str:
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/review">Review</a><a href="/archive">Archive</a><a href="/help">Help</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/review">Review</a><a href="/archive">Archive</a><a href="/models">Local Models</a><a href="/help">Help</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+
+
+def models_view() -> str:
+    body = r"""
+    <header class="page-intro">
+      <p class="eyebrow">Local inference setup</p>
+      <h1>Choose your reasoning engine</h1>
+      <p class="muted">Every profile runs the same verified workflow with maximum reasoning. Larger profiles process wider batches; smaller profiles preserve the same safety rules through focused sequential passes.</p>
+    </header>
+
+    <section id="privacy-banner" class="card privacy-banner" aria-live="polite">
+      <div class="privacy-mark">L</div>
+      <div>
+        <strong>Local-first boundary</strong>
+        <p class="compact muted">Checking that models, prompts, papers, evidence, and answers remain on this device.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-heading" style="margin-top:0">
+        <div>
+          <p class="eyebrow">This device</p>
+          <h2 style="margin:.25rem 0">Hardware-aware setup</h2>
+        </div>
+        <button id="refresh-models" class="secondary" type="button">Refresh status</button>
+      </div>
+      <div id="hardware-summary" class="summary-grid" aria-live="polite">
+        <div class="summary-item"><span class="muted">Status</span><strong>Inspecting hardware…</strong></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <p class="eyebrow">Quick setup</p>
+      <h2>How would you like to install?</h2>
+      <div class="setup-grid">
+        <article class="setup-choice">
+          <span class="badge ok">Recommended</span>
+          <h3>Best fit for this device</h3>
+          <p class="muted">Install the highest safe profile detected for this machine and make it the default.</p>
+          <button id="recommended-setup" type="button" disabled>Use recommended profile</button>
+        </article>
+        <article class="setup-choice">
+          <span class="badge">Complete local pack</span>
+          <h3>Keep every compatible option</h3>
+          <p class="muted">Install all compatible profiles. You can switch later without changing previous evidence or answers.</p>
+          <button id="complete-setup" class="secondary" type="button" disabled>Install compatible profiles</button>
+        </article>
+        <article class="setup-choice">
+          <span class="badge">Custom</span>
+          <h3>Choose individually</h3>
+          <p class="muted">Use the profile cards below to install only what you want and add another model later.</p>
+          <a class="button-link" href="#profile-list">Browse profiles</a>
+        </article>
+      </div>
+    </section>
+
+    <div class="section-heading" id="profile-list">
+      <div>
+        <p class="eyebrow">Available profiles</p>
+        <h2 style="margin:.25rem 0">One application, three hardware tiers</h2>
+      </div>
+      <p class="muted compact">Installed does not mean certified. Candidate profiles remain clearly disclosed until the clean matrix passes.</p>
+    </div>
+    <section id="model-grid" class="model-grid" aria-live="polite">
+      <article class="model-card"><p class="muted">Loading local model inventory…</p></article>
+    </section>
+
+    <section id="readiness-panel" class="card">
+      <p class="eyebrow">Alpha readiness</p>
+      <h2>What remains before regular use</h2>
+      <p class="muted">Readiness combines model setup with the verified corpus, evaluation, provider, and certification gates.</p>
+      <div id="readiness-list" class="readiness-list" aria-live="polite">
+        <div class="readiness-item"><span class="readiness-icon">·</span><span>Checking readiness…</span></div>
+      </div>
+      <p><a href="/api/health/alpha">View complete machine-readable readiness report</a></p>
+    </section>
+
+    <section id="model-operation" class="card status-panel operation-panel" role="status" aria-live="polite" hidden>
+      <span id="operation-badge" class="badge">working</span>
+      <h2 id="operation-title">Updating local models</h2>
+      <p id="operation-message" class="muted"></p>
+    </section>
+
+    <script>
+    const modelGrid=document.querySelector('#model-grid');
+    const hardwareSummary=document.querySelector('#hardware-summary');
+    const privacyBanner=document.querySelector('#privacy-banner');
+    const readinessList=document.querySelector('#readiness-list');
+    const operationPanel=document.querySelector('#model-operation');
+    const operationBadge=document.querySelector('#operation-badge');
+    const operationTitle=document.querySelector('#operation-title');
+    const operationMessage=document.querySelector('#operation-message');
+    const recommendedButton=document.querySelector('#recommended-setup');
+    const completeButton=document.querySelector('#complete-setup');
+    const refreshButton=document.querySelector('#refresh-models');
+    let inventory=null,operationActive=false;
+
+    const profileCopy={
+      'portable-8g-system-v1':'Designed for broad access. It uses smaller evidence batches and two focused extraction passes to preserve the full workflow.',
+      'standard-16g-system-v1':'A balanced local profile with a larger context and moderate batching for capable laptops and desktops.',
+      'workstation-32g-system-v1':'The widest local context and batches for strong workstations, while retaining the same verification and review rules.'
+    };
+
+    function escapeHtml(value){const element=document.createElement('div');element.textContent=String(value??'');return element.innerHTML;}
+    function humanBytes(value){const bytes=Number(value||0);if(bytes>=1024**3)return `${(bytes/1024**3).toFixed(1)} GiB`;if(bytes>=1024**2)return `${(bytes/1024**2).toFixed(0)} MiB`;return `${bytes} B`;}
+    function errorMessage(data){if(typeof data?.detail==='string')return data.detail;if(data?.detail?.message)return data.detail.message;return 'The local model operation failed.';}
+    async function requestJson(url,options={}){const response=await fetch(url,{cache:'no-store',...options});let data={};try{data=await response.json();}catch(error){data={detail:`Unexpected response (${response.status})`};}if(!response.ok)throw new Error(errorMessage(data));return data;}
+    function setOperation(kind,title,message){operationPanel.hidden=false;operationPanel.className=`card status-panel operation-panel ${kind==='success'?'success':kind==='failure'?'failure':''}`;operationBadge.className=`badge ${kind==='success'?'ok':kind==='failure'?'error':'warn'}`;operationBadge.textContent=kind;operationTitle.textContent=title;operationMessage.textContent=message;}
+    function setBusy(busy){operationActive=busy;document.querySelectorAll('button').forEach(button=>{if(button.id!=='refresh-models'||busy)button.disabled=busy;});if(!busy&&inventory){recommendedButton.disabled=false;completeButton.disabled=false;refreshButton.disabled=false;}}
+
+    function renderHardware(data){
+      const recommended=data.profiles.find(item=>item.profile_id===data.recommended_profile_id);
+      const compatible=data.profiles.filter(item=>item.compatible).length;
+      hardwareSummary.innerHTML=`
+        <div class="summary-item"><span class="muted">System memory</span><strong>${escapeHtml(humanBytes(data.hardware.total_system_memory_bytes))}</strong></div>
+        <div class="summary-item"><span class="muted">Free model storage</span><strong>${escapeHtml(humanBytes(data.hardware.available_disk_bytes))}</strong></div>
+        <div class="summary-item"><span class="muted">Compatible profiles</span><strong>${compatible} of ${data.profiles.length}</strong></div>
+        <div class="summary-item"><span class="muted">Recommended</span><strong>${escapeHtml(recommended?.label||'Unavailable')}</strong></div>`;
+      privacyBanner.className=`card privacy-banner ${data.local_only&&data.provider_reachable?'success':''}`;
+      privacyBanner.querySelector('.privacy-mark').textContent=data.local_only?'L':'!';
+      privacyBanner.querySelector('strong').textContent=data.local_only?'Local-only inference is enforced':'Local-only boundary is not enforced';
+      privacyBanner.querySelector('p').textContent=data.local_only
+        ? (data.provider_reachable?'Ollama is reachable on this device. Papers, prompts, evidence, and answers stay local.':'Local-only policy is enabled, but the local Ollama service is not reachable.')
+        : 'Stop setup and enable the local-only policy before using private papers.';
+    }
+
+    function profileCard(profile,data){
+      const recommended=profile.profile_id===data.recommended_profile_id;
+      const classes=['model-card',recommended?'recommended':'',profile.selected?'selected':''].filter(Boolean).join(' ');
+      const statusBadge=profile.selected?'<span class="badge ok">Active</span>':profile.installed?'<span class="badge ok">Installed</span>':'<span class="badge">Not installed</span>';
+      const recommendation=recommended?'<span class="badge">Recommended here</span>':'';
+      const compatibility=profile.compatible?'<span class="badge ok">Hardware compatible</span>':'<span class="badge error">Needs more memory</span>';
+      const certification=profile.status==='certified'?'<span class="badge ok">Certified</span>':'<span class="badge warn">Candidate</span>';
+      const selectButton=profile.installed&&!profile.selected&&profile.compatible?`<button type="button" data-action="select" data-profile="${escapeHtml(profile.profile_id)}">Make default</button>`:'';
+      const installButton=!profile.installed&&profile.compatible?`<button type="button" data-action="install" data-profile="${escapeHtml(profile.profile_id)}">Download ${escapeHtml(humanBytes(profile.download_bytes))}</button>`:'';
+      const removeButton=profile.installed&&!profile.selected?`<button type="button" class="danger-button" data-action="remove" data-profile="${escapeHtml(profile.profile_id)}">Remove</button>`:'';
+      const activeNote=profile.selected?'<p class="ok compact"><strong>This profile will be used for new local generation work.</strong></p>':'';
+      const digest=profile.installed_digest?`<p class="digest muted">Artifact ${escapeHtml(profile.installed_digest)}</p>`:'';
+      return `<article class="${classes}">
+        <div class="model-title"><div>${statusBadge}<h3>${escapeHtml(profile.label)}</h3></div>${recommendation}</div>
+        <div class="status-actions" style="margin-top:.25rem">${compatibility}${certification}</div>
+        <p class="model-copy muted">${escapeHtml(profileCopy[profile.profile_id]||'Local high-reasoning profile.')}</p>
+        <div class="model-specs">
+          <div class="model-spec"><small>Minimum memory</small><strong>${escapeHtml(humanBytes(profile.minimum_system_memory_bytes))}</strong></div>
+          <div class="model-spec"><small>${profile.installed?'Installed size':'Download'}</small><strong>${escapeHtml(humanBytes(profile.installed_size||profile.download_bytes))}</strong></div>
+          <div class="model-spec"><small>Working context</small><strong>${Number(profile.context_tokens).toLocaleString()} tokens</strong></div>
+          <div class="model-spec"><small>Reasoning</small><strong>Maximum</strong></div>
+        </div>
+        <p class="compact"><strong>${escapeHtml(profile.model)}</strong></p>${activeNote}${digest}
+        <div class="model-actions">${installButton}${selectButton}${removeButton}</div>
+      </article>`;
+    }
+
+    function renderProfiles(data){
+      modelGrid.innerHTML=data.profiles.map(profile=>profileCard(profile,data)).join('');
+      modelGrid.querySelectorAll('[data-action]').forEach(button=>button.addEventListener('click',()=>runProfileAction(button.dataset.action,button.dataset.profile)));
+    }
+
+    function renderReadiness(data){
+      const selectedCodes=new Set(['local_only_inference','local_model_profile','profile_hardware_compatible','profile_model_installed','maximum_reasoning','profile_certified']);
+      const modelChecks=(data.checks||[]).filter(item=>selectedCodes.has(item.code));
+      const otherBlockers=(data.blockers||[]).filter(item=>!selectedCodes.has(item.code));
+      const rows=modelChecks.map(item=>`<div class="readiness-item"><span class="readiness-icon ${item.status==='passed'?'ok':'warn'}">${item.status==='passed'?'✓':'!'}</span><span><strong>${escapeHtml(item.code.replaceAll('_',' '))}</strong><br><span class="muted">${escapeHtml(item.detail)}</span></span></div>`);
+      if(otherBlockers.length)rows.push(`<div class="readiness-item"><span class="readiness-icon warn">!</span><span><strong>${otherBlockers.length} corpus or evaluation gate${otherBlockers.length===1?'':'s'} remain</strong><br><span class="muted">Model setup can finish now. Upload, indexing, evaluation, or provider checks are tracked separately.</span></span></div>`);
+      if(data.status==='ready')rows.unshift('<div class="readiness-item"><span class="readiness-icon ok">✓</span><span><strong>This device is ready for local alpha use.</strong></span></div>');
+      readinessList.innerHTML=rows.join('')||'<div class="readiness-item"><span class="warn">!</span><span>No readiness details were returned.</span></div>';
+    }
+
+    async function loadState({quiet=false}={}){
+      if(!quiet)setOperation('working','Checking local setup','Inspecting hardware, installed model artifacts, and alpha readiness.');
+      try{
+        inventory=await requestJson('/api/local-models');
+        renderHardware(inventory);renderProfiles(inventory);
+        const readiness=await requestJson('/api/health/alpha');
+        renderReadiness(readiness);
+        recommendedButton.disabled=operationActive;completeButton.disabled=operationActive;refreshButton.disabled=operationActive;
+        if(!quiet){setOperation('success','Local setup inspected',`${inventory.profiles.filter(item=>item.installed).length} of ${inventory.profiles.length} profiles are installed.`);setTimeout(()=>{if(!operationActive)operationPanel.hidden=true;},2200);}
+      }catch(error){setOperation('failure','Local setup could not be inspected',error.message);hardwareSummary.innerHTML='<div class="summary-item"><span class="error">Local provider unavailable</span><strong>Check Ollama</strong></div>';}
+    }
+
+    async function installProfile(profile){
+      setOperation('working',`Downloading ${profile.label}`,`This ${humanBytes(profile.download_bytes)} model is downloaded directly to local model storage. The page will remain open until Ollama verifies it.`);
+      await requestJson(`/api/local-models/${encodeURIComponent(profile.profile_id)}/install`,{method:'POST'});
+      await loadState({quiet:true});
+    }
+
+    async function selectProfile(profile){
+      if(!profile.installed)throw new Error('Install this profile before selecting it.');
+      if(!profile.compatible)throw new Error('This device does not meet the profile memory floor.');
+      await requestJson(`/api/local-models/${encodeURIComponent(profile.profile_id)}/select`,{method:'POST'});
+      await loadState({quiet:true});
+    }
+
+    async function runProfileAction(action,profileId){
+      if(operationActive)return;
+      const profile=inventory.profiles.find(item=>item.profile_id===profileId);
+      if(!profile)return;
+      if(action==='remove'&&!confirm(`Remove ${profile.label} from this device? Papers, evidence, reviews, and prior answers will remain.`))return;
+      setBusy(true);
+      try{
+        if(action==='install')await installProfile(profile);
+        if(action==='select'){setOperation('working','Changing default profile',`New generation work will use ${profile.label}. Existing provenance will not change.`);await selectProfile(profile);}
+        if(action==='remove'){setOperation('working',`Removing ${profile.label}`,'Only the inactive model artifact will be removed.');await requestJson(`/api/local-models/${encodeURIComponent(profile.profile_id)}`,{method:'DELETE'});await loadState({quiet:true});}
+        setOperation('success','Local models updated',action==='select'?`${profile.label} is now the default for new work.`:`${profile.label} was updated successfully.`);
+      }catch(error){setOperation('failure','Local model update failed',error.message);}
+      finally{setBusy(false);}
+    }
+
+    recommendedButton.addEventListener('click',async()=>{
+      if(operationActive||!inventory)return;
+      const profile=inventory.profiles.find(item=>item.profile_id===inventory.recommended_profile_id);
+      if(!profile)return;
+      if(!profile.installed&&!confirm(`Download ${profile.label} (${humanBytes(profile.download_bytes)}) and make it the default?`))return;
+      setBusy(true);
+      try{if(!profile.installed)await installProfile(profile);const current=inventory.profiles.find(item=>item.profile_id===profile.profile_id);await selectProfile(current);setOperation('success','Recommended setup complete',`${profile.label} is ready for new local work.`);}
+      catch(error){setOperation('failure','Recommended setup failed',error.message);}
+      finally{setBusy(false);}
+    });
+
+    completeButton.addEventListener('click',async()=>{
+      if(operationActive||!inventory)return;
+      const missing=inventory.profiles.filter(item=>item.compatible&&!item.installed);
+      const total=missing.reduce((sum,item)=>sum+Number(item.download_bytes||0),0);
+      if(missing.length&&!confirm(`Download ${missing.length} compatible profile${missing.length===1?'':'s'} (${humanBytes(total)} total)?`))return;
+      setBusy(true);
+      try{
+        for(const profile of missing)await installProfile(profile);
+        const recommended=inventory.profiles.find(item=>item.profile_id===inventory.recommended_profile_id);
+        if(recommended&&!recommended.selected)await selectProfile(recommended);
+        setOperation('success','Complete local pack is ready','Every compatible profile is installed. The recommended profile is the default for new work.');
+      }catch(error){setOperation('failure','Complete setup stopped',`${error.message} Completed downloads were preserved and can be resumed.`);}
+      finally{setBusy(false);}
+    });
+    refreshButton.addEventListener('click',()=>{if(!operationActive)loadState();});
+    loadState();
+    </script>
+    """
+    return shell("Local Models", body)
 
 
 def review_reason_fields(prompt: str, options: tuple[str, ...]) -> str:
@@ -111,8 +348,9 @@ def ask_view(papers: list[dict[str, object]]) -> str:
         if(!response.ok)throw new Error(data.detail?.message||data.detail||'Answer failed');
         const citations=(data.answer_claims||[]).map(item=>`<div class="claim"><p>${{escapeHtml(item.statement)}}</p>${{item.citations.map(c=>`<details class="inline-evidence" data-span-id="${{escapeHtml(c.span_id)}}"><summary>Show evidence</summary><div class="inline-evidence-content" role="status"><p class="muted">Open this section to load the exact source quote.</p></div></details>`).join('')}}</div>`).join('');
         const suggestions=(data.suggested_questions||[]).map(question=>`<button type="button" class="secondary answer-suggestion">${{escapeHtml(question)}}</button>`).join('');
-        panel.innerHTML=`<span class="badge ${{data.abstained?'warn':'ok'}}">${{data.abstained?'no matching verified evidence':'grounded trial answer'}}</span><h2>Answer</h2><p>${{escapeHtml(data.answer_text||'')}}</p>${{citations}}${{data.abstained&&suggestions?`<h3>Try asking</h3><div class="status-actions">${{suggestions}}</div>`:''}}<p class="muted">One-paper boundary · ${{escapeHtml(data.query_run_id)}} · reviewer not yet run</p>`;
-        if(corpusMode){{const meta=panel.querySelector('p.muted:last-of-type');if(meta)meta.textContent=`${{(data.papers||[]).length}} selected papers · ${{data.query_run_id}} · reviewer not yet run`;}}
+        const reviewStatus=data.automatic_review?.status||data.reviewer_status||'not run',sourceSummary=data.trust_label==='citation_bound_source_summary',badgeText=data.abstained?'safe abstention':sourceSummary?'citation-bound source summary':data.verified?'ledger-reviewed answer':reviewStatus==='blocked'?'blocked answer':'answer needs review',badgeClass=(data.verified||sourceSummary)?'ok':'warn';
+        panel.innerHTML=`<span class="badge ${{badgeClass}}">${{escapeHtml(badgeText)}}</span><h2>Answer</h2><p>${{escapeHtml(data.answer_text||'')}}</p>${{citations}}${{data.abstained&&suggestions?`<h3>Try asking</h3><div class="status-actions">${{suggestions}}</div>`:''}}<p class="muted">One-paper boundary · ${{escapeHtml(data.query_run_id)}} · reviewer ${{escapeHtml(reviewStatus)}}</p>`;
+        if(corpusMode){{const meta=panel.querySelector('p.muted:last-of-type'),triple=data.retrieval?.triple_synthesis,adjudication=data.retrieval?.synthesis_adjudication;if(meta)meta.textContent=`${{(data.papers||[]).length}} selected papers · ${{triple?.accepted_candidate_count||0}}/3 synthesis candidates accepted · adjudication ${{adjudication?.decision||'not run'}} · reviewer ${{reviewStatus}} · ${{data.query_run_id}}`;}}
         panel.querySelectorAll('.answer-suggestion').forEach(button=>button.addEventListener('click',()=>{{form.question.value=button.textContent;form.requestSubmit();}}));
         panel.querySelectorAll('.inline-evidence').forEach(details=>details.addEventListener('toggle',async()=>{{
           if(!details.open||details.dataset.loaded)return;details.dataset.loaded='loading';const content=details.querySelector('.inline-evidence-content');content.innerHTML='<p class="muted">Loading exact evidence…</p>';
@@ -168,7 +406,7 @@ def upload_view(
     const panel=document.querySelector('#upload-status'),badge=document.querySelector('#status-badge'),statusTitle=document.querySelector('#status-title'),message=document.querySelector('#status-message'),details=document.querySelector('#status-details'),actions=document.querySelector('#status-actions');
     const progressTrack=document.querySelector('#progress-track'),progress=document.querySelector('#upload-progress'),activityList=document.querySelector('#activity-list');
     const maxBytes={max_upload_bytes},allowedTypes=new Set(['','application/pdf','application/x-pdf','application/octet-stream']);
-    const stages={{I0_validate:'Validate and register PDF',I1_parse:'Parse PDF with GROBID',I2_extract:'Extract claims and evidence',I3_verify:'Verify claims against source',I6_activate:'Activate verified paper'}};
+    const stages={{I0_validate:'Validate and register PDF',I1_parse:'Parse PDF with GROBID',I2_extract:'Prepare parser-grounded search',I3_verify:'Verify optional enriched claims',I6_activate:'Activate searchable paper'}};
     let currentRunId=null,pollBusy=false;
     function escapeHtml(value){{const element=document.createElement('div');element.textContent=String(value??'');return element.innerHTML;}}
     function humanBytes(bytes){{if(bytes<1024)return `${{bytes}} B`;if(bytes<1024*1024)return `${{(bytes/1024).toFixed(1)}} KB`;return `${{(bytes/1024/1024).toFixed(1)}} MB`;}}
@@ -492,6 +730,24 @@ def paper_view(result: dict[str, object]) -> str:
             )
             items += f"<div class='claim'><span class='badge ok'>{escape(str(claim['verification_status']))}</span><p>{escape(str(claim['claim_text']))}</p><p class='muted'>Hedges: {escape(str(claim['hedges'] or 'none recorded'))}</p>{evidence}</div>"
         sections += f"<section class='card'><h2>{escape(kind.replace('_', ' ').title())}</h2>{items}</section>"
+    source_objects = result.get("evidence_objects") or []
+    if source_objects:
+        source_items = ""
+        for item in source_objects:
+            source_items += (
+                "<div class='claim'>"
+                f"<span class='badge ok'>{escape(str(item['verification_state']).replace('_', ' '))}</span>"
+                f"<p>{escape(str(item['display_text']))}</p>"
+                f"<p><a class='evidence-link' href='/evidence/{escape(str(item['evidence_object_id']))}'>"
+                f"Source object · {escape(str(item['object_kind']))} · "
+                f"p.{escape(str(item['page_start'] or '?'))}</a></p></div>"
+            )
+        sections += (
+            "<section class='card'><h2>Accepted source objects</h2>"
+            "<p class='muted'>These objects were checked for fidelity to the "
+            "immutable parse. This label does not assess scientific validity.</p>"
+            f"{source_items}</section>"
+        )
     summary = escape(
         str(extraction.get("navigation_summary") or "No navigation summary")
     )
@@ -512,10 +768,17 @@ def paper_view(result: dict[str, object]) -> str:
 
 def evidence_view(item: dict[str, object]) -> str:
     boxes = escape(str(item["bbox"]))
-    pdf_url = f"/library/{escape(str(item['paper_id']))}/pdf/view?page={int(item['page_start'])}"
+    source_page = int(item["page_start"] or 1)
+    pdf_url = f"/library/{escape(str(item['paper_id']))}/pdf/view?page={source_page}"
+    source_object = str(item["span_id"]).startswith("eo-")
+    title = "Accepted source object" if source_object else "Curated claim"
+    quote_title = (
+        "Source-faithful parser content" if source_object else "Verbatim evidence"
+    )
+    identity_title = "Evidence object" if source_object else "Claim"
     body = f"""
     <p><a class="back-button" href="/library/{escape(str(item["paper_id"]))}">← Back to paper</a></p><h1>Evidence inspector</h1>
-    <div class="card"><span class="badge ok">{escape(str(item["verification_status"]))}</span><h2>Curated claim</h2><p>{escape(str(item["claim_text"]))}</p><h2>Verbatim evidence</h2><blockquote>{escape(str(item["quote_text"]))}</blockquote><p>{escape(str(item["title"]))} · Page {item["page_start"]} · {escape(str(item.get("section") or "unsectioned"))}</p><p><a href="{pdf_url}">Open the original PDF at this page</a></p><details class="help-item"><summary>Technical source anchor</summary><p class="muted">Source coordinates: {boxes}</p><p class="muted">Coordinates are retained for exact anchoring, verification, reprocessing checks, and future page highlighting. Normal citations use the paper title and page.</p></details></div>
-    <div class="card"><h2>Provenance</h2><p>Claim: <code>{escape(str(item["claim_id"]))}</code><br>Span: <code>{escape(str(item["span_id"]))}</code><br>Extraction: <code>{escape(str(item["extraction_id"]))}</code><br>Parse: <code>{escape(str(item["parse_id"]))}</code><br>Config: <code>{escape(str(item["model_config_version"]))}</code></p></div>
+    <div class="card"><span class="badge ok">{escape(str(item["verification_status"]).replace("_", " "))}</span><h2>{title}</h2><p>{escape(str(item["claim_text"]))}</p><h2>{quote_title}</h2><blockquote>{escape(str(item["quote_text"]))}</blockquote><p>{escape(str(item["title"]))} · Page {item["page_start"]} · {escape(str(item.get("section") or "unsectioned"))}</p><p><a href="{pdf_url}">Open the original PDF at this page</a></p><details class="help-item"><summary>Technical source anchor</summary><p class="muted">Source coordinates: {boxes}</p><p class="muted">Coordinates are retained for exact anchoring, fidelity checks, review, and future page highlighting. This status confirms correspondence to the paper; it does not assess scientific validity.</p></details></div>
+    <div class="card"><h2>Provenance</h2><p>{identity_title}: <code>{escape(str(item["claim_id"]))}</code><br>Source locator: <code>{escape(str(item["span_id"]))}</code><br>Extraction: <code>{escape(str(item["extraction_id"]))}</code><br>Parse: <code>{escape(str(item["parse_id"]))}</code><br>Config: <code>{escape(str(item["model_config_version"]))}</code></p></div>
     """
     return shell("Evidence", body)

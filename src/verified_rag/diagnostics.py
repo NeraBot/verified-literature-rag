@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
-from typing import Mapping
+from collections.abc import Mapping
 from urllib.parse import quote
-
 
 ERROR_GUIDES: dict[str, dict[str, object]] = {
     "verification_blocked": {

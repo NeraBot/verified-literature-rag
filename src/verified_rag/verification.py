@@ -18,20 +18,28 @@ from verified_rag.extraction import (
     normalize_evidence_text,
 )
 from verified_rag.ids import new_id
+from verified_rag.model_profiles import (
+    adaptive_setting,
+    role_max_output_tokens,
+)
 from verified_rag.numeric_validation import verify_numeric_value
 from verified_rag.policy import (
     sha256_json,
     stage_cache_key,
     stage_policy_fingerprint,
 )
-from verified_rag.providers import ProviderPolicyError, model_endpoint
+from verified_rag.providers import (
+    ProviderPolicyError,
+    model_endpoint,
+    normalize_ollama_optional_strings,
+    structured_chat_completion,
+)
 from verified_rag.worker import (
     PermanentStepFailure,
     RetryableStepFailure,
     RunClaim,
     StepOutcome,
 )
-
 
 VERIFICATION_RUBRIC = (
     "Use these labels literally. faithfulness=clean when the statement is directly stated "
@@ -337,38 +345,35 @@ class OpenAICompatibleVerificationProvider:
                 {"statement": statement, "hedges": hedges, "evidence": evidence}
             )
         )
-        url = endpoint.base_url + "/chat/completions"
         try:
-            with httpx.Client(
-                timeout=self.settings.llm_timeout_seconds,
+            completion = structured_chat_completion(
+                settings=self.settings,
+                endpoint=endpoint,
+                messages=[
+                    {"role": "system", "content": DOCUMENT_BOUNDARY},
+                    {"role": "user", "content": prompt},
+                ],
+                response_schema=VerificationDecision.model_json_schema(),
+                schema_name="source_context_verification",
+                max_output_tokens=role_max_output_tokens(
+                    self.settings, "verification"
+                ),
                 transport=self.transport,
-                headers=endpoint.headers,
-            ) as client:
-                response = client.post(
-                    url,
-                    json={
-                        "model": endpoint.model,
-                        "temperature": 0,
-                        "max_tokens": self.settings.verification_max_output_tokens,
-                        "messages": [
-                            {"role": "system", "content": DOCUMENT_BOUNDARY},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "source_context_verification",
-                                "strict": True,
-                                "schema": VerificationDecision.model_json_schema(),
-                            },
-                        },
-                    },
+            )
+            body = completion.envelope
+            content = body["choices"][0]["message"]["content"]
+            if content is None or (
+                isinstance(content, str) and not content.strip()
+            ):
+                raise VerificationRejected(
+                    "Verification model returned no final payload "
+                    f"(finish_reason={body['choices'][0].get('finish_reason')}, "
+                    f"usage={body.get('usage')})."
                 )
-                response.raise_for_status()
-                body = response.json()
-                content = body["choices"][0]["message"]["content"]
-                payload = json.loads(content) if isinstance(content, str) else content
-                return VerificationDecision.model_validate(payload)
+            payload = json.loads(content) if isinstance(content, str) else content
+            if completion.protocol == "ollama_native_chat":
+                payload = normalize_ollama_optional_strings(payload)
+            return VerificationDecision.model_validate(payload)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise VerificationUnavailable(
                 f"Verification model is unreachable: {exc}"
@@ -392,10 +397,11 @@ class OpenAICompatibleVerificationProvider:
         """Verify bounded groups while preserving one explicit decision per target."""
 
         decisions: list[VerificationDecision] = []
-        for start in range(0, len(requests), self.settings.verification_batch_size):
+        batch_size = adaptive_setting(self.settings, "verification_batch_size")
+        for start in range(0, len(requests), batch_size):
             decisions.extend(
                 self._verify_batch(
-                    requests[start : start + self.settings.verification_batch_size]
+                    requests[start : start + batch_size]
                 )
             )
         return decisions
@@ -435,35 +441,33 @@ class OpenAICompatibleVerificationProvider:
             )
         )
         try:
-            with httpx.Client(
-                timeout=self.settings.llm_timeout_seconds,
+            completion = structured_chat_completion(
+                settings=self.settings,
+                endpoint=endpoint,
+                messages=[
+                    {"role": "system", "content": DOCUMENT_BOUNDARY},
+                    {"role": "user", "content": prompt},
+                ],
+                response_schema=schema,
+                schema_name="source_context_verification_batch",
+                max_output_tokens=role_max_output_tokens(
+                    self.settings, "verification"
+                ),
                 transport=self.transport,
-                headers=endpoint.headers,
-            ) as client:
-                response = client.post(
-                    endpoint.base_url + "/chat/completions",
-                    json={
-                        "model": endpoint.model,
-                        "temperature": 0,
-                        "max_tokens": self.settings.verification_max_output_tokens,
-                        "messages": [
-                            {"role": "system", "content": DOCUMENT_BOUNDARY},
-                            {"role": "user", "content": prompt},
-                        ],
-                        "response_format": {
-                            "type": "json_schema",
-                            "json_schema": {
-                                "name": "source_context_verification_batch",
-                                "strict": True,
-                                "schema": schema,
-                            },
-                        },
-                    },
-                )
-                response.raise_for_status()
-                envelope = response.json()
+            )
+            envelope = completion.envelope
             content = envelope["choices"][0]["message"]["content"]
+            if content is None or (
+                isinstance(content, str) and not content.strip()
+            ):
+                raise VerificationRejected(
+                    "Verification model returned no final batch payload "
+                    f"(finish_reason={envelope['choices'][0].get('finish_reason')}, "
+                    f"usage={envelope.get('usage')})."
+                )
             payload = json.loads(content) if isinstance(content, str) else content
+            if completion.protocol == "ollama_native_chat":
+                payload = normalize_ollama_optional_strings(payload)
             batch = BatchVerificationPayload.model_validate(payload)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
             raise VerificationUnavailable(
@@ -661,7 +665,9 @@ class I3VerifyHandler:
                     model_write_positions.append(len(writes) - 1)
 
             if deferred:
-                batch_size = self.settings.verification_batch_size
+                batch_size = adaptive_setting(
+                    self.settings, "verification_batch_size"
+                )
                 batch_specs = []
                 for start in range(0, len(deferred.requests), batch_size):
                     positions = model_write_positions[start : start + batch_size]
@@ -1081,7 +1087,8 @@ class I3VerifyHandler:
             # claim_evidence row; that direct span is supporting by definition.
             return (
                 str(span["evidence_role"])
-                if "evidence_role" in span.keys()
+                # sqlite3.Row membership checks values, not column names.
+                if "evidence_role" in span.keys()  # noqa: SIM118
                 else "supports"
             )
 
