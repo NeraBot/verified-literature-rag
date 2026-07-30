@@ -101,8 +101,14 @@ try {
     if ($setup.format -ne "verified-rag-dependency-bootstrap-v1") {
         throw "Dependency bootstrap returned an unexpected format"
     }
-    if ($setup.managed_sidecar_supported -ne $true) {
-        throw "Managed GROBID sidecar support is not active"
+    if ($setup.managed_docker_grobid_supported -ne $true) {
+        throw "Managed Docker GROBID support is not active"
+    }
+    $dockerDependency = $setup.dependencies |
+        Where-Object { $_.dependency_id -eq "docker" } |
+        Select-Object -First 1
+    if ($null -eq $dockerDependency) {
+        throw "Dependency bootstrap did not report Docker Desktop"
     }
     $grobidDependency = $setup.dependencies |
         Where-Object { $_.dependency_id -eq "grobid" } |
@@ -168,13 +174,18 @@ try {
         dependency_bootstrap_format = $setup.format
         dependency_ready = [bool]$setup.ready
         dependency_blockers = @($setup.blockers)
-        managed_grobid_sidecar_supported = (
-            [bool]$setup.managed_sidecar_supported
+        docker_desktop_required = $true
+        docker_desktop_installed = [bool]$dockerDependency.installed
+        docker_engine_reachable = [bool]$dockerDependency.reachable
+        docker_engine_version = $dockerDependency.version
+        managed_docker_grobid_supported = (
+            [bool]$setup.managed_docker_grobid_supported
         )
-        managed_grobid_sidecar_installed = (
+        grobid_docker_image = $setup.grobid_docker_image
+        managed_grobid_image_installed = (
             [bool]$grobidDependency.managed_installation
         )
-        managed_grobid_sidecar_running = [bool]$grobidDependency.managed
+        managed_grobid_container_running = [bool]$grobidDependency.managed
         grobid_ownership = $grobidDependency.ownership
         upload_status = $upload.status
         upload_page_count = $upload.page_count

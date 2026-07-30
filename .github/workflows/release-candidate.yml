@@ -137,19 +137,6 @@ jobs:
               -Algorithm SHA256 `
               -LiteralPath artifacts/VerifiedLiteratureRAG-win-x64.zip
           ).Hash.ToLowerInvariant()
-          $sidecarManifestPath = (
-            "dist/VerifiedLiteratureRAG/runtime/grobid/" +
-            "sidecar-manifest.json"
-          )
-          $sidecarPresent = Test-Path -LiteralPath $sidecarManifestPath
-          $sidecarCertificationId = $null
-          if ($sidecarPresent) {
-            $sidecarManifest = Get-Content `
-              -Raw `
-              -LiteralPath $sidecarManifestPath |
-              ConvertFrom-Json
-            $sidecarCertificationId = $sidecarManifest.certification_id
-          }
           "$hash  VerifiedLiteratureRAG-win-x64.zip" |
             Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
           Copy-Item `
@@ -175,9 +162,12 @@ jobs:
             archive_sha256 = $hash
             installer_sha256 = $installerHash
             installer_signed = $false
-            managed_grobid_sidecar_present = $sidecarPresent
-            managed_grobid_sidecar_certification_id = (
-              $sidecarCertificationId
+            docker_desktop_required = $true
+            docker_installation_user_consent_required = $true
+            grobid_runtime = "managed-docker"
+            grobid_docker_image = (
+              "grobid/grobid:0.9.0-full@" +
+              "sha256:52774a8375b30a9bd541936964b48600c65afdb2e9120ae4764322478ab0ca0d"
             )
           } |
             ConvertTo-Json |

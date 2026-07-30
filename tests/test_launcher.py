@@ -5,12 +5,26 @@ from pathlib import Path
 import httpx
 
 from verified_rag.config import Settings
+from verified_rag.grobid_docker import DockerDesktopStatus
 from verified_rag.launcher import (
     build_launcher_parser,
     configure_alpha_environment,
     default_alpha_data_dir,
     probe_local_dependencies,
 )
+
+
+class ReadyDocker:
+    def status(self) -> DockerDesktopStatus:
+        return DockerDesktopStatus(
+            installed=True,
+            reachable=True,
+            can_start=False,
+            detail="ready",
+            version="29.6.2",
+            executable="docker.exe",
+            desktop_executable="Docker Desktop.exe",
+        )
 
 
 def test_windows_launcher_uses_per_user_local_app_data() -> None:
@@ -50,9 +64,14 @@ def test_launcher_preflight_checks_ollama_and_grobid(tmp_path: Path) -> None:
     probes = probe_local_dependencies(
         settings,
         transport=httpx.MockTransport(handler),
+        docker_manager=ReadyDocker(),  # type: ignore[arg-type]
     )
 
-    assert [probe.dependency for probe in probes] == ["Ollama", "GROBID"]
+    assert [probe.dependency for probe in probes] == [
+        "Docker Desktop",
+        "Ollama",
+        "GROBID",
+    ]
     assert all(probe.reachable for probe in probes)
     assert requested == [
         "http://127.0.0.1:11434/api/tags",
@@ -70,11 +89,13 @@ def test_launcher_preflight_reports_unavailable_dependency(tmp_path: Path) -> No
     probes = probe_local_dependencies(
         settings,
         transport=httpx.MockTransport(handler),
+        docker_manager=ReadyDocker(),  # type: ignore[arg-type]
     )
 
     assert probes[0].reachable is True
-    assert probes[1].reachable is False
-    assert "HTTPStatusError" in probes[1].detail
+    assert probes[1].reachable is True
+    assert probes[2].reachable is False
+    assert "HTTPStatusError" in probes[2].detail
 
 
 def test_launcher_parser_exposes_safe_startup_controls() -> None:

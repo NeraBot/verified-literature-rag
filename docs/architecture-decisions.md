@@ -1010,3 +1010,33 @@ and extraction contract. Shipping a known-incompatible parser would make the
 installer appear more complete while making the research workflow less
 trustworthy. An explicit dependency blocker is auditable and recoverable; an
 undeclared parser substitution is not.
+
+## ADR-045 — Docker Desktop is the time-bounded Windows alpha parser runtime
+
+**Decision:** ADR-043's native private-sidecar packaging path and ADR-044's
+native-payload release blocker are superseded for the Windows alpha. Docker
+Desktop is an explicit user-installed prerequisite. After its engine is ready,
+the application pulls and manages
+`grobid/grobid:0.9.0-full@sha256:52774a8375b30a9bd541936964b48600c65afdb2e9120ae4764322478ab0ca0d`.
+
+The managed container publishes only `127.0.0.1:8070`, receives no paper or
+application-data mounts, has an 8 GiB memory ceiling and two-CPU limit, drops
+all capabilities, enables `no-new-privileges`, and persists across application
+restarts. The application verifies the exact pinned image reference and the
+GROBID 0.9.0 version/revision before use. A managed-name collision with another
+image fails closed. A compatible externally managed loopback service remains
+supported.
+
+The installer does not embed Docker Desktop, accept its terms, or bundle the
+large GROBID image. When Docker is absent, the interactive installer links to
+Docker's official installation workflow. Image acquisition remains an explicit
+first-run Setup action. Document content, evidence, prompts, reviews, indexes,
+and answers remain on-device.
+
+**Why:** The native Windows GROBID distribution failed before fidelity testing
+because its upstream `pdfalto` binary was incompatible with the service's
+required invocation. The official full Docker image already preserves the
+evaluated service boundary and parser components. This is the smallest
+time-bounded alpha compromise that restores full GROBID ingestion without
+changing the parser, accepting a lower-fidelity substitute, or creating a
+Python/JVM bridge.

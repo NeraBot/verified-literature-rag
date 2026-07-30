@@ -5,16 +5,80 @@ from pathlib import Path
 import httpx
 
 from verified_rag.bootstrap import (
-    GROBID_NATIVE_INSTALL_URL,
+    GROBID_DOCKER_GUIDANCE_URL,
     OLLAMA_WINDOWS_DOWNLOAD_URL,
     DependencyBootstrapService,
     find_ollama_executable,
 )
 from verified_rag.config import Settings
+from verified_rag.grobid_docker import (
+    DOCKER_DESKTOP_DOWNLOAD_URL,
+    DockerDesktopStatus,
+)
 from verified_rag.grobid_sidecar import (
     SIDECAR_ACCURACY_CONTRACT,
     GrobidSidecarStatus,
 )
+
+
+class ReadyDocker:
+    def status(self) -> DockerDesktopStatus:
+        return DockerDesktopStatus(
+            installed=True,
+            reachable=True,
+            can_start=False,
+            detail="Docker engine ready (29.6.2).",
+            version="29.6.2",
+            executable="docker.exe",
+            desktop_executable="Docker Desktop.exe",
+        )
+
+    def start(self) -> DockerDesktopStatus:
+        return self.status()
+
+
+class ExternalGrobid:
+    def status(self) -> GrobidSidecarStatus:
+        return GrobidSidecarStatus(
+            installed=False,
+            reachable=True,
+            can_start=False,
+            managed=False,
+            ownership="external",
+            version="0.9.0",
+            detail="ready (0.9.0)",
+            root=None,
+            certification_id=None,
+            accuracy_contract=SIDECAR_ACCURACY_CONTRACT,
+        )
+
+    def start(self) -> GrobidSidecarStatus:
+        return self.status()
+
+    def stop(self, *, timeout_seconds: float = 10.0) -> None:
+        del timeout_seconds
+
+
+class InstallableGrobid:
+    def status(self) -> GrobidSidecarStatus:
+        return GrobidSidecarStatus(
+            installed=False,
+            reachable=False,
+            can_start=True,
+            managed=False,
+            ownership="none",
+            version=None,
+            detail="The pinned GROBID image has not been downloaded.",
+            root=None,
+            certification_id=None,
+            accuracy_contract=SIDECAR_ACCURACY_CONTRACT,
+        )
+
+    def start(self) -> GrobidSidecarStatus:
+        raise AssertionError("Not used by this status test")
+
+    def stop(self, *, timeout_seconds: float = 10.0) -> None:
+        del timeout_seconds
 
 
 def test_dependency_status_reports_ready_local_services(tmp_path: Path) -> None:
@@ -28,19 +92,23 @@ def test_dependency_status_reports_ready_local_services(tmp_path: Path) -> None:
     status = DependencyBootstrapService(
         settings,
         transport=httpx.MockTransport(handler),
+        docker_manager=ReadyDocker(),  # type: ignore[arg-type]
+        grobid_sidecar=ExternalGrobid(),  # type: ignore[arg-type]
     ).status()
 
     assert status["ready"] is True
     assert status["blockers"] == []
     assert status["automatic_install"] is False
     assert status["grobid_accuracy_contract"] == SIDECAR_ACCURACY_CONTRACT
-    assert status["managed_sidecar_supported"] is True
+    assert status["managed_sidecar_supported"] is False
+    assert status["managed_docker_grobid_supported"] is True
     assert [item["dependency_id"] for item in status["dependencies"]] == [
+        "docker",
         "ollama",
         "grobid",
     ]
-    assert status["dependencies"][1]["ownership"] == "external"
-    assert status["dependencies"][1]["managed_installation"] is False
+    assert status["dependencies"][2]["ownership"] == "external"
+    assert status["dependencies"][2]["managed_installation"] is False
 
 
 def test_dependency_status_provides_official_manual_actions(tmp_path: Path) -> None:
@@ -51,14 +119,17 @@ def test_dependency_status_provides_official_manual_actions(tmp_path: Path) -> N
         transport=httpx.MockTransport(
             lambda _request: httpx.Response(503, text="not ready")
         ),
+        docker_manager=ReadyDocker(),  # type: ignore[arg-type]
+        grobid_sidecar=InstallableGrobid(),  # type: ignore[arg-type]
     ).status()
 
     assert status["ready"] is False
     assert status["blockers"] == ["ollama", "grobid"]
-    ollama, grobid = status["dependencies"]
+    docker, ollama, grobid = status["dependencies"]
+    assert docker["action_url"] == DOCKER_DESKTOP_DOWNLOAD_URL
     assert ollama["action_url"] == OLLAMA_WINDOWS_DOWNLOAD_URL
-    assert grobid["action_url"] == GROBID_NATIVE_INSTALL_URL
-    assert grobid["can_start"] is False
+    assert grobid["action_url"] == GROBID_DOCKER_GUIDANCE_URL
+    assert grobid["can_start"] is True
 
 
 def test_installed_ollama_can_be_started_without_shell(tmp_path: Path) -> None:
@@ -89,6 +160,8 @@ def test_installed_ollama_can_be_started_without_shell(tmp_path: Path) -> None:
         ollama_executable=executable,
         process_launcher=launch,
         wait=lambda _seconds: None,
+        docker_manager=ReadyDocker(),  # type: ignore[arg-type]
+        grobid_sidecar=ExternalGrobid(),  # type: ignore[arg-type]
     ).start_ollama(wait_seconds=1.0)
 
     assert result["ready"] is True
@@ -145,12 +218,13 @@ def test_installed_grobid_sidecar_can_be_started_from_setup(
             )
         ),
         grobid_sidecar=Sidecar(),  # type: ignore[arg-type]
+        docker_manager=ReadyDocker(),  # type: ignore[arg-type]
     )
 
     result = service.start_grobid()
 
     assert result["ready"] is True
-    grobid = result["dependencies"][1]
+    grobid = result["dependencies"][2]
     assert grobid["managed"] is True
     assert grobid["managed_installation"] is True
     assert grobid["ownership"] == "managed"

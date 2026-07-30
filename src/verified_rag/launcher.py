@@ -18,7 +18,8 @@ import uvicorn
 from verified_rag.api import create_app
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
-from verified_rag.grobid_sidecar import GrobidSidecarManager, SidecarError
+from verified_rag.grobid_docker import DockerDesktopManager, GrobidDockerManager
+from verified_rag.grobid_sidecar import SidecarError
 
 APP_DIRECTORY_NAME = "VerifiedLiteratureRAG"
 ALPHA_READINESS_FORMAT = "verified-rag-alpha-readiness-v4"
@@ -86,12 +87,22 @@ def probe_local_dependencies(
     settings: Settings,
     *,
     transport: httpx.BaseTransport | None = None,
+    docker_manager: DockerDesktopManager | None = None,
 ) -> list[DependencyProbe]:
+    docker = docker_manager or DockerDesktopManager(settings)
+    docker_status = docker.status()
+    probes = [
+        DependencyProbe(
+            dependency="Docker Desktop",
+            url="docker://local-engine",
+            reachable=docker_status.reachable,
+            detail=docker_status.detail,
+        )
+    ]
     targets = (
         ("Ollama", _ollama_tags_url(settings)),
         ("GROBID", f"{settings.grobid_url.rstrip('/')}/api/isalive"),
     )
-    probes: list[DependencyProbe] = []
     with httpx.Client(timeout=2.0, transport=transport) as client:
         for dependency, url in targets:
             try:
@@ -217,17 +228,40 @@ def run_local_alpha(
         )
         return 2
 
-    grobid_sidecar = GrobidSidecarManager(settings)
+    docker_manager = DockerDesktopManager(settings)
+    grobid_sidecar = GrobidDockerManager(
+        settings,
+        docker=docker_manager,
+    )
     try:
+        docker_status = docker_manager.status()
+        if docker_status.installed and not docker_status.reachable:
+            # Keep first launch responsive even when Docker Desktop is still
+            # completing its own startup. Setup can continue polling or retry
+            # with the full configured startup budget.
+            docker_status = docker_manager.start(
+                wait_seconds=min(
+                    settings.grobid_docker_startup_seconds,
+                    30.0,
+                )
+            )
+        if docker_status.reachable:
+            print(
+                "Docker Desktop: ready "
+                f"({docker_status.version or 'version unavailable'})"
+            )
         managed_status = grobid_sidecar.start_if_installed()
         if managed_status.managed:
             print(
-                "GROBID: managed sidecar ready "
+                "GROBID: managed Docker parser ready "
                 f"({managed_status.version or 'version unavailable'})"
             )
     except (FileNotFoundError, TimeoutError, SidecarError) as exc:
-        print(f"GROBID managed sidecar: not ready ({exc})")
-    probes = probe_local_dependencies(settings)
+        print(f"Managed local parser: not ready ({exc})")
+    probes = probe_local_dependencies(
+        settings,
+        docker_manager=docker_manager,
+    )
     _print_preflight(resolved_data_dir, probes)
 
     from verified_rag.runtime import build_worker

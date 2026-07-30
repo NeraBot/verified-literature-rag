@@ -93,6 +93,16 @@ class Settings(BaseSettings):
         ge=1024 * 1024,
         le=256 * 1024 * 1024,
     )
+    grobid_docker_startup_seconds: float = Field(
+        default=180.0, gt=0, le=600
+    )
+    grobid_docker_pull_seconds: float = Field(
+        default=1800.0, gt=30, le=7200
+    )
+    grobid_docker_memory_mb: int = Field(
+        default=8192, ge=4096, le=32768
+    )
+    grobid_docker_cpus: float = Field(default=2.0, gt=0, le=64)
     parser_max_output_bytes: int = Field(default=128 * 1024 * 1024, ge=1024 * 1024)
     docling_enabled: bool = False
     docling_timeout_seconds: float = Field(default=600.0, gt=0, le=7260)

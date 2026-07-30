@@ -1,22 +1,20 @@
 # Verified Literature RAG v0.1.0-alpha.2
 
-Status: **unsigned installer candidate validated; signing deferred**
+Status: **Docker-managed parser candidate; signing deferred**
 
 ## What changed
 
-- Added a supervised native GROBID sidecar architecture without Docker or an
-  in-process Python-to-Java bridge.
-- Added strict sidecar discovery, loopback enforcement, GROBID 0.9.0 version
-  verification, health checks, bounded JVM memory, rotating local logs, and
-  ownership-aware shutdown.
-- Added a fail-closed sidecar manifest covering the Windows platform,
-  full-accuracy parser contract, source revision, fidelity-certification ID,
-  private Java and GROBID paths, and critical SHA-256 values.
+- Added Docker Desktop as the explicit Windows alpha ingestion prerequisite.
+- Added managed startup of the immutable official GROBID 0.9.0 full image,
+  loopback enforcement, version/revision verification, health checks, an
+  8 GiB memory ceiling, two-CPU limit, reduced capabilities, and no paper
+  mounts.
+- Added fail-closed image identity and container-name collision checks.
 - Preserved externally managed compatible loopback GROBID services.
-- Added Setup/API controls for starting an installed certified sidecar.
-- Added deterministic PowerShell staging and optional portable-package hooks.
-- Extended clean Windows validation and release manifests to disclose managed
-  sidecar support, presence, runtime ownership, and certification identity.
+- Added Setup/API controls for starting Docker Desktop and downloading or
+  starting the pinned GROBID container.
+- Extended clean Windows validation and release manifests to disclose the
+  Docker prerequisite, exact GROBID image, runtime ownership, and readiness.
 - Added a current-user Windows installer, deterministic build script, CI
   artifact generation, isolated install/first-launch/restart/uninstall
   validation, and explicit unsigned metadata.
@@ -26,16 +24,12 @@ Status: **unsigned installer candidate validated; signing deferred**
 
 ## Important boundary
 
-This source candidate implements the complete lifecycle and packaging contract,
-but it does not yet include a native GROBID payload. A sidecar will be bundled
-only after an exact Windows GROBID 0.9.0 full-accuracy distribution reproduces
-the locked parser evaluation and receives a recorded fidelity certification.
-The application does not install or select a degraded substitute.
-
-The official 0.9.0 native Windows proof started with private Java 21 but
-failed on the first fixed paper because its bundled Windows `pdfalto` is
-incompatible with arguments required by the 0.9.0 service. The failure is
-recorded as `grobid-parity-857f48bfccb78085`; no sidecar manifest was emitted.
+The application installer does not embed Docker Desktop or the GROBID image.
+When Docker Desktop is missing, the interactive installer offers the official
+Docker installation page. The user explicitly accepts Docker's terms and
+installs it. Setup then pulls only the digest-pinned GROBID image and refuses a
+different image under the managed container name. This is a local-first
+dependency download, not off-device document processing.
 
 Ollama and model weights remain separate, user-approved local downloads.
 Papers, indexes, prompts, evidence, reviews, and answers remain on the device.
@@ -43,8 +37,8 @@ Papers, indexes, prompts, evidence, reviews, and answers remain on the device.
 ## Validation
 
 - Full Python regression suite.
-- Manifest tamper, certification, path-containment and version guards.
-- Managed startup, timeout cleanup and ownership-aware shutdown tests.
+- Pinned-image, container collision, loopback, resource, and version guards.
+- Managed Docker Desktop and GROBID startup tests.
 - External loopback service compatibility tests.
 - Windows PowerShell staging test.
 - Frozen Windows executable build.
@@ -54,8 +48,7 @@ Papers, indexes, prompts, evidence, reviews, and answers remain on the device.
 
 ## Still pending
 
-- Reproducible native GROBID full-accuracy payload assembly.
-- Parser-fidelity certification of that exact payload.
+- Clean-machine Docker Desktop and first-image-pull validation.
 - One-model, all-model and later-model clean-machine exercises.
 - CPU-only and supported NVIDIA clean-machine exercises.
 - Code-signing identity and signing after the application is complete.

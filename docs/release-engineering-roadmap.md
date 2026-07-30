@@ -1,7 +1,7 @@
 # Release engineering roadmap
 
-Status: **unsigned installer validated; official native parser payload failed
-closed and remains a release blocker**
+Status: **Docker-managed parser integrated; unsigned installer recertified on
+a Docker-ready Windows machine**
 
 This milestone turns the certified local-first application into a reproducible,
 installable, and supportable alpha release. It does not weaken the evidence
@@ -28,30 +28,27 @@ Checksum-disjoint parser validation remains a production-promotion dependency.
 
 The Windows x64 portable folder and a current-user unsigned installer are both
 buildable. The installer supplies shortcuts and uninstall behavior without
-administrator rights. It is an alpha candidate, not a fully self-contained
-ingestion release, because the certified GROBID payload gate remains open.
+administrator rights. Docker Desktop is the explicit alpha parser
+prerequisite; the application manages the immutable GROBID container after
+Docker is installed.
 
 The launcher:
 
 - stores application data under the current user's Local AppData directory;
 - forces local-only inference and disables remote processing;
 - applies database migrations;
-- checks local Ollama and GROBID availability;
+- checks local Docker Desktop, Ollama, and GROBID availability;
 - starts the durable ingestion worker and HTTP application together;
 - opens the loopback application in the default browser; and
 - detects an existing Verified Literature RAG instance before binding the port.
 
-Ollama and model weights remain separate local dependencies. GROBID may remain
-an existing compatible loopback service or be supplied as a private managed
-sidecar after fidelity certification. Missing dependencies are reported
-clearly while the application and diagnostics remain available. Automatic
-dependency acquisition remains subsequent work. Code signing is explicitly
-deferred until the application is complete.
-
-Docker is not an end-user alpha deployment path. Ollama uses its supported
-native Windows installation. The current certified GROBID service remains an
-explicit local prerequisite until an exact native Windows sidecar passes
-parser-fidelity parity; the launcher will not silently downgrade extraction.
+Ollama, Docker Desktop, and model weights remain separate local dependencies.
+The installer offers Docker's official installation page when Docker Desktop
+is absent; it does not silently accept third-party terms. After Docker is
+ready, Setup pulls and manages the exact digest-pinned GROBID 0.9.0 full image.
+Missing dependencies are reported clearly while the application and
+diagnostics remain available. Code signing is explicitly deferred until the
+application is complete.
 
 ## Release-candidate pipeline
 
@@ -88,8 +85,11 @@ Before tagging a candidate:
 - [x] Implement a fail-closed managed GROBID sidecar contract with loopback
   startup, version and health checks, critical checksums, ownership-aware
   shutdown, bounded logs, and optional release-package staging.
-- [ ] Produce and fidelity-certify a native GROBID 0.9.0 Windows sidecar before
-  offering automatic parser installation.
+- [x] Require Docker Desktop for alpha ingestion and manage an immutable
+  GROBID 0.9.0 full container with loopback-only publication, bounded
+  resources, no paper mounts, and exact version/revision checks.
+- [ ] Run clean-machine Windows validation of Docker installation, first image
+  pull, parser startup, ingestion, restart, and recovery.
 - [x] Add backup/export guidance before migrations and an uninstall policy
   that preserves user libraries by default.
 - [x] Add release notes, known limitations, privacy statement, and issue

@@ -87,8 +87,15 @@ try {
         launcher_validation_status = $launcherValidation.status
         schema_version = $launcherValidation.schema_version
         local_only = [bool]$launcherValidation.local_only
-        managed_grobid_sidecar_installed = [bool](
-            $launcherValidation.managed_grobid_sidecar_installed
+        docker_desktop_required = $true
+        docker_desktop_installed = [bool](
+            $launcherValidation.docker_desktop_installed
+        )
+        docker_engine_reachable = [bool](
+            $launcherValidation.docker_engine_reachable
+        )
+        managed_grobid_image_installed = [bool](
+            $launcherValidation.managed_grobid_image_installed
         )
         uninstall_passed = $true
     }

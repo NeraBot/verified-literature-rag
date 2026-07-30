@@ -104,9 +104,15 @@ $manifest = [ordered]@{
     launcher_sha256 = (
         Get-FileHash -LiteralPath $executable -Algorithm SHA256
     ).Hash.ToLowerInvariant()
-    managed_grobid_sidecar_present = Test-Path -LiteralPath (
-        Join-Path $launcher "runtime\grobid\sidecar-manifest.json"
+    docker_desktop_required = $true
+    docker_installation_user_consent_required = $true
+    grobid_runtime = "managed-docker"
+    grobid_docker_image = (
+        "grobid/grobid:0.9.0-full@" +
+        "sha256:52774a8375b30a9bd541936964b48600c65afdb2e9120ae4764322478ab0ca0d"
     )
+    grobid_image_bundled = $false
+    grobid_image_downloaded_on_first_setup = $true
 }
 $manifestPath = Join-Path $output "installer-manifest.json"
 $manifest |

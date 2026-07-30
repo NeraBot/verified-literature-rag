@@ -18,14 +18,14 @@ def setup_view() -> str:
     <header class="page-intro">
       <p class="eyebrow">First-run setup</p>
       <h1>Prepare local dependencies</h1>
-      <p class="muted">The application, papers, prompts, indexes, and models remain on this device. Setup never uploads a paper or silently installs software.</p>
+      <p class="muted">The application, papers, prompts, indexes, and models remain on this device. Docker Desktop and Ollama require your consent during their official installation flows.</p>
     </header>
 
     <section class="card privacy-banner">
       <div class="privacy-mark">L</div>
       <div>
         <strong>Local services only</strong>
-        <p class="compact muted">Ollama provides local generation. A managed GROBID sidecar provides the isolated parser service used by the certified extraction pipeline.</p>
+        <p class="compact muted">Docker Desktop runs the pinned local GROBID parser. Ollama provides local generation. Both services bind to this device only.</p>
       </div>
     </section>
 
@@ -42,8 +42,8 @@ def setup_view() -> str:
 
     <section class="card">
       <p class="eyebrow">Accuracy boundary</p>
-      <h2>Managed parser, verified separately</h2>
-      <p class="muted">The application can discover, verify, start, monitor, and stop a private GROBID 0.9.0 Windows sidecar. It accepts only the full accuracy contract with pinned critical checksums and a recorded fidelity certification. Until that sidecar artifact is installed, an existing compatible loopback service remains supported and no substitute parser is selected.</p>
+      <h2>Docker-backed parser, digest pinned</h2>
+      <p class="muted">Docker Desktop is required for this Windows alpha. After you install it and accept Docker's terms, the app downloads and reuses the exact GROBID 0.9.0 full image validated by the parser benchmark. The container exposes only 127.0.0.1:8070, mounts no paper directory, and is never replaced with a lower-fidelity parser.</p>
     </section>
 
     <section id="setup-operation" class="card status-panel" role="status" aria-live="polite" hidden>
@@ -64,12 +64,12 @@ def setup_view() -> str:
     async function requestJson(url,options={}){const response=await fetch(url,{cache:'no-store',...options});const data=await response.json();if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:data.detail?.message||'Setup operation failed.');return data;}
     function render(data){
       systemSummary.innerHTML=`<div class="summary-item"><span class="muted">System memory</span><strong>${escapeHtml(humanBytes(data.system.total_system_memory_bytes))}</strong></div><div class="summary-item"><span class="muted">Free storage</span><strong>${escapeHtml(humanBytes(data.system.available_disk_bytes))}</strong></div><div class="summary-item"><span class="muted">Boundary</span><strong>${data.local_only?'Local only':'Check configuration'}</strong></div>`;
-      dependencyList.innerHTML=data.dependencies.map(item=>`<div class="readiness-item"><span class="readiness-icon ${item.reachable?'ok':'warn'}">${item.reachable?'✓':'!'}</span><span style="flex:1"><strong>${escapeHtml(item.label)}</strong><br><span class="muted">${escapeHtml(item.detail)}</span><div class="status-actions">${item.can_start?`<button type="button" data-start="${escapeHtml(item.dependency_id)}">Start installed ${escapeHtml(item.label)}</button>`:''}${!item.reachable?`<a class="button-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(item.action_url)}">${escapeHtml(item.action_label)}</a>`:''}</div></span></div>`).join('');
+      dependencyList.innerHTML=data.dependencies.map(item=>{const startLabel=item.dependency_id==='grobid'?(item.installed?'Start pinned GROBID parser':'Download and start pinned GROBID parser'):`Start installed ${item.label}`;return `<div class="readiness-item"><span class="readiness-icon ${item.reachable?'ok':'warn'}">${item.reachable?'✓':'!'}</span><span style="flex:1"><strong>${escapeHtml(item.label)}</strong><br><span class="muted">${escapeHtml(item.detail)}</span><div class="status-actions">${item.can_start?`<button type="button" data-start="${escapeHtml(item.dependency_id)}">${escapeHtml(startLabel)}</button>`:''}${!item.reachable?`<a class="button-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(item.action_url)}">${escapeHtml(item.action_label)}</a>`:''}</div></span></div>`;}).join('');
       dependencyList.querySelectorAll('[data-start]').forEach(button=>button.addEventListener('click',()=>startDependency(button.dataset.start)));
       if(data.ready)showOperation('Local services are ready','Continue to Local Models to choose or download a reasoning profile.');
     }
     async function load(){refresh.disabled=true;try{render(await requestJson('/api/setup/dependencies'));}catch(error){showOperation('Setup check failed',error.message,true);}finally{refresh.disabled=false;}}
-    async function startDependency(dependency){refresh.disabled=true;const label=dependency==='grobid'?'managed GROBID sidecar':'Ollama';showOperation(`Starting ${label}`,'Waiting for the local service health and version checks.');try{render(await requestJson(`/api/setup/dependencies/${encodeURIComponent(dependency)}/start`,{method:'POST'}));}catch(error){showOperation(`${label} could not be started`,error.message,true);}finally{refresh.disabled=false;}}
+    async function startDependency(dependency){refresh.disabled=true;const labels={docker:'Docker Desktop',grobid:'pinned GROBID parser',ollama:'Ollama'};const label=labels[dependency]||dependency;const message=dependency==='grobid'?'The first setup may download the full parser image. Waiting for its digest and local health checks.':'Waiting for the local service health check.';showOperation(`Starting ${label}`,message);try{render(await requestJson(`/api/setup/dependencies/${encodeURIComponent(dependency)}/start`,{method:'POST'}));}catch(error){showOperation(`${label} could not be started`,error.message,true);}finally{refresh.disabled=false;}}
     refresh.addEventListener('click',load);
     load();
     </script>

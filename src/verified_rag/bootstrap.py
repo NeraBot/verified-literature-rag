@@ -7,13 +7,19 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 import httpx
 
+from verified_rag.grobid_docker import (
+    DOCKER_DESKTOP_DOWNLOAD_URL,
+    GROBID_DOCKER_IMAGE,
+    DockerDesktopManager,
+    GrobidDockerManager,
+)
 from verified_rag.grobid_sidecar import (
     SIDECAR_ACCURACY_CONTRACT,
-    GrobidSidecarManager,
+    GrobidSidecarStatus,
 )
 from verified_rag.model_profiles import hardware_snapshot
 
@@ -22,7 +28,17 @@ if TYPE_CHECKING:
 
 
 OLLAMA_WINDOWS_DOWNLOAD_URL = "https://ollama.com/download/windows"
-GROBID_NATIVE_INSTALL_URL = "https://grobid.readthedocs.io/en/latest/Install-Grobid/"
+GROBID_DOCKER_GUIDANCE_URL = (
+    "https://grobid.readthedocs.io/en/latest/getting_started/"
+)
+
+
+class GrobidManager(Protocol):
+    def status(self) -> GrobidSidecarStatus: ...
+
+    def start(self) -> GrobidSidecarStatus: ...
+
+    def stop(self, *, timeout_seconds: float = 10.0) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -67,16 +83,23 @@ class DependencyBootstrapService:
         transport: httpx.BaseTransport | None = None,
         ollama_executable: Path | None = None,
         process_launcher: Callable[[Path], object] | None = None,
-        grobid_sidecar: GrobidSidecarManager | None = None,
+        grobid_sidecar: GrobidManager | None = None,
+        docker_manager: DockerDesktopManager | None = None,
         wait: Callable[[float], None] = time.sleep,
     ):
         self.settings = settings
         self.transport = transport
         self.ollama_executable = ollama_executable
         self.process_launcher = process_launcher or self._launch_ollama
-        self.grobid_sidecar = grobid_sidecar or GrobidSidecarManager(
+        self.docker_manager = docker_manager or DockerDesktopManager(
+            settings,
+            wait=wait,
+        )
+        self.grobid_sidecar = grobid_sidecar or GrobidDockerManager(
             settings,
             transport=transport,
+            docker=self.docker_manager,
+            wait=wait,
         )
         self.wait = wait
 
@@ -122,8 +145,12 @@ class DependencyBootstrapService:
             reachable=sidecar.reachable,
             installed=sidecar.installed or sidecar.reachable,
             detail=sidecar.detail,
-            action_label="Open certified GROBID sidecar guidance",
-            action_url=GROBID_NATIVE_INSTALL_URL,
+            action_label=(
+                "Download and start pinned GROBID parser"
+                if sidecar.can_start
+                else "Open GROBID Docker guidance"
+            ),
+            action_url=GROBID_DOCKER_GUIDANCE_URL,
             can_start=sidecar.can_start,
             managed=sidecar.managed,
             managed_installation=sidecar.installed,
@@ -131,8 +158,30 @@ class DependencyBootstrapService:
             version=sidecar.version,
         )
 
+    def _probe_docker(self) -> DependencyStatus:
+        status = self.docker_manager.status()
+        return DependencyStatus(
+            dependency_id="docker",
+            label="Docker Desktop",
+            endpoint="docker://local-engine",
+            reachable=status.reachable,
+            installed=status.installed,
+            detail=status.detail,
+            action_label="Install Docker Desktop for Windows",
+            action_url=DOCKER_DESKTOP_DOWNLOAD_URL,
+            can_start=status.can_start,
+            managed=True,
+            managed_installation=status.installed,
+            ownership="managed" if status.reachable else "none",
+            version=status.version,
+        )
+
     def status(self) -> dict[str, object]:
-        dependencies = (self._probe_ollama(), self._probe_grobid())
+        dependencies = (
+            self._probe_docker(),
+            self._probe_ollama(),
+            self._probe_grobid(),
+        )
         blockers = [
             dependency.dependency_id
             for dependency in dependencies
@@ -146,7 +195,10 @@ class DependencyBootstrapService:
             "system": hardware_snapshot(self.settings),
             "dependencies": [asdict(item) for item in dependencies],
             "automatic_install": False,
-            "managed_sidecar_supported": True,
+            "docker_install_user_consent_required": True,
+            "managed_sidecar_supported": False,
+            "managed_docker_grobid_supported": True,
+            "grobid_docker_image": GROBID_DOCKER_IMAGE,
             "grobid_accuracy_contract": SIDECAR_ACCURACY_CONTRACT,
         }
 
@@ -172,6 +224,10 @@ class DependencyBootstrapService:
 
     def start_grobid(self) -> dict[str, object]:
         self.grobid_sidecar.start()
+        return self.status()
+
+    def start_docker(self) -> dict[str, object]:
+        self.docker_manager.start()
         return self.status()
 
     @staticmethod

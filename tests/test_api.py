@@ -6,6 +6,10 @@ from fastapi.testclient import TestClient
 from verified_rag.api import create_app
 from verified_rag.bootstrap import DependencyBootstrapService
 from verified_rag.config import Settings
+from verified_rag.grobid_sidecar import (
+    SIDECAR_ACCURACY_CONTRACT,
+    GrobidSidecarStatus,
+)
 
 
 def test_health_and_upload_endpoint(settings: Settings) -> None:
@@ -78,17 +82,40 @@ def test_first_launch_routes_through_dependencies_then_models(
     assert configured_launch.headers["location"] == "/ask"
 
 
-def test_setup_rejects_starting_a_missing_grobid_sidecar(
+def test_setup_rejects_starting_an_unavailable_grobid_runtime(
     settings: Settings,
 ) -> None:
+    class MissingGrobid:
+        def status(self) -> GrobidSidecarStatus:
+            return GrobidSidecarStatus(
+                installed=False,
+                reachable=False,
+                can_start=False,
+                managed=False,
+                ownership="none",
+                version=None,
+                detail="Docker Desktop is required.",
+                root=None,
+                certification_id=None,
+                accuracy_contract=SIDECAR_ACCURACY_CONTRACT,
+            )
+
+        def start(self) -> GrobidSidecarStatus:
+            raise FileNotFoundError("Docker Desktop is required.")
+
+        def stop(self, *, timeout_seconds: float = 10.0) -> None:
+            del timeout_seconds
+
     isolated = settings.model_copy(
         update={"grobid_url": "http://127.0.0.1:9"}
     )
-    with TestClient(create_app(isolated)) as client:
+    with TestClient(
+        create_app(isolated, grobid_sidecar=MissingGrobid())  # type: ignore[arg-type]
+    ) as client:
         response = client.post("/api/setup/dependencies/grobid/start")
 
     assert response.status_code == 409
-    assert "certified GROBID sidecar is not installed" in response.json()["detail"]
+    assert "Docker Desktop is required" in response.json()["detail"]
 
 
 def test_retrieval_preview_requires_an_active_corpus_index(settings: Settings) -> None:

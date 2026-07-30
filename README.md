@@ -238,19 +238,18 @@ available from the **Local Models** navigation item.
 For local alpha use, `verified-rag launch` starts the application and durable
 worker together and opens the browser. Release-candidate builds provide a
 Windows x64 portable folder and an unsigned current-user installer containing
-`VerifiedLiteratureRAG.exe`; Ollama, GROBID, and the selected model remain
-explicit local dependencies. Code signing is deferred until the application
-is complete.
+`VerifiedLiteratureRAG.exe`; Docker Desktop, Ollama, and the selected model
+remain explicit local prerequisites. The application downloads and manages
+the digest-pinned GROBID container after the user installs Docker Desktop.
+Code signing is deferred until the application is complete.
 The first-run `/setup` view checks RAM, free storage, loopback-only Ollama, and
 the certified local GROBID service. It can start an already-installed Ollama
-service and a fidelity-certified private GROBID sidecar. The sidecar remains a
-separate supervised loopback process with pinned critical checksums, version
-and certification metadata; an external compatible loopback service remains
-supported. GROBID is never replaced with an unvalidated parser build. The
-official GROBID 0.9.0 native Windows proof failed closed because its bundled
-Windows `pdfalto` is incompatible with the service's required arguments. No
-sidecar is bundled until an exact full-fidelity artifact passes the fixed
-five-paper packaging gate.
+service and Docker Desktop, then download and start the exact
+`grobid/grobid:0.9.0-full` image pinned by digest. The container is bound only
+to `127.0.0.1:8070`, receives no paper-directory mounts, has an 8 GiB memory
+limit, and is version/revision checked before use. An existing compatible
+loopback service remains supported. The application fails closed rather than
+substituting a lower-fidelity parser.
 `verified-rag alpha-init` applies current migrations, while
 `verified-rag alpha-readiness` checks provider configuration, active papers,
 accepted evidence, fail-closed parser-review links, the fresh corpus index,
@@ -272,9 +271,9 @@ The same readiness status is available from `GET /api/health/alpha`; the latest
 P2.5 report is available from `GET /api/evaluations/phase2/latest`. See
 [`docs/release-engineering-roadmap.md`](docs/release-engineering-roadmap.md)
 for the release-candidate build, clean-machine matrix, delivery decisions, and
-alpha-operations checklist. The native parser lifecycle and fidelity gates are
+alpha-operations checklist. The Docker parser lifecycle and release gates are
 specified in
-[`docs/grobid-windows-sidecar.md`](docs/grobid-windows-sidecar.md).
+[`docs/alpha-package-and-installation.md`](docs/alpha-package-and-installation.md).
 [`docs/alpha-readiness-2026-07-28.md`](docs/alpha-readiness-2026-07-28.md).
 Packaging and one-model/all-model/later-model setup are documented in
 [`docs/alpha-package-and-installation.md`](docs/alpha-package-and-installation.md).
@@ -515,6 +514,10 @@ checks before any contextual model judgment. These optional controls preserve
 the verified-claim ledger without putting a second exhaustive parsing pass on
 the normal ingestion path.
 
-The Compose service pins the official `grobid/grobid:0.9.0-full` image. The
-full image is selected for extraction accuracy; Docker-host GPU support should
-be evaluated separately on the deployment OS rather than assumed.
+The installer directs users to Docker Desktop's official installer when it is
+missing. The application then pulls the official
+`grobid/grobid:0.9.0-full` image by immutable digest. The image is not embedded
+in the application installer, so accepting Docker's terms and downloading the
+parser remain explicit first-run actions. The full image is selected for
+extraction accuracy; Docker-host GPU support should be evaluated separately on
+the deployment OS rather than assumed.

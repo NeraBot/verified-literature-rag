@@ -1,7 +1,7 @@
 # Alpha package and local model installation
 
-Status: **portable package and unsigned current-user installer validated;
-managed Windows parser payload blocked**
+Status: **Docker-managed parser integrated; unsigned installer validated on a
+Docker-ready Windows machine**
 
 Verified Literature RAG ships as one application package. Model weights are
 separate local assets so users do not need three application downloads.
@@ -55,40 +55,41 @@ The release-candidate workflow also builds
 1. selects a persistent per-user data directory;
 2. enforces the local-only provider boundary;
 3. applies migrations;
-4. checks RAM, free storage, Ollama, and GROBID;
+4. checks RAM, free storage, Docker Desktop, Ollama, and GROBID;
 5. routes missing dependencies to a first-run Setup page;
-6. can start an already-installed native Ollama service;
-7. can supervise a fidelity-certified private GROBID sidecar while retaining
-   support for an existing compatible loopback service;
+6. can start already-installed Docker Desktop and native Ollama services;
+7. can download and supervise the digest-pinned official GROBID 0.9.0 full
+   container while retaining support for an existing compatible loopback
+   service;
 8. starts the durable worker and web application; and
 9. opens the local application in the default browser.
 
 The same launcher is now also wrapped in an unsigned current-user installer.
 It creates Start Menu shortcuts and an uninstaller without requiring
-administrator rights. It does not bundle model weights, Ollama, GROBID, or
-user data. Code signing is deliberately deferred until the application is
-complete; automatic dependency installation, upgrade UX, and broad
-clean-machine coverage remain later release engineering work.
+administrator rights. It does not bundle model weights, Ollama, Docker
+Desktop, the GROBID image, or user data. When Docker Desktop is missing, the
+interactive installer offers to open Docker's official installation page.
+The user accepts Docker's license and completes that installer explicitly.
+Code signing is deliberately deferred until the application is complete.
 
 The locally built candidate also passed executable-level checks for migration,
 dependency preflight, constrained PDF inspection, PDF page rendering, HTTP
 startup, upload of the real 15-page Adam paper, durable `I1_parse` queue
 creation, run lookup, and cancellation.
 
-The managed-sidecar runtime contract is implemented, but the distributable
-GROBID payload remains an explicit promotion gate. GROBID 0.9.0 requires Java
-21 and a built native service distribution, and its highest-accuracy
-configuration has additional platform-specific dependencies. The launcher
-will only package a staged sidecar whose manifest pins the full accuracy
-contract, critical SHA-256 values, version/revision, Windows platform and a
-parser-fidelity certification ID. Until one exact native Windows artifact
-reproduces the certified parser outputs, Setup detects an existing local
-service but does not install or substitute a parser automatically.
+Setup manages
+`grobid/grobid:0.9.0-full@sha256:52774a8375b30a9bd541936964b48600c65afdb2e9120ae4764322478ab0ca0d`.
+It pulls only that reference, verifies the locally resolved image identity,
+creates a persistent container with an 8 GiB memory limit, two-CPU limit,
+reduced capabilities, no paper mounts, and loopback-only port 8070, and checks
+the GROBID version and revision before parsing. A container-name collision
+with another image fails closed.
 
-The 2026-07-30 official native Windows attempt failed before paper 1 because
-the upstream 0.9.0 Windows `pdfalto` binary does not accept arguments required
-by the 0.9.0 service. The installer therefore contains no GROBID sidecar and
-must not be described as a self-contained ingestion release.
+This choice replaces the blocked native Windows payload for the time-bounded
+alpha. Docker Desktop is therefore a required ingestion prerequisite, not an
+optional deployment mode. The application remains local-first: Docker pulls
+the image during setup, but papers and application data never leave the
+device.
 
 ## Unsigned installer
 

@@ -111,6 +111,17 @@ Copy-Item `
         Join-Path $output "VerifiedLiteratureRAG\RELEASE_NOTES.md"
     ) `
     -Force
+New-Item `
+    -ItemType Directory `
+    -Path (Join-Path $output "VerifiedLiteratureRAG\runtime") `
+    -Force |
+    Out-Null
+Copy-Item `
+    -LiteralPath (Join-Path $workspace "compose.yaml") `
+    -Destination (
+        Join-Path $output "VerifiedLiteratureRAG\runtime\grobid-compose.yaml"
+    ) `
+    -Force
 
 if ($null -ne $sidecarSource) {
     $sidecarDestination = Join-Path (

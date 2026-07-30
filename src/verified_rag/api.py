@@ -28,13 +28,14 @@ from verified_rag.ask import (
     AskService,
     CorpusAskRequest,
 )
-from verified_rag.bootstrap import DependencyBootstrapService
+from verified_rag.bootstrap import DependencyBootstrapService, GrobidManager
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
 from verified_rag.feedback import FeedbackError, HumanFeedbackService
 from verified_rag.goldens import Phase1GoldenHarness
-from verified_rag.grobid_sidecar import GrobidSidecarManager, SidecarError
+from verified_rag.grobid_docker import GrobidDockerManager
+from verified_rag.grobid_sidecar import SidecarError
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
 from verified_rag.lookup import LookupService, PaperNotFound
@@ -119,11 +120,11 @@ def create_app(
     embedding_provider: EmbeddingProvider | None = None,
     relevance_provider: RelevanceProvider | None = None,
     source_summary_provider: SourceSummaryProvider | None = None,
-    grobid_sidecar: GrobidSidecarManager | None = None,
+    grobid_sidecar: GrobidManager | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     database = Database(resolved_settings)
-    resolved_grobid_sidecar = grobid_sidecar or GrobidSidecarManager(
+    resolved_grobid_sidecar = grobid_sidecar or GrobidDockerManager(
         resolved_settings
     )
 
@@ -307,6 +308,13 @@ def create_app(
         try:
             return request.app.state.dependency_bootstrap.start_grobid()
         except (FileNotFoundError, TimeoutError, SidecarError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/setup/dependencies/docker/start")
+    def start_setup_docker(request: Request) -> dict[str, object]:
+        try:
+            return request.app.state.dependency_bootstrap.start_docker()
+        except (FileNotFoundError, TimeoutError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/local-models/{profile_id}/select")
