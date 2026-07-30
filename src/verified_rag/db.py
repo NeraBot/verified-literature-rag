@@ -2,13 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from importlib.resources import files
 from pathlib import Path
-from typing import Iterator
 
-from verified_rag.config import DEFAULT_CONFIG, Settings, canonical_json, default_config_version
+from verified_rag.config import (
+    DEFAULT_CONFIG,
+    Settings,
+    canonical_json,
+    default_config_version,
+)
+from verified_rag.providers import provider_provenance
 
 
 class MigrationError(RuntimeError):
@@ -33,7 +39,9 @@ class Database:
         self.path = settings.database_path
 
     def connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path, timeout=self.settings.sqlite_busy_timeout_ms / 1000)
+        connection = sqlite3.connect(
+            self.path, timeout=self.settings.sqlite_busy_timeout_ms / 1000
+        )
         configure_connection(connection, self.settings.sqlite_busy_timeout_ms)
         return connection
 
@@ -84,7 +92,10 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
             "SELECT name, checksum FROM schema_migrations WHERE version = ?", (version,)
         ).fetchone()
         if existing:
-            if existing["name"] != migration_file.name or existing["checksum"] != checksum:
+            if (
+                existing["name"] != migration_file.name
+                or existing["checksum"] != checksum
+            ):
                 raise MigrationError(
                     f"Applied migration {version} differs from {migration_file.name}; "
                     "never edit an applied migration"
@@ -103,11 +114,21 @@ def apply_migrations(connection: sqlite3.Connection) -> None:
         except sqlite3.Error as exc:
             if connection.in_transaction:
                 connection.rollback()
-            raise MigrationError(f"Migration {migration_file.name} failed: {exc}") from exc
+            raise MigrationError(
+                f"Migration {migration_file.name} failed: {exc}"
+            ) from exc
 
 
 def ensure_default_config(connection: sqlite3.Connection, settings: Settings) -> str:
     config = dict(DEFAULT_CONFIG)
+    config["extraction_model"] = dict(config["extraction_model"])
+    config["extraction_model"]["endpoint"] = settings.llm_base_url
+    config["extraction_model"]["model"] = settings.extraction_model
+    config["extraction_model"]["verification_model"] = settings.verification_model
+    config["extraction_model"]["answer_model"] = settings.answer_model
+    config["extraction_model"]["providers"] = provider_provenance(settings)
+    config["embedding"] = dict(config["embedding"])
+    config["embedding"]["model"] = settings.embedding_model
     config["reviewer_model"] = dict(config["reviewer_model"])
     config["reviewer_model"]["policy"] = settings.reviewer_policy
     version = default_config_version(config)
@@ -137,7 +158,9 @@ def ensure_default_config(connection: sqlite3.Connection, settings: Settings) ->
             """
             INSERT INTO configuration_state(singleton, active_config_version, updated_at)
             VALUES (1, ?, ?)
-            ON CONFLICT(singleton) DO NOTHING
+            ON CONFLICT(singleton) DO UPDATE SET
+              active_config_version = excluded.active_config_version,
+              updated_at = excluded.updated_at
             """,
             (version, now),
         )

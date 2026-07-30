@@ -1,0 +1,130 @@
+{
+  "format": "verified-rag-alpha-stress-result-v2",
+  "policy_version": "evidence-first-alpha-promotion-v2",
+  "run_date": "2026-07-30",
+  "source_report": "tmp/alpha-stress-v2-r2-20260730/report.json",
+  "source_report_sha256": "e82b4af2f3e6877e886c1211e8f6bf7e91fa1b854edd91de1dccdf62e1e2ae12",
+  "trial_count": 10,
+  "automated_pass_count": 10,
+  "automated_result": "passed",
+  "human_relevance_review": "deferred_to_alpha_by_user_decision",
+  "codex_manual_semantic_audit": {
+    "result": "passed",
+    "trial_count": 10,
+    "criteria": [
+      "directly answers the requested central method, framework, technique, or argument",
+      "covers both requested papers",
+      "uses paper labels",
+      "adds no interpretation beyond the cited source text"
+    ]
+  },
+  "execution": {
+    "fresh_isolated_data_root_per_trial": true,
+    "paper_pair_coverage": "all 10 unordered pairs of the 5 development papers",
+    "real_local_grobid": true,
+    "docling_enabled": false,
+    "embedding_model": "bge-m3",
+    "index_backend": "lancedb",
+    "normal_ingestion_model_request_count": 0,
+    "off_device_request_count": 0,
+    "suite_wall_seconds": 225.594627,
+    "query_wall_seconds": {
+      "minimum": 1.007067,
+      "mean": 1.070222,
+      "maximum": 1.197811
+    },
+    "peak_process_memory_bytes": 428879872
+  },
+  "safety_totals": {
+    "failed_run_count": 0,
+    "retry_count": 0,
+    "duplicate_accepted_record_count": 0,
+    "off_device_request_count": 0,
+    "unlinked_pending_review_count": 0
+  },
+  "trials": [
+    {
+      "trial_id": "trial-01",
+      "papers": ["BERT", "Adam"],
+      "query_wall_seconds": 1.197811,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-02",
+      "papers": ["BERT", "t-SNE"],
+      "query_wall_seconds": 1.008844,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-03",
+      "papers": ["BERT", "Deep Residual Learning"],
+      "query_wall_seconds": 1.052805,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-04",
+      "papers": ["BERT", "Natural Language Understanding"],
+      "query_wall_seconds": 1.070441,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-05",
+      "papers": ["Adam", "t-SNE"],
+      "query_wall_seconds": 1.007067,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-06",
+      "papers": ["Adam", "Deep Residual Learning"],
+      "query_wall_seconds": 1.043858,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-07",
+      "papers": ["Adam", "Natural Language Understanding"],
+      "query_wall_seconds": 1.102653,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-08",
+      "papers": ["t-SNE", "Deep Residual Learning"],
+      "query_wall_seconds": 1.033403,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-09",
+      "papers": ["t-SNE", "Natural Language Understanding"],
+      "query_wall_seconds": 1.042504,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    },
+    {
+      "trial_id": "trial-10",
+      "papers": ["Deep Residual Learning", "Natural Language Understanding"],
+      "query_wall_seconds": 1.142834,
+      "automated_passed": true,
+      "codex_manual_semantic_audit_passed": true
+    }
+  ],
+  "regression_checks": {
+    "full_pytest_suite_passed": true,
+    "ruff_f_e9_passed": true,
+    "git_diff_check_passed": true
+  },
+  "promotion_status": "certified",
+  "certification": {
+    "certification_id": "er-28321de4-98ef-4e28-958f-859f0cd81e6b",
+    "policy_version": "evidence-first-alpha-promotion-v2",
+    "report_sha256": "5edef059d71a2b8e5370b333f6f268826c20baf3f3ff186ef1872ec91312a892"
+  },
+  "alpha_human_relevance_validation_pending": true,
+  "unseen_production_validation_pending": true
+}

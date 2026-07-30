@@ -1,0 +1,15 @@
+{
+  "format": "verified-rag-clean-windows-installer-validation-v1",
+  "installation_scope": "current-user",
+  "installer_sha256": "85d550090c233d06b84b400da98e99c128f850f89db8384ece9162ad14e576f8",
+  "launcher_validation_status": "passed",
+  "local_only": true,
+  "docker_desktop_required": true,
+  "docker_desktop_installed": true,
+  "docker_engine_reachable": true,
+  "managed_grobid_image_installed": true,
+  "schema_version": 21,
+  "silent_install": true,
+  "status": "passed",
+  "uninstall_passed": true
+}

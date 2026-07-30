@@ -1,0 +1,72 @@
+{
+  "protocol": "parser_unseen_source_manifest_v1",
+  "benchmark_id": "m3-5-five-paper-unseen-promotion-candidate-v1",
+  "split": "promotion_candidate",
+  "status": "pending_human_annotation",
+  "frozen_at": "2026-07-25",
+  "source_authority": "original_pdf_only",
+  "parser_artifacts_consulted_for_gold": false,
+  "development_manifest": "m3-5-development-v1.json",
+  "development_manifest_sha256": "b787612e5a301d29a045a2c9e28f9176d458b1bf44dad90a23a6cc1687c96d83",
+  "development_overlap_count": 0,
+  "source_root": "data/evaluations/source-papers/m3-5-unseen-v1",
+  "papers": [
+    {
+      "paper_id": "batchnorm",
+      "role": "formula_heavy",
+      "title": "Batch Normalization: Accelerating Deep Network Training by Reducing Internal Covariate Shift",
+      "source_file": "01-formula-heavy-batchnorm.pdf",
+      "source_page": "https://arxiv.org/abs/1502.03167",
+      "pdf_url": "https://arxiv.org/pdf/1502.03167",
+      "sha256": "bdc69e0b568f41d8d3181cc9077a461f58fcdd1c70c9f49efe60a05ee6109655",
+      "page_count": 11
+    },
+    {
+      "paper_id": "gradcam",
+      "role": "figure_heavy",
+      "title": "Grad-CAM: Visual Explanations from Deep Networks via Gradient-based Localization",
+      "source_file": "02-figure-heavy-gradcam.pdf",
+      "source_page": "https://arxiv.org/abs/1610.02391",
+      "pdf_url": "https://arxiv.org/pdf/1610.02391",
+      "sha256": "eaa0a39291b149ad8653a254087b66edc3d9570b6a695a2619215595553b0df9",
+      "page_count": 23
+    },
+    {
+      "paper_id": "transformer",
+      "role": "mixed_layout",
+      "title": "Attention Is All You Need",
+      "source_file": "03-mixed-layout-transformer.pdf",
+      "source_page": "https://arxiv.org/abs/1706.03762",
+      "pdf_url": "https://arxiv.org/pdf/1706.03762",
+      "sha256": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697",
+      "page_count": 15
+    },
+    {
+      "paper_id": "roberta",
+      "role": "table_heavy",
+      "title": "RoBERTa: A Robustly Optimized BERT Pretraining Approach",
+      "source_file": "04-table-heavy-roberta.pdf",
+      "source_page": "https://arxiv.org/abs/1907.11692",
+      "pdf_url": "https://arxiv.org/pdf/1907.11692",
+      "sha256": "76a3872d244793563a5b000b818cbaf0ca8972ab1145d32be474c05b2a8f3070",
+      "page_count": 13
+    },
+    {
+      "paper_id": "datasheets",
+      "role": "plain_prose",
+      "title": "Datasheets for Datasets",
+      "source_file": "05-plain-prose-datasheets.pdf",
+      "source_page": "https://arxiv.org/abs/1803.09010",
+      "pdf_url": "https://arxiv.org/pdf/1803.09010",
+      "sha256": "c7f595988ee2c109631d5173fdae37ff1774c68ec17add51bd012f2a6e8792d0",
+      "page_count": 18
+    }
+  ],
+  "policies": {
+    "annotation_authority": "human_original_pdf_only",
+    "gold_creation": "blank_workbook_then_human_adjudication",
+    "parser_output_visibility": "forbidden_until_gold_is_frozen",
+    "promotion_manifest": "create_only_after_human_gold_is_complete_and_checksum_frozen",
+    "promotion_validation": "must_pass_parser-benchmark-validate_against_m3-5-development-v1"
+  }
+}

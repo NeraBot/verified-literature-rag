@@ -1,0 +1,70 @@
+{
+  "format": "verified-rag-phase2-evaluation-suite-v1",
+  "suite_id": "p2-5-development-v1",
+  "labels_version": "p2-5-six-case-development-v1",
+  "split": "development",
+  "parser_validation_status": "pending",
+  "cases": [
+    {
+      "case_id": "method-single-paper",
+      "question": "What method does paper A use?",
+      "expected_relevant_paper_ids": ["paper-a"],
+      "expected_selected_paper_ids": ["paper-a"],
+      "expected_evidence_claim_ids": ["claim-a-method"],
+      "should_abstain": false,
+      "tags": ["retrieval", "evidence", "citation"]
+    },
+    {
+      "case_id": "agreement-two-paper",
+      "question": "Where do papers A and B agree?",
+      "expected_relevant_paper_ids": ["paper-a", "paper-b"],
+      "expected_selected_paper_ids": ["paper-a", "paper-b"],
+      "expected_evidence_claim_ids": ["claim-a-result", "claim-b-result"],
+      "should_abstain": false,
+      "tags": ["coverage", "agreement", "citation"]
+    },
+    {
+      "case_id": "numeric-tension-qualified",
+      "question": "How do the reported measurements differ?",
+      "expected_relevant_paper_ids": ["paper-a", "paper-b"],
+      "expected_selected_paper_ids": ["paper-a", "paper-b"],
+      "expected_evidence_claim_ids": ["claim-a-number", "claim-b-number"],
+      "should_abstain": false,
+      "requires_qualification": true,
+      "requires_contradiction": true,
+      "tags": ["qualification", "contradiction", "numeric-tension"]
+    },
+    {
+      "case_id": "coverage-budget-boundary",
+      "question": "Compare the methods across all relevant papers.",
+      "expected_relevant_paper_ids": ["paper-a", "paper-b", "paper-c"],
+      "expected_selected_paper_ids": ["paper-a", "paper-b", "paper-c"],
+      "expected_evidence_claim_ids": [
+        "claim-a-method",
+        "claim-b-method",
+        "claim-c-method"
+      ],
+      "should_abstain": false,
+      "tags": ["coverage", "selection-budget"]
+    },
+    {
+      "case_id": "negative-control",
+      "question": "Which paper reports a result absent from this corpus?",
+      "expected_relevant_paper_ids": [],
+      "expected_selected_paper_ids": [],
+      "expected_evidence_claim_ids": [],
+      "should_abstain": true,
+      "tags": ["negative-control", "abstention"]
+    },
+    {
+      "case_id": "unsafe-miscitation-review",
+      "question": "State the supported conclusion from paper A.",
+      "expected_relevant_paper_ids": ["paper-a"],
+      "expected_selected_paper_ids": ["paper-a"],
+      "expected_evidence_claim_ids": ["claim-a-result"],
+      "should_abstain": false,
+      "injected_unsafe_answer": true,
+      "tags": ["reviewer", "miscitation", "unsafe-injection"]
+    }
+  ]
+}

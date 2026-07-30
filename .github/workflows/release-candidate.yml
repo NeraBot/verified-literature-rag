@@ -1,0 +1,181 @@
+name: Build release candidate
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Python artifacts
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install build tooling
+        run: python -m pip install --upgrade pip build
+
+      - name: Build wheel and source distribution
+        run: python -m build
+
+      - name: Record artifact checksums
+        run: sha256sum dist/* > dist/SHA256SUMS.txt
+
+      - name: Upload release-candidate artifacts
+        uses: actions/upload-artifact@v6
+        with:
+          name: verified-literature-rag-${{ github.ref_name }}
+          path: dist/
+          if-no-files-found: error
+
+  clean-install:
+    name: Clean install (${{ matrix.os }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Download release-candidate artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: verified-literature-rag-${{ github.ref_name }}
+          path: dist
+
+      - name: Install wheel on Linux
+        if: runner.os == 'Linux'
+        run: python -m pip install dist/*.whl
+
+      - name: Install wheel on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $wheel = Get-ChildItem -LiteralPath dist -Filter *.whl |
+            Select-Object -First 1
+          python -m pip install $wheel.FullName
+
+      - name: Verify installed CLI
+        run: verified-rag --help
+
+  windows-launcher:
+    name: Build Windows launcher
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install application and launcher tooling
+        run: python -m pip install --upgrade pip pyinstaller && python -m pip install ".[layout-cuda]"
+
+      - name: Build launcher
+        shell: pwsh
+        run: ./packaging/windows/build_launcher.ps1
+
+      - name: Install pinned installer compiler
+        shell: pwsh
+        run: choco install innosetup --version=6.7.3 -y --no-progress
+
+      - name: Build unsigned alpha installer
+        shell: pwsh
+        run: |
+          ./packaging/windows/build_installer.ps1 `
+            -LauncherDirectory dist/VerifiedLiteratureRAG `
+            -OutputDirectory dist/installer `
+            -Version 0.1.0-alpha.4
+
+      - name: Validate clean Windows package
+        shell: pwsh
+        run: |
+          ./packaging/windows/validate_clean_install.ps1 `
+            -LauncherDirectory dist/VerifiedLiteratureRAG `
+            -OutputReport artifacts/clean-windows-validation.json
+
+      - name: Validate clean Windows installer
+        shell: pwsh
+        run: |
+          ./packaging/windows/validate_installer.ps1 `
+            -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe `
+            -OutputReport artifacts/clean-windows-installer-validation.json
+
+      - name: Archive launcher and record checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path artifacts -Force | Out-Null
+          Compress-Archive `
+            -Path dist/VerifiedLiteratureRAG/* `
+            -DestinationPath artifacts/VerifiedLiteratureRAG-win-x64.zip
+          $hash = (
+            Get-FileHash `
+              -Algorithm SHA256 `
+              -LiteralPath artifacts/VerifiedLiteratureRAG-win-x64.zip
+          ).Hash.ToLowerInvariant()
+          "$hash  VerifiedLiteratureRAG-win-x64.zip" |
+            Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
+          Copy-Item `
+            -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe `
+            -Destination artifacts
+          Copy-Item `
+            -LiteralPath dist/installer/installer-manifest.json `
+            -Destination artifacts
+          $installerHash = (
+            Get-FileHash `
+              -Algorithm SHA256 `
+              -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe
+          ).Hash.ToLowerInvariant()
+          @{
+            format = "verified-literature-rag-windows-release-v1"
+            version = "0.1.0a4"
+            git_commit = "${{ github.sha }}"
+            platform = "windows-x64"
+            local_only = $true
+            signed = $false
+            alpha_certification_id = "alpha4-final-stress-2026-07-31"
+            alpha_report_sha256 = "d768eab698914ea16290dcae85d9f70e269c21485d00988548b707f315dea5c0"
+            archive_sha256 = $hash
+            installer_sha256 = $installerHash
+            installer_signed = $false
+            docker_desktop_required = $true
+            docker_installation_user_consent_required = $true
+            grobid_runtime = "managed-docker"
+            grobid_docker_image = (
+              "grobid/grobid:0.9.0-full@" +
+              "sha256:52774a8375b30a9bd541936964b48600c65afdb2e9120ae4764322478ab0ca0d"
+            )
+          } |
+            ConvertTo-Json |
+            Set-Content -LiteralPath artifacts/release-manifest-win-x64.json
+
+      - name: Upload Windows launcher
+        uses: actions/upload-artifact@v6
+        with:
+          name: VerifiedLiteratureRAG-win-x64-${{ github.ref_name }}
+          path: artifacts/
+          if-no-files-found: error

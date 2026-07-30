@@ -1,0 +1,46 @@
+{
+  "protocol": "parser_benchmark_manifest_v1",
+  "benchmark_id": "m3-5-five-paper-development-v1",
+  "split": "development",
+  "status": "frozen",
+  "frozen_at": "2026-07-24",
+  "source_authority": "original_pdf_only",
+  "gold_file": "human-gold-v2.json",
+  "gold_sha256": "f683226171151d769d659ccc67ba697b1258c2d2d4745e87aaedd89832f72d1d",
+  "papers": [
+    {
+      "paper_id": "bert",
+      "source_file": "01-table-heavy-bert.pdf",
+      "sha256": "987545ffb087f1ece898142c403a516baeabeb70ce19089397fac6f7db12c3d4",
+      "page_count": 16
+    },
+    {
+      "paper_id": "adam",
+      "source_file": "02-formula-heavy-adam.pdf",
+      "sha256": "eab9c73ae2ceda884b94830bda99312254bac4806f6c9f045cbab90721ecda31",
+      "page_count": 15
+    },
+    {
+      "paper_id": "tsne",
+      "source_file": "03-figure-heavy-tsne.pdf",
+      "sha256": "f05922e427639a08cb5214cc4ef314689ecf2d87333cb5050003323d7631017f",
+      "page_count": 27
+    },
+    {
+      "paper_id": "resnet",
+      "source_file": "04-mixed-layout-resnet.pdf",
+      "sha256": "1e0651b6810ecba34a3dbc5b5b0209226f889004607c1f203540a48d64e5a93a",
+      "page_count": 12
+    },
+    {
+      "paper_id": "nlu",
+      "source_file": "05-plain-prose-nlu.pdf",
+      "sha256": "48823a487ee233ff567aa3fdd3c3f20f8425f0182b6f213c4c7f1e929d2bff77",
+      "page_count": 14
+    }
+  ],
+  "policies": {
+    "development_use": "parser-policy-development-only",
+    "promotion_rule": "must-not-be-used-for-unseen-promotion"
+  }
+}

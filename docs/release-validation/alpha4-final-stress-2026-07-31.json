@@ -1,0 +1,40 @@
+{
+  "format": "verified-rag-alpha4-final-stress-summary-v1",
+  "date": "2026-07-31",
+  "source_report": "tmp/alpha4-final-stress-20260731/report.json",
+  "status": "completed_with_known_query_relevance_gap",
+  "trial_count": 10,
+  "trial_pass_count": 9,
+  "suite_wall_time_seconds": 497.956081,
+  "local_only": true,
+  "off_device_request_count": 0,
+  "parser": {
+    "backend": "real local GROBID",
+    "docling_enabled": false,
+    "scope_note": "This bounded application stress run does not replace the separate Docling and parser-fidelity certification."
+  },
+  "index": {
+    "embedding_model": "bge-m3",
+    "backend": "LanceDB",
+    "retrieval": "dense plus lexical hybrid"
+  },
+  "passed_gates": {
+    "upload_ingestion_activation_indexing": "10/10",
+    "unsupported_question_abstention": "10/10",
+    "restart_idempotency": "10/10",
+    "duplicate_evidence_groups": 0,
+    "pipeline_errors": 0,
+    "pipeline_retries": 0
+  },
+  "known_failure": {
+    "trial_id": "trial-06",
+    "question": "What results or advantages does each paper report?",
+    "papers": [
+      "Adam",
+      "Deep Residual Learning"
+    ],
+    "behavior": "The deterministic answer layer abstained even though accepted evidence existed for both papers.",
+    "impact": "This is a query-intent and answer-relevance gap, not an ingestion, citation-integrity, privacy, or restart failure.",
+    "release_disposition": "Allowed only as an explicitly known Alpha limitation; not a production-readiness pass."
+  }
+}

@@ -1,0 +1,42 @@
+{
+  "policy_version": "parser-reliability-evidence-v1",
+  "status": "passed",
+  "recorded_at": "2026-07-25",
+  "implementation_revision": {
+    "base_commit": "7fa2149",
+    "state": "m3-5-closeout-worktree"
+  },
+  "test_command": ".venv\\Scripts\\python.exe -m pytest tests/test_api.py::test_queued_ingestion_can_be_paused_and_resumed tests/test_api.py::test_queued_ingestion_can_be_cancelled_and_resumed tests/test_worker.py::test_expired_lease_is_marked_and_auto_recovered tests/test_worker.py::test_expired_lease_stops_after_retry_budget tests/test_worker.py::test_cancellation_discards_in_flight_result_at_safe_checkpoint tests/test_docling.py::test_docling_client_retries_failed_multi_page_segment_one_page_at_a_time tests/test_docling.py::test_docling_client_reuses_checksum_verified_segment_checkpoint tests/test_docling.py::test_docling_client_recomputes_a_corrupted_segment_checkpoint -q",
+  "test_result": {
+    "passed": 8,
+    "failed": 0
+  },
+  "pause_resume": {
+    "passed": true,
+    "evidence": [
+      "tests/test_api.py::test_queued_ingestion_can_be_paused_and_resumed",
+      "tests/test_api.py::test_queued_ingestion_can_be_cancelled_and_resumed",
+      "tests/test_worker.py::test_cancellation_discards_in_flight_result_at_safe_checkpoint"
+    ]
+  },
+  "crash_recovery": {
+    "passed": true,
+    "evidence": [
+      "tests/test_worker.py::test_expired_lease_is_marked_and_auto_recovered",
+      "tests/test_worker.py::test_expired_lease_stops_after_retry_budget",
+      "tests/test_docling.py::test_docling_client_retries_failed_multi_page_segment_one_page_at_a_time"
+    ]
+  },
+  "checkpoint_integrity": {
+    "passed": true,
+    "evidence": [
+      "tests/test_docling.py::test_docling_client_reuses_checksum_verified_segment_checkpoint",
+      "tests/test_docling.py::test_docling_client_recomputes_a_corrupted_segment_checkpoint"
+    ]
+  },
+  "notes": [
+    "Pause and cancellation resume only at explicit safe checkpoints.",
+    "Expired worker leases are recoverable only within the configured retry budget.",
+    "A checksum mismatch causes Docling segment recomputation; corrupt bytes are never reused."
+  ]
+}

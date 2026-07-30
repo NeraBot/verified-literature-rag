@@ -4,24 +4,65 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "verified-literature-rag"
-version = "0.1.0"
+version = "0.1.0a4"
 description = "Auditable, evidence-grounded RAG for a personal research corpus"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
+  "lancedb>=0.34,<0.35",
   "pydantic-settings>=2.7,<3",
   "python-multipart>=0.0.20,<1",
+  "PyMuPDF>=1.25,<2",
   "pypdf>=5,<7",
   "uvicorn[standard]>=0.34,<1",
 ]
 
 [project.optional-dependencies]
+layout = [
+  "docling==2.114.0",
+  "torch==2.13.0; sys_platform == 'win32'",
+  "torchvision==0.28.0; sys_platform == 'win32'",
+]
+layout-cuda = [
+  "docling==2.114.0",
+  "torch==2.13.0; sys_platform == 'win32'",
+  "torchvision==0.28.0; sys_platform == 'win32'",
+]
 dev = [
   "pytest>=8.3,<9",
   "pytest-cov>=6,<8",
+  "ruff>=0.12,<1",
 ]
+
+[tool.uv]
+conflicts = [
+  [
+    { extra = "layout" },
+    { extra = "layout-cuda" },
+  ],
+]
+
+[tool.uv.sources]
+torch = [
+  { index = "pytorch-cpu", extra = "layout", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", extra = "layout-cuda", marker = "sys_platform == 'win32'" },
+]
+torchvision = [
+  { index = "pytorch-cpu", extra = "layout", marker = "sys_platform == 'win32'" },
+  { index = "pytorch-cu126", extra = "layout-cuda", marker = "sys_platform == 'win32'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
 
 [project.scripts]
 verified-rag = "verified_rag.cli:main"
@@ -33,6 +74,15 @@ where = ["src"]
 verified_rag = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
-addopts = "-q --basetemp=work/pytest --cov-fail-under=85"
+addopts = "-q --basetemp=.pytest-tmp --cov-fail-under=85"
 testpaths = ["tests"]
 pythonpath = ["src"]
+
+[tool.coverage.run]
+# Process entrypoints are exercised through dedicated subprocess and packaging
+# tests. Keep the 85% gate focused on importable in-process application logic.
+omit = [
+  "src/verified_rag/cli.py",
+  "src/verified_rag/docling_worker.py",
+  "src/verified_rag/isolated_process.py",
+]

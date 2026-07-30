@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Callable, Mapping, Protocol, Sequence
+from threading import Event, Thread
+from typing import Protocol
 
 from verified_rag.config import Settings, canonical_json
-from verified_rag.db import Database
+from verified_rag.db import Database, utc_now
 from verified_rag.ids import new_id
+from verified_rag.telemetry import StageMeasurement
 
 
 class LeaseLost(RuntimeError):
@@ -23,9 +26,15 @@ class StepFailure(RuntimeError):
     code = "step_failure"
     retryable = False
 
-    def __init__(self, message: str):
+    def __init__(
+        self,
+        message: str,
+        *,
+        persist: Callable[[sqlite3.Connection], None] | None = None,
+    ):
         super().__init__(message)
         self.message = message
+        self.persist = persist
 
 
 class RetryableStepFailure(StepFailure):
@@ -109,7 +118,14 @@ class WorkerRepository:
                       AND cancel_requested = 0
                       AND pause_requested = 0
                       AND current_step IN ({placeholders})
-                    ORDER BY updated_at, run_id
+                    ORDER BY CASE current_step
+                               WHEN 'I6_activate' THEN 0
+                               WHEN 'I3_verify' THEN 1
+                               WHEN 'I2_extract' THEN 2
+                               WHEN 'I1_parse' THEN 3
+                               ELSE 4
+                             END,
+                             updated_at, run_id
                     LIMIT 1
                     """,
                     tuple(supported_steps),
@@ -256,6 +272,41 @@ class WorkerRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 run = self._assert_lease(connection, claim, completed_at)
+                if run["cancel_requested"]:
+                    connection.execute(
+                        """
+                        UPDATE pipeline_steps
+                        SET status = 'cancelled', finished_at = ?,
+                            error_message = 'Cancelled by user at a safe checkpoint.'
+                        WHERE run_id = ? AND step_name = ? AND attempt = ?
+                          AND status = 'running'
+                        """,
+                        (completed_at, claim.run_id, claim.current_step, attempt),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs
+                        SET status = 'cancelled', updated_at = ?, finished_at = ?,
+                            lease_owner = NULL, lease_expires_at = NULL
+                        WHERE run_id = ? AND status = 'running' AND lease_owner = ?
+                        """,
+                        (completed_at, completed_at, claim.run_id, claim.owner),
+                    )
+                    self._event(
+                        connection,
+                        claim.run_id,
+                        "cancelled",
+                        "running",
+                        "cancelled",
+                        {
+                            "step": claim.current_step,
+                            "attempt": attempt,
+                            "result_discarded": True,
+                        },
+                        completed_at,
+                    )
+                    connection.commit()
+                    return "cancelled"
                 if outcome.persist is not None:
                     outcome.persist(connection)
                 connection.execute(
@@ -275,10 +326,7 @@ class WorkerRepository:
                 )
                 target = outcome.target_status
                 event_type = "step_completed"
-                if run["cancel_requested"]:
-                    target = "cancelled"
-                    event_type = "cancelled"
-                elif run["pause_requested"] and target == "queued":
+                if run["pause_requested"] and target == "queued":
                     target = "paused"
                     event_type = "paused"
                 terminal = target in {"active", "completed", "cancelled"}
@@ -328,6 +376,45 @@ class WorkerRepository:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 run = self._assert_lease(connection, claim, failed_at)
+                if run["cancel_requested"]:
+                    connection.execute(
+                        """
+                        UPDATE pipeline_steps
+                        SET status = 'cancelled', finished_at = ?,
+                            error_message = 'Cancelled by user at a safe checkpoint.'
+                        WHERE run_id = ? AND step_name = ? AND attempt = ?
+                          AND status = 'running'
+                        """,
+                        (failed_at, claim.run_id, claim.current_step, attempt),
+                    )
+                    connection.execute(
+                        """
+                        UPDATE pipeline_runs
+                        SET status = 'cancelled', updated_at = ?, finished_at = ?,
+                            error_code = NULL, error_message = NULL,
+                            lease_owner = NULL, lease_expires_at = NULL
+                        WHERE run_id = ? AND status = 'running' AND lease_owner = ?
+                        """,
+                        (failed_at, failed_at, claim.run_id, claim.owner),
+                    )
+                    self._event(
+                        connection,
+                        claim.run_id,
+                        "cancelled",
+                        "running",
+                        "cancelled",
+                        {
+                            "step": claim.current_step,
+                            "attempt": attempt,
+                            "result_discarded": True,
+                            "external_failure": failure.code,
+                        },
+                        failed_at,
+                    )
+                    connection.commit()
+                    return "cancelled"
+                if failure.persist is not None:
+                    failure.persist(connection)
                 retry_count = run["retry_count"] + 1
                 target = (
                     "retrying"
@@ -503,10 +590,146 @@ class PipelineWorker:
         *,
         owner: str,
         handlers: Mapping[str, StepHandler],
+        heartbeat_interval_seconds: float | None = None,
     ):
         self.repository = repository
         self.owner = owner
         self.handlers = dict(handlers)
+        self.heartbeat_interval_seconds = heartbeat_interval_seconds or max(
+            1.0, min(60.0, repository.settings.worker_lease_seconds / 3)
+        )
+
+    def _run_handler_with_heartbeat(
+        self, claim: RunClaim
+    ) -> StepOutcome:
+        stop = Event()
+        heartbeat_errors: list[Exception] = []
+
+        def heartbeat() -> None:
+            while not stop.wait(self.heartbeat_interval_seconds):
+                try:
+                    self.repository.renew_lease(claim)
+                except Exception as exc:  # noqa: BLE001 - heartbeat failure is captured
+                    heartbeat_errors.append(exc)
+                    return
+
+        thread = Thread(
+            target=heartbeat,
+            name=f"lease-heartbeat-{claim.run_id}",
+            daemon=True,
+        )
+        thread.start()
+        try:
+            outcome = self.handlers[claim.current_step](claim)
+        finally:
+            stop.set()
+            thread.join(timeout=self.heartbeat_interval_seconds + 1)
+        if heartbeat_errors:
+            raise heartbeat_errors[0]
+        return outcome
+
+    def _fail_if_owned(
+        self, claim: RunClaim, attempt: int, failure: StepFailure
+    ) -> None:
+        try:
+            self.repository.fail_step(claim, attempt, failure)
+        except LeaseLost:
+            # Another worker can safely recover the expired checkpoint. A lost
+            # lease must not terminate the continuous worker process.
+            return
+
+    def _record_telemetry(
+        self,
+        claim: RunClaim,
+        attempt: int,
+        measurement: Mapping[str, object],
+        *,
+        status: str,
+        manifest: Mapping[str, object] | None = None,
+    ) -> None:
+        artifact_manifest = dict(manifest or {})
+        routed = artifact_manifest.get("routed_pages")
+        if routed is None:
+            routed = artifact_manifest.get("specialist_routed_pages")
+        if isinstance(routed, list):
+            routed_pages = len(routed)
+        elif isinstance(routed, int):
+            routed_pages = routed
+        else:
+            routed_pages = None
+        artifact_bytes = sum(
+            int(value)
+            for key, value in artifact_manifest.items()
+            if key.endswith("_bytes") and isinstance(value, int) and value >= 0
+        )
+        policy_fingerprint = artifact_manifest.get("policy_fingerprint")
+        if not (
+            isinstance(policy_fingerprint, str)
+            and len(policy_fingerprint) == 64
+        ):
+            policy_fingerprint = None
+        isolated = artifact_manifest.get("isolated_process_usage")
+        if not isinstance(isolated, dict):
+            isolated = {}
+
+        def combined(name: str, isolated_name: str | None = None):
+            primary = measurement.get(name)
+            secondary = isolated.get(isolated_name or name)
+            values = [
+                value
+                for value in (primary, secondary)
+                if isinstance(value, (int, float))
+            ]
+            return sum(values) if values else None
+
+        peak_values = [
+            value
+            for value in (
+                measurement.get("peak_memory_bytes"),
+                isolated.get("peak_process_memory_bytes"),
+                isolated.get("peak_job_memory_bytes"),
+            )
+            if isinstance(value, (int, float))
+        ]
+        try:
+            with self.repository.database.connection() as connection, connection:
+                connection.execute(
+                    """
+                    INSERT OR IGNORE INTO stage_telemetry (
+                      telemetry_id, run_id, step_name, attempt,
+                      policy_fingerprint, wall_seconds, cpu_user_seconds,
+                      cpu_kernel_seconds, peak_memory_bytes, read_bytes,
+                      write_bytes, routed_pages, artifact_bytes, status,
+                      details_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_id("telemetry"),
+                        claim.run_id,
+                        claim.current_step,
+                        attempt,
+                        policy_fingerprint,
+                        measurement["wall_seconds"],
+                        combined("cpu_user_seconds"),
+                        combined("cpu_kernel_seconds"),
+                        max(peak_values) if peak_values else None,
+                        combined("read_bytes"),
+                        combined("write_bytes"),
+                        routed_pages,
+                        artifact_bytes or None,
+                        status,
+                        canonical_json(
+                            {
+                                "manifest_keys": sorted(artifact_manifest),
+                                "telemetry_policy": "production-stage-v1",
+                            }
+                        ),
+                        utc_now(),
+                    ),
+                )
+        except sqlite3.Error:
+            # Telemetry must not change the stage's correctness or activation result.
+            return
 
     def run_once(self) -> RunClaim | None:
         claim = self.repository.claim_next(
@@ -515,24 +738,68 @@ class PipelineWorker:
         if claim is None:
             return None
         attempt = self.repository.begin_step(claim)
+        measurement = StageMeasurement.start()
         try:
-            outcome = self.handlers[claim.current_step](claim)
+            outcome = self._run_handler_with_heartbeat(claim)
         except StepFailure as failure:
-            self.repository.fail_step(claim, attempt, failure)
+            self._fail_if_owned(claim, attempt, failure)
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="failed",
+            )
             return claim
-        except Exception as exc:
-            self.repository.fail_step(
+        except LeaseLost:
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="cancelled",
+            )
+            return claim
+        except Exception as exc:  # noqa: BLE001 - worker boundary records all failures
+            self._fail_if_owned(
                 claim,
                 attempt,
                 PermanentStepFailure(f"Unhandled {type(exc).__name__}: {exc}"),
             )
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="failed",
+            )
             return claim
         try:
-            self.repository.complete_step(claim, attempt, outcome)
-        except Exception as exc:
-            self.repository.fail_step(
+            target = self.repository.complete_step(claim, attempt, outcome)
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="cancelled" if target == "cancelled" else "completed",
+                manifest=outcome.artifact_manifest,
+            )
+        except LeaseLost:
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="cancelled",
+                manifest=outcome.artifact_manifest,
+            )
+            return claim
+        except Exception as exc:  # noqa: BLE001 - persistence boundary is fail-closed
+            self._fail_if_owned(
                 claim,
                 attempt,
                 PermanentStepFailure(f"Checkpoint persistence failed: {exc}"),
+            )
+            self._record_telemetry(
+                claim,
+                attempt,
+                measurement.finish(),
+                status="failed",
+                manifest=outcome.artifact_manifest,
             )
         return claim
