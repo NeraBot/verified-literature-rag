@@ -54,16 +54,25 @@ The release-candidate workflow also builds
 1. selects a persistent per-user data directory;
 2. enforces the local-only provider boundary;
 3. applies migrations;
-4. checks Ollama and GROBID;
-5. starts the durable worker and web application; and
-6. opens the local application in the default browser.
+4. checks RAM, free storage, Ollama, and GROBID;
+5. routes missing dependencies to a first-run Setup page;
+6. can start an already-installed native Ollama service;
+7. starts the durable worker and web application; and
+8. opens the local application in the default browser.
 
 This is an unsigned portable alpha launcher, not a signed installer. It does
-not bundle model weights, Ollama, GROBID, Docker, or user data. The signed
-installer, dependency bootstrap, upgrade UX, and broad clean-machine coverage
+not bundle model weights, Ollama, GROBID, or user data. The signed
+installer, automatic dependency installation, upgrade UX, and broad clean-machine coverage
 remain later release engineering work.
 
 The locally built candidate also passed executable-level checks for migration,
 dependency preflight, constrained PDF inspection, PDF page rendering, HTTP
 startup, upload of the real 15-page Adam paper, durable `I1_parse` queue
 creation, run lookup, and cancellation.
+
+The GROBID dependency remains an explicit promotion gate. GROBID 0.9.0
+requires Java 21 and a built native service distribution, and its
+highest-accuracy configuration has additional platform-specific dependencies.
+Until one exact native Windows artifact reproduces the certified parser
+outputs, Setup detects the local service and links to official native
+instructions but does not install or substitute a parser automatically.

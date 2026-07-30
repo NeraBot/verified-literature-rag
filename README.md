@@ -239,6 +239,10 @@ For local alpha use, `verified-rag launch` starts the application and durable
 worker together and opens the browser. Release-candidate builds also provide a
 Windows x64 portable folder with `VerifiedLiteratureRAG.exe`; Ollama, GROBID,
 and the selected model remain explicit local dependencies.
+The first-run `/setup` view checks RAM, free storage, loopback-only Ollama, and
+the certified local GROBID service. It can start an already-installed Ollama
+service and links only to official installation guidance. GROBID is not
+automatically replaced with an unvalidated native build.
 `verified-rag alpha-init` applies current migrations, while
 `verified-rag alpha-readiness` checks provider configuration, active papers,
 accepted evidence, fail-closed parser-review links, the fresh corpus index,

@@ -99,6 +99,13 @@ jobs:
         shell: pwsh
         run: ./packaging/windows/build_launcher.ps1
 
+      - name: Validate clean Windows package
+        shell: pwsh
+        run: |
+          ./packaging/windows/validate_clean_install.ps1 `
+            -LauncherDirectory dist/VerifiedLiteratureRAG `
+            -OutputReport artifacts/clean-windows-validation.json
+
       - name: Archive launcher and record checksum
         shell: pwsh
         run: |
@@ -115,7 +122,7 @@ jobs:
             Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
           @{
             format = "verified-literature-rag-windows-release-v1"
-            version = "0.1.0"
+            version = "0.1.0a1"
             git_commit = "${{ github.sha }}"
             platform = "windows-x64"
             local_only = $true

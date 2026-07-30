@@ -50,3 +50,11 @@ Copy-Item `
     -LiteralPath (Join-Path $PSScriptRoot "README.txt") `
     -Destination (Join-Path $output "VerifiedLiteratureRAG\README.txt") `
     -Force
+Copy-Item `
+    -LiteralPath (
+        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.1.md"
+    ) `
+    -Destination (
+        Join-Path $output "VerifiedLiteratureRAG\RELEASE_NOTES.md"
+    ) `
+    -Force

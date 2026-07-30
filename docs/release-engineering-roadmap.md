@@ -9,7 +9,7 @@ validation.
 
 ## Current release baseline
 
-- package version: `0.1.0`;
+- package version: `0.1.0a1`;
 - Python requirement: 3.12 or newer;
 - exact v2 alpha certification:
   `er-28321de4-98ef-4e28-958f-859f0cd81e6b`;
@@ -45,6 +45,11 @@ dependencies are reported clearly while the application and diagnostics remain
 available. Automatic dependency installation and code signing belong to the
 subsequent installer milestone.
 
+Docker is not an end-user alpha deployment path. Ollama uses its supported
+native Windows installation. The current certified GROBID service remains an
+explicit local prerequisite until an exact native Windows sidecar passes
+parser-fidelity parity; the launcher will not silently downgrade extraction.
+
 ## Release-candidate pipeline
 
 `.github/workflows/release-candidate.yml` builds a wheel and source
@@ -69,12 +74,15 @@ Before tagging a candidate:
   wheel for development and diagnostic use.
 - [x] Use an unsigned portable Windows launcher folder for the first internal
   candidate, before building a signed installer.
-- [ ] Define how the bootstrapper detects or installs Ollama, GROBID, and the
-  selected local model without sending corpus data off-device.
-- [ ] Add first-run disk-space, RAM, provider, and loopback health checks.
-- [ ] Add backup/export guidance before migrations and an uninstall policy
+- [x] Detect Ollama and GROBID locally, start an already-installed Ollama
+  service on request, and keep model downloads user-initiated and off-device
+  corpus count zero.
+- [x] Add first-run disk-space, RAM, provider, and loopback health checks.
+- [ ] Produce and fidelity-certify a native GROBID 0.9.0 Windows sidecar before
+  offering automatic parser installation.
+- [x] Add backup/export guidance before migrations and an uninstall policy
   that preserves user libraries by default.
-- [ ] Add release notes, known limitations, privacy statement, and issue
+- [x] Add release notes, known limitations, privacy statement, and issue
   reporting instructions.
 - [ ] Verify one-model, all-model, and later-model flows on clean machines.
 - [ ] Verify CPU-only and supported NVIDIA configurations.
@@ -112,3 +120,9 @@ upload user documents, prompts, evidence, reviews, logs, or database files.
    begin the bounded cohort with human relevance/usability collection.
 5. **R5 — Post-alpha hardening:** address observed defects and complete unseen
    parser validation before considering production promotion.
+
+The Windows launcher job runs
+`packaging/windows/validate_clean_install.ps1` on the fresh Actions runner
+before archiving. The gate validates the frozen executable, schema migration,
+dependency report, PDF upload, durable cancellation, restart, resume, and
+local-only state. Its machine-readable report ships beside the ZIP.

@@ -10,7 +10,71 @@ STYLE = """
 
 
 def shell(title: str, body: str) -> str:
-    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/review">Review</a><a href="/archive">Archive</a><a href="/models">Local Models</a><a href="/help">Help</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+    return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{escape(title)} · Verified Literature RAG</title><style>{STYLE}</style></head><body><nav><strong>Verified Literature RAG</strong><a href="/ask">Ask</a><a href="/upload">Upload</a><a href="/library">Library</a><a href="/review">Review</a><a href="/archive">Archive</a><a href="/setup">Setup</a><a href="/models">Local Models</a><a href="/help">Help</a><a href="/api/health">Health</a></nav><main>{body}</main></body></html>"""
+
+
+def setup_view() -> str:
+    body = r"""
+    <header class="page-intro">
+      <p class="eyebrow">First-run setup</p>
+      <h1>Prepare local dependencies</h1>
+      <p class="muted">The application, papers, prompts, indexes, and models remain on this device. Setup never uploads a paper or silently installs software.</p>
+    </header>
+
+    <section class="card privacy-banner">
+      <div class="privacy-mark">L</div>
+      <div>
+        <strong>Local services only</strong>
+        <p class="compact muted">Ollama provides local generation. GROBID provides the parser configuration used by the certified extraction pipeline.</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-heading" style="margin-top:0">
+        <div><p class="eyebrow">This device</p><h2 style="margin:.25rem 0">Readiness</h2></div>
+        <button id="refresh-dependencies" class="secondary" type="button">Recheck</button>
+      </div>
+      <div id="system-summary" class="summary-grid" aria-live="polite"></div>
+      <div id="dependency-list" class="readiness-list" aria-live="polite">
+        <div class="readiness-item"><span class="readiness-icon">·</span><span>Checking local services…</span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <p class="eyebrow">Accuracy boundary</p>
+      <h2>Why GROBID is not installed automatically</h2>
+      <p class="muted">GROBID 0.9.0 does not provide a one-click native Windows installer equivalent to Ollama. Replacing the certified service with an unvalidated parser build could change extraction quality. This alpha therefore detects an existing local service and links to the official native setup instructions without silently changing the parser.</p>
+    </section>
+
+    <section id="setup-operation" class="card status-panel" role="status" aria-live="polite" hidden>
+      <h2 id="setup-operation-title">Updating setup</h2>
+      <p id="setup-operation-message" class="muted"></p>
+    </section>
+
+    <script>
+    const dependencyList=document.querySelector('#dependency-list');
+    const systemSummary=document.querySelector('#system-summary');
+    const operation=document.querySelector('#setup-operation');
+    const operationTitle=document.querySelector('#setup-operation-title');
+    const operationMessage=document.querySelector('#setup-operation-message');
+    const refresh=document.querySelector('#refresh-dependencies');
+    function escapeHtml(value){const element=document.createElement('div');element.textContent=String(value??'');return element.innerHTML;}
+    function humanBytes(value){const bytes=Number(value||0);if(bytes>=1024**3)return `${(bytes/1024**3).toFixed(1)} GiB`;if(bytes>=1024**2)return `${(bytes/1024**2).toFixed(0)} MiB`;return `${bytes} B`;}
+    function showOperation(title,message,failure=false){operation.hidden=false;operation.className=`card status-panel ${failure?'failure':'success'}`;operationTitle.textContent=title;operationMessage.textContent=message;}
+    async function requestJson(url,options={}){const response=await fetch(url,{cache:'no-store',...options});const data=await response.json();if(!response.ok)throw new Error(typeof data.detail==='string'?data.detail:data.detail?.message||'Setup operation failed.');return data;}
+    function render(data){
+      systemSummary.innerHTML=`<div class="summary-item"><span class="muted">System memory</span><strong>${escapeHtml(humanBytes(data.system.total_system_memory_bytes))}</strong></div><div class="summary-item"><span class="muted">Free storage</span><strong>${escapeHtml(humanBytes(data.system.available_disk_bytes))}</strong></div><div class="summary-item"><span class="muted">Boundary</span><strong>${data.local_only?'Local only':'Check configuration'}</strong></div>`;
+      dependencyList.innerHTML=data.dependencies.map(item=>`<div class="readiness-item"><span class="readiness-icon ${item.reachable?'ok':'warn'}">${item.reachable?'✓':'!'}</span><span style="flex:1"><strong>${escapeHtml(item.label)}</strong><br><span class="muted">${escapeHtml(item.detail)}</span><div class="status-actions">${item.can_start?`<button type="button" data-start="${escapeHtml(item.dependency_id)}">Start installed ${escapeHtml(item.label)}</button>`:''}${!item.reachable?`<a class="button-link" target="_blank" rel="noopener noreferrer" href="${escapeHtml(item.action_url)}">${escapeHtml(item.action_label)}</a>`:''}</div></span></div>`).join('');
+      dependencyList.querySelectorAll('[data-start="ollama"]').forEach(button=>button.addEventListener('click',startOllama));
+      if(data.ready)showOperation('Local services are ready','Continue to Local Models to choose or download a reasoning profile.');
+    }
+    async function load(){refresh.disabled=true;try{render(await requestJson('/api/setup/dependencies'));}catch(error){showOperation('Setup check failed',error.message,true);}finally{refresh.disabled=false;}}
+    async function startOllama(){refresh.disabled=true;showOperation('Starting Ollama','Waiting for the installed local service.');try{render(await requestJson('/api/setup/dependencies/ollama/start',{method:'POST'}));}catch(error){showOperation('Ollama could not be started',error.message,true);}finally{refresh.disabled=false;}}
+    refresh.addEventListener('click',load);
+    load();
+    </script>
+    """
+    return shell("Setup", body)
 
 
 def models_view() -> str:

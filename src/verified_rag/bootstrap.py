@@ -1,0 +1,182 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import httpx
+
+from verified_rag.model_profiles import hardware_snapshot
+
+if TYPE_CHECKING:
+    from verified_rag.config import Settings
+
+
+OLLAMA_WINDOWS_DOWNLOAD_URL = "https://ollama.com/download/windows"
+GROBID_NATIVE_INSTALL_URL = "https://grobid.readthedocs.io/en/latest/Install-Grobid/"
+
+
+@dataclass(frozen=True)
+class DependencyStatus:
+    dependency_id: str
+    label: str
+    endpoint: str
+    reachable: bool
+    installed: bool | None
+    detail: str
+    action_label: str
+    action_url: str
+    can_start: bool
+
+
+def find_ollama_executable(
+    environment: dict[str, str] | None = None,
+) -> Path | None:
+    env = environment if environment is not None else dict(os.environ)
+    on_path = shutil.which("ollama", path=env.get("PATH"))
+    candidates = [Path(on_path)] if on_path else []
+    local_app_data = env.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(
+            Path(local_app_data) / "Programs" / "Ollama" / "ollama.exe"
+        )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+class DependencyBootstrapService:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        ollama_executable: Path | None = None,
+        process_launcher: Callable[[Path], object] | None = None,
+        wait: Callable[[float], None] = time.sleep,
+    ):
+        self.settings = settings
+        self.transport = transport
+        self.ollama_executable = ollama_executable
+        self.process_launcher = process_launcher or self._launch_ollama
+        self.wait = wait
+
+    @property
+    def ollama_base_url(self) -> str:
+        return self.settings.llm_base_url.rstrip("/").removesuffix("/v1")
+
+    def _ollama_path(self) -> Path | None:
+        return self.ollama_executable or find_ollama_executable()
+
+    def _probe_ollama(self) -> DependencyStatus:
+        executable = self._ollama_path()
+        endpoint = f"{self.ollama_base_url}/api/tags"
+        try:
+            with httpx.Client(timeout=2.0, transport=self.transport) as client:
+                response = client.get(endpoint)
+                response.raise_for_status()
+        except (httpx.HTTPError, OSError) as exc:
+            reachable = False
+            detail = f"{type(exc).__name__}: {exc}"
+        else:
+            reachable = True
+            detail = f"HTTP {response.status_code}"
+        return DependencyStatus(
+            dependency_id="ollama",
+            label="Ollama",
+            endpoint=endpoint,
+            reachable=reachable,
+            installed=executable is not None,
+            detail=detail,
+            action_label="Download Ollama for Windows",
+            action_url=OLLAMA_WINDOWS_DOWNLOAD_URL,
+            can_start=not reachable and executable is not None,
+        )
+
+    def _probe_grobid(self) -> DependencyStatus:
+        endpoint = f"{self.settings.grobid_url.rstrip('/')}/api/isalive"
+        version_endpoint = f"{self.settings.grobid_url.rstrip('/')}/api/version"
+        try:
+            with httpx.Client(timeout=2.0, transport=self.transport) as client:
+                response = client.get(endpoint)
+                response.raise_for_status()
+                version_response = client.get(version_endpoint)
+                version = (
+                    version_response.text.strip()
+                    if version_response.status_code == 200
+                    else "version unavailable"
+                )
+        except (httpx.HTTPError, OSError) as exc:
+            reachable = False
+            detail = f"{type(exc).__name__}: {exc}"
+        else:
+            reachable = True
+            detail = f"ready ({version})"
+        return DependencyStatus(
+            dependency_id="grobid",
+            label="GROBID 0.9.0 local service",
+            endpoint=endpoint,
+            reachable=reachable,
+            installed=True if reachable else None,
+            detail=detail,
+            action_label="Open native GROBID setup guide",
+            action_url=GROBID_NATIVE_INSTALL_URL,
+            can_start=False,
+        )
+
+    def status(self) -> dict[str, object]:
+        dependencies = (self._probe_ollama(), self._probe_grobid())
+        blockers = [
+            dependency.dependency_id
+            for dependency in dependencies
+            if not dependency.reachable
+        ]
+        return {
+            "format": "verified-rag-dependency-bootstrap-v1",
+            "local_only": self.settings.local_inference_only,
+            "ready": not blockers and self.settings.local_inference_only,
+            "blockers": blockers,
+            "system": hardware_snapshot(self.settings),
+            "dependencies": [asdict(item) for item in dependencies],
+            "automatic_install": False,
+            "grobid_accuracy_contract": "grobid-0.9.0-certified-local-service",
+        }
+
+    def start_ollama(self, *, wait_seconds: float = 10.0) -> dict[str, object]:
+        current = self._probe_ollama()
+        if current.reachable:
+            return self.status()
+        executable = self._ollama_path()
+        if executable is None:
+            raise FileNotFoundError(
+                "Ollama is not installed. Use the official Windows installer first."
+            )
+        self.process_launcher(executable)
+        deadline = time.monotonic() + wait_seconds
+        while time.monotonic() < deadline:
+            result = self._probe_ollama()
+            if result.reachable:
+                return self.status()
+            self.wait(min(0.25, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError(
+            "Ollama was started but its local API did not become ready in time."
+        )
+
+    @staticmethod
+    def _launch_ollama(executable: Path) -> subprocess.Popen[bytes]:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        return subprocess.Popen(
+            [os.fspath(executable), "serve"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=os.name != "nt",
+            creationflags=creationflags,
+        )

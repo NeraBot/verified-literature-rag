@@ -28,6 +28,7 @@ from verified_rag.ask import (
     AskService,
     CorpusAskRequest,
 )
+from verified_rag.bootstrap import DependencyBootstrapService
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
@@ -75,6 +76,7 @@ from verified_rag.ui import (
     pdf_page_view,
     review_archive_view,
     review_view,
+    setup_view,
     upload_view,
 )
 from verified_rag.uploads import (
@@ -153,9 +155,16 @@ def create_app(
             database, resolved_settings
         )
         app.state.local_models = LocalModelManager(resolved_settings)
+        app.state.dependency_bootstrap = DependencyBootstrapService(
+            resolved_settings
+        )
         yield
 
-    app = FastAPI(title="Verified Literature RAG", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(
+        title="Verified Literature RAG",
+        version="0.1.0a1",
+        lifespan=lifespan,
+    )
 
     @app.exception_handler(UploadError)
     async def handle_upload_error(_request: Request, exc: UploadError) -> JSONResponse:
@@ -273,6 +282,17 @@ def create_app(
     def local_models(request: Request) -> dict[str, object]:
         return request.app.state.local_models.inventory()
 
+    @app.get("/api/setup/dependencies")
+    def setup_dependencies(request: Request) -> dict[str, object]:
+        return request.app.state.dependency_bootstrap.status()
+
+    @app.post("/api/setup/dependencies/ollama/start")
+    def start_setup_ollama(request: Request) -> dict[str, object]:
+        try:
+            return request.app.state.dependency_bootstrap.start_ollama()
+        except (FileNotFoundError, TimeoutError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/local-models/{profile_id}/select")
     def select_local_model(
         request: Request, profile_id: str
@@ -312,12 +332,20 @@ def create_app(
 
     @app.get("/", include_in_schema=False)
     def root(request: Request) -> RedirectResponse:
-        destination = (
-            "/models"
-            if selected_profile_id(request.app.state.settings) == "custom"
-            else "/ask"
-        )
+        dependencies = request.app.state.dependency_bootstrap.status()
+        if not dependencies["ready"]:
+            destination = "/setup"
+        else:
+            destination = (
+                "/models"
+                if selected_profile_id(request.app.state.settings) == "custom"
+                else "/ask"
+            )
         return RedirectResponse(destination)
+
+    @app.get("/setup", response_class=HTMLResponse, include_in_schema=False)
+    def setup_page() -> str:
+        return setup_view()
 
     @app.get("/models", response_class=HTMLResponse, include_in_schema=False)
     def models_page() -> str:

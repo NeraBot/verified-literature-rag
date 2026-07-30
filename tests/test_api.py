@@ -4,6 +4,7 @@ from conftest import make_pdf
 from fastapi.testclient import TestClient
 
 from verified_rag.api import create_app
+from verified_rag.bootstrap import DependencyBootstrapService
 from verified_rag.config import Settings
 
 
@@ -27,15 +28,40 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
     assert response.json()["current_step"] == "I1_parse"
 
 
-def test_first_launch_routes_to_local_model_setup(settings: Settings) -> None:
+def test_first_launch_routes_through_dependencies_then_models(
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        DependencyBootstrapService,
+        "status",
+        lambda _self: {
+            "format": "verified-rag-dependency-bootstrap-v1",
+            "ready": False,
+            "blockers": ["ollama", "grobid"],
+        },
+    )
     with TestClient(create_app(settings)) as client:
         first_launch = client.get("/", follow_redirects=False)
+        setup_page = client.get("/setup")
         models_page = client.get("/models")
         client.app.state.local_models.select("portable-8g-system-v1")
+        monkeypatch.setattr(
+            DependencyBootstrapService,
+            "status",
+            lambda _self: {
+                "format": "verified-rag-dependency-bootstrap-v1",
+                "ready": True,
+                "blockers": [],
+            },
+        )
         configured_launch = client.get("/", follow_redirects=False)
 
     assert first_launch.status_code == 307
-    assert first_launch.headers["location"] == "/models"
+    assert first_launch.headers["location"] == "/setup"
+    assert setup_page.status_code == 200
+    assert "Prepare local dependencies" in setup_page.text
+    assert "/api/setup/dependencies" in setup_page.text
     assert models_page.status_code == 200
     assert "Choose your reasoning engine" in models_page.text
     assert "Use recommended profile" in models_page.text
