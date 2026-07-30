@@ -105,8 +105,8 @@ $second = $null
 try {
     $first = Start-Launcher -DataPath $dataDirectory
     $firstHealth = Wait-ForHealth
-    if ($firstHealth.schema_version -ne 21) {
-        throw "Expected schema 21, got $($firstHealth.schema_version)"
+    if ($firstHealth.schema_version -ne 22) {
+        throw "Expected schema 22, got $($firstHealth.schema_version)"
     }
 
     $setup = Invoke-RestMethod `

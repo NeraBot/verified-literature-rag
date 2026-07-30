@@ -119,7 +119,7 @@ Authenticode-signed. Validate the exact artifact with:
 ```
 
 Local validation installed under a unique current-user temporary directory,
-applied schema 21, exercised upload/cancel/restart/resume, and removed the
+applied schema 22, exercised upload/cancel/restart/resume, and removed the
 application through its uninstaller. Release hashes are generated anew for
 every exact candidate.
 
