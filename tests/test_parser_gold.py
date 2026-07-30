@@ -36,6 +36,11 @@ DEVELOPMENT_MANIFEST = (
     / "m3-5-development-v1.json"
 )
 
+pytestmark = pytest.mark.skipif(
+    not GOLD.is_file(),
+    reason="private human-gold artifacts are not distributed in the repository",
+)
+
 
 def test_promoted_human_gold_is_complete_and_checksum_bound() -> None:
     gold = load_parser_gold(GOLD)

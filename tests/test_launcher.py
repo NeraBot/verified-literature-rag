@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import httpx
+import pytest
 
 from verified_rag.config import Settings
 from verified_rag.db import Database
@@ -32,6 +34,10 @@ class ReadyDocker:
         )
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Windows LocalAppData resolution requires Windows path semantics",
+)
 def test_windows_launcher_uses_per_user_local_app_data() -> None:
     environment = {"LOCALAPPDATA": r"C:\Users\Researcher\AppData\Local"}
 

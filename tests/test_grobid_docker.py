@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import httpx
@@ -76,6 +77,10 @@ class FakeDocker:
         raise AssertionError(f"Unexpected Docker command: {command}")
 
 
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="Docker Desktop per-user paths use Windows path semantics",
+)
 def test_docker_executable_discovery_supports_per_user_install(
     tmp_path: Path,
 ) -> None:
