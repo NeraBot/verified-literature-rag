@@ -110,7 +110,7 @@ Build after creating the launcher:
   -Version 0.1.0-alpha.4
 ```
 
-The build requires Inno Setup 6.7.3 and verifies that the result is not
+The build requires Inno Setup 6.7.1 and verifies that the result is not
 Authenticode-signed. Validate the exact artifact with:
 
 ```powershell
