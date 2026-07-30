@@ -1,7 +1,7 @@
 # Managed GROBID Windows sidecar
 
-Status: **lifecycle and package contract implemented; native payload not yet
-fidelity-certified**
+Status: **lifecycle and package contract implemented; official 0.9.0 Windows
+candidate failed closed and is not packaged**
 
 The Windows application uses GROBID as an isolated loopback service. It does
 not embed the Java API into the Python process and does not require Docker for
@@ -100,3 +100,35 @@ Before the sidecar can be included for alpha users:
 Until these gates pass, the lifecycle implementation remains dormant unless a
 certified sidecar is explicitly supplied. No CRF-only or otherwise degraded
 parser is selected automatically.
+
+## 2026-07-30 official Windows candidate result
+
+The bounded packaging exercise used:
+
+- GROBID tag `0.9.0`, source commit
+  `b2251cb54cd7f9737b9e2e53b00d893417d83a75`;
+- Eclipse Temurin `21.0.12+8` Windows x64, archive SHA-256
+  `9ba963ee2371874a74185d18bc7bb2ab9407df7683300855ed7606e0662321d0`;
+- the official GROBID home, service, models, Wapiti library, and Windows
+  `pdfalto` payload; and
+- only the minimal audited platform guards needed to build and launch the
+  unsupported upstream Windows target.
+
+The service started locally, loaded its native Wapiti library, and returned
+the required version and revision. It could not complete the first locked
+paper. GROBID 0.9.0's bundled Windows `pdfalto` rejects service arguments used
+by the same 0.9.0 Java code, including `-noLineNumbers` and
+`-onlyGraphsCoord`, and returned `PDFALTO_CONVERSION_FAILURE`.
+
+The fail-closed report is
+[`release-validation/grobid-windows-native-parity-0.9.0.json`](release-validation/grobid-windows-native-parity-0.9.0.json).
+It records intact fixed gold and source hashes, version/revision success, zero
+completed papers, zero off-device requests, and failed canonical/application
+payload gates. No certification manifest was created and the candidate was
+not placed in the installer.
+
+This is an upstream native-runtime blocker, not a parser-quality result. The
+supported choices remain: obtain a genuinely compatible full Windows build,
+retain a separately managed full service, or make a separately reviewed
+parser architecture decision. The release process must not relabel the
+CRF-only proof as full fidelity.

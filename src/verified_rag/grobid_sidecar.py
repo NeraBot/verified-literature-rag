@@ -109,6 +109,7 @@ class GrobidSidecarStatus:
     root: str | None
     certification_id: str | None
     accuracy_contract: str
+    revision: str | None = None
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -138,6 +139,21 @@ def _sha256(path: Path) -> str:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _parse_version_response(content: str) -> tuple[str, str]:
+    text = content.strip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return text, text
+    if not isinstance(payload, dict):
+        raise SidecarError("GROBID returned an invalid version response.")
+    version = str(payload.get("version", "")).strip()
+    revision = str(payload.get("revision", "")).strip()
+    if not version or not revision:
+        raise SidecarError("GROBID did not report both version and revision.")
+    return version, revision
 
 
 def sidecar_search_roots(
@@ -272,28 +288,41 @@ class GrobidSidecarManager:
             return self._installation
         return None
 
-    def _probe(self) -> tuple[bool, str | None, str]:
+    def _probe(self) -> tuple[bool, str | None, str | None, str]:
         try:
             with httpx.Client(timeout=2.0, transport=self.transport) as client:
                 alive = client.get(f"{self.base_url}/api/isalive")
                 alive.raise_for_status()
                 version_response = client.get(f"{self.base_url}/api/version")
                 version_response.raise_for_status()
-                version = version_response.text.strip()
-        except (httpx.HTTPError, OSError) as exc:
-            return False, None, f"{type(exc).__name__}: {exc}"
+                version, revision = _parse_version_response(
+                    version_response.text
+                )
+        except (httpx.HTTPError, OSError, SidecarError) as exc:
+            return False, None, None, f"{type(exc).__name__}: {exc}"
         if version != EXPECTED_GROBID_VERSION:
             return (
                 False,
                 version,
+                revision,
                 f"Version mismatch: expected {EXPECTED_GROBID_VERSION}, found {version}",
             )
-        return True, version, f"ready ({version})"
+        if revision != EXPECTED_GROBID_REVISION:
+            return (
+                False,
+                version,
+                revision,
+                (
+                    "Revision mismatch: expected "
+                    f"{EXPECTED_GROBID_REVISION}, found {revision}"
+                ),
+            )
+        return True, version, revision, f"ready ({version}, revision {revision})"
 
     def status(self) -> GrobidSidecarStatus:
         with self._lock:
             installation = self.discover()
-            reachable, version, detail = self._probe()
+            reachable, version, revision, detail = self._probe()
             owned = self._process is not None and self._process.poll() is None
             if self._discovery_error and not reachable:
                 detail = self._discovery_error
@@ -313,6 +342,7 @@ class GrobidSidecarManager:
                     else None
                 ),
                 accuracy_contract=SIDECAR_ACCURACY_CONTRACT,
+                revision=revision,
             )
 
     def start(self, *, wait_seconds: float | None = None) -> GrobidSidecarStatus:

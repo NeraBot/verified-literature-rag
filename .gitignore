@@ -11,5 +11,7 @@ work/
 htmlcov/
 .coverage
 outputs/
+artifacts/
+dist/
 tmp/
 docs/implementation-checklist.md

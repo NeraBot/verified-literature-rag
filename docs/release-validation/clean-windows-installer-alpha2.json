@@ -1,0 +1,12 @@
+{
+  "format": "verified-rag-clean-windows-installer-validation-v1",
+  "installation_scope": "current-user",
+  "installer_sha256": "c37552959c76df66774797d66b9859e6f10ec0cff6d4595091572b776c05e7f2",
+  "launcher_validation_status": "passed",
+  "local_only": true,
+  "managed_grobid_sidecar_installed": false,
+  "schema_version": 21,
+  "silent_install": true,
+  "status": "passed",
+  "uninstall_passed": true
+}

@@ -1,6 +1,7 @@
 # Alpha package and local model installation
 
-Status: **package validated; managed Windows parser lifecycle added**
+Status: **portable package and unsigned current-user installer validated;
+managed Windows parser payload blocked**
 
 Verified Literature RAG ships as one application package. Model weights are
 separate local assets so users do not need three application downloads.
@@ -62,10 +63,12 @@ The release-candidate workflow also builds
 8. starts the durable worker and web application; and
 9. opens the local application in the default browser.
 
-This is an unsigned portable alpha launcher, not a signed installer. It does
-not bundle model weights, Ollama, GROBID, or user data. The signed
-installer, automatic dependency installation, upgrade UX, and broad clean-machine coverage
-remain later release engineering work.
+The same launcher is now also wrapped in an unsigned current-user installer.
+It creates Start Menu shortcuts and an uninstaller without requiring
+administrator rights. It does not bundle model weights, Ollama, GROBID, or
+user data. Code signing is deliberately deferred until the application is
+complete; automatic dependency installation, upgrade UX, and broad
+clean-machine coverage remain later release engineering work.
 
 The locally built candidate also passed executable-level checks for migration,
 dependency preflight, constrained PDF inspection, PDF page rendering, HTTP
@@ -81,3 +84,32 @@ contract, critical SHA-256 values, version/revision, Windows platform and a
 parser-fidelity certification ID. Until one exact native Windows artifact
 reproduces the certified parser outputs, Setup detects an existing local
 service but does not install or substitute a parser automatically.
+
+The 2026-07-30 official native Windows attempt failed before paper 1 because
+the upstream 0.9.0 Windows `pdfalto` binary does not accept arguments required
+by the 0.9.0 service. The installer therefore contains no GROBID sidecar and
+must not be described as a self-contained ingestion release.
+
+## Unsigned installer
+
+Build after creating the launcher:
+
+```powershell
+./packaging/windows/build_installer.ps1 `
+  -LauncherDirectory dist/VerifiedLiteratureRAG `
+  -OutputDirectory dist/installer `
+  -Version 0.1.0-alpha.2
+```
+
+The build requires Inno Setup 6.7.3 and verifies that the result is not
+Authenticode-signed. Validate the exact artifact with:
+
+```powershell
+./packaging/windows/validate_installer.ps1 `
+  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe
+```
+
+Local validation installed under a unique current-user temporary directory,
+applied schema 21, exercised upload/cancel/restart/resume, and removed the
+application through its uninstaller. Release hashes are generated anew for
+every exact candidate.

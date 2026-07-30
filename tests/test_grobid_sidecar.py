@@ -261,3 +261,24 @@ def test_external_grobid_version_must_match_exactly(tmp_path: Path) -> None:
     assert status.reachable is False
     assert status.version == "0.9.0-SNAPSHOT"
     assert "Version mismatch" in status.detail
+
+
+def test_official_json_version_response_is_accepted(tmp_path: Path) -> None:
+    settings = Settings(_env_file=None, data_dir=tmp_path / "data")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/version":
+            return httpx.Response(
+                200,
+                json={"version": "0.9.0", "revision": "0.9.0"},
+            )
+        return httpx.Response(200, text="true")
+
+    status = GrobidSidecarManager(
+        settings,
+        transport=httpx.MockTransport(handler),
+    ).status()
+
+    assert status.reachable is True
+    assert status.version == "0.9.0"
+    assert status.revision == "0.9.0"

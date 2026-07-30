@@ -99,12 +99,31 @@ jobs:
         shell: pwsh
         run: ./packaging/windows/build_launcher.ps1
 
+      - name: Install pinned installer compiler
+        shell: pwsh
+        run: choco install innosetup --version=6.7.3 -y --no-progress
+
+      - name: Build unsigned alpha installer
+        shell: pwsh
+        run: |
+          ./packaging/windows/build_installer.ps1 `
+            -LauncherDirectory dist/VerifiedLiteratureRAG `
+            -OutputDirectory dist/installer `
+            -Version 0.1.0-alpha.2
+
       - name: Validate clean Windows package
         shell: pwsh
         run: |
           ./packaging/windows/validate_clean_install.ps1 `
             -LauncherDirectory dist/VerifiedLiteratureRAG `
             -OutputReport artifacts/clean-windows-validation.json
+
+      - name: Validate clean Windows installer
+        shell: pwsh
+        run: |
+          ./packaging/windows/validate_installer.ps1 `
+            -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe `
+            -OutputReport artifacts/clean-windows-installer-validation.json
 
       - name: Archive launcher and record checksum
         shell: pwsh
@@ -133,6 +152,17 @@ jobs:
           }
           "$hash  VerifiedLiteratureRAG-win-x64.zip" |
             Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
+          Copy-Item `
+            -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe `
+            -Destination artifacts
+          Copy-Item `
+            -LiteralPath dist/installer/installer-manifest.json `
+            -Destination artifacts
+          $installerHash = (
+            Get-FileHash `
+              -Algorithm SHA256 `
+              -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.2-win-x64-unsigned.exe
+          ).Hash.ToLowerInvariant()
           @{
             format = "verified-literature-rag-windows-release-v1"
             version = "0.1.0a2"
@@ -143,6 +173,8 @@ jobs:
             alpha_certification_id = "er-28321de4-98ef-4e28-958f-859f0cd81e6b"
             alpha_report_sha256 = "5edef059d71a2b8e5370b333f6f268826c20baf3f3ff186ef1872ec91312a892"
             archive_sha256 = $hash
+            installer_sha256 = $installerHash
+            installer_signed = $false
             managed_grobid_sidecar_present = $sidecarPresent
             managed_grobid_sidecar_certification_id = (
               $sidecarCertificationId

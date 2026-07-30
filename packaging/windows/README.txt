@@ -1,7 +1,8 @@
 Verified Literature RAG - Windows x64 alpha
 ============================================
 
-This is an unsigned, local-first alpha build.
+This is an unsigned, local-first alpha build. It may be delivered as either
+the portable folder or a current-user installer.
 
 Start
 -----
@@ -37,9 +38,12 @@ present. A package without one reports GROBID as a separate local dependency.
 Alpha limitations
 -----------------
 - Windows may warn because the executable is not yet code-signed.
-- This portable build does not install or update dependencies automatically.
+- This alpha does not install or update Ollama, models, or GROBID
+  automatically.
 - A bundled GROBID sidecar is accepted only after exact-artifact parser
   fidelity validation. Missing or modified sidecars fail closed.
+- The official 0.9.0 native Windows proof failed its packaging gate before
+  paper 1, so the current installer has no managed GROBID payload.
 - Keep backups of important libraries before upgrading between alpha builds.
 - Human relevance and usability evaluation are part of the alpha program.
 

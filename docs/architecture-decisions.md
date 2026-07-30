@@ -987,3 +987,26 @@ application, JVM, native `pdfalto`, model resources, and optional
 Python/TensorFlow/JEP stack into one failure domain without improving parser
 fidelity. The sidecar pattern gives users a native one-application experience
 while retaining the exact interface already evaluated by the parser program.
+
+## ADR-044 — The unsigned installer must disclose, not bypass, parser gates
+
+**Decision:** The first Windows installer uses a current-user Inno Setup
+package and remains intentionally unsigned until the application is complete.
+It may package only a GROBID sidecar that passes the exact full-accuracy
+manifest and fixed five-paper parity gates. A missing or failed sidecar remains
+visible as a setup dependency; the installer does not relabel, downgrade, or
+silently replace it.
+
+The official GROBID 0.9.0 native Windows proof was built with a private pinned
+Java 21 runtime and reached healthy loopback startup, but its bundled Windows
+`pdfalto` could not execute the arguments required by the 0.9.0 service. The
+candidate completed zero fixed papers and was excluded. Installer validation
+therefore covers installation, migrations, application startup, upload
+queueing, restart/resume, local-only state, and uninstall—not self-contained
+GROBID ingestion.
+
+**Why:** Distribution convenience is subordinate to the project's evidence
+and extraction contract. Shipping a known-incompatible parser would make the
+installer appear more complete while making the research workflow less
+trustworthy. An explicit dependency blocker is auditable and recoverable; an
+undeclared parser substitution is not.

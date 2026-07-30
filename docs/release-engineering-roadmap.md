@@ -1,6 +1,7 @@
 # Release engineering roadmap
 
-Status: **local alpha certified; managed sidecar implemented, payload pending**
+Status: **unsigned installer validated; official native parser payload failed
+closed and remains a release blocker**
 
 This milestone turns the certified local-first application into a reproducible,
 installable, and supportable alpha release. It does not weaken the evidence
@@ -25,10 +26,10 @@ Checksum-disjoint parser validation remains a production-promotion dependency.
 
 ## Alpha delivery decision
 
-The first supported end-user artifact is a Windows x64 portable application
-folder containing `VerifiedLiteratureRAG.exe`. This provides a double-clickable
-alpha launcher without pretending that the application is already a signed,
-fully managed installer.
+The Windows x64 portable folder and a current-user unsigned installer are both
+buildable. The installer supplies shortcuts and uninstall behavior without
+administrator rights. It is an alpha candidate, not a fully self-contained
+ingestion release, because the certified GROBID payload gate remains open.
 
 The launcher:
 
@@ -44,8 +45,8 @@ Ollama and model weights remain separate local dependencies. GROBID may remain
 an existing compatible loopback service or be supplied as a private managed
 sidecar after fidelity certification. Missing dependencies are reported
 clearly while the application and diagnostics remain available. Automatic
-dependency acquisition and code signing belong to the subsequent installer
-milestone.
+dependency acquisition remains subsequent work. Code signing is explicitly
+deferred until the application is complete.
 
 Docker is not an end-user alpha deployment path. Ollama uses its supported
 native Windows installation. The current certified GROBID service remains an
@@ -57,8 +58,10 @@ parser-fidelity parity; the launcher will not silently downgrade extraction.
 `.github/workflows/release-candidate.yml` builds a wheel and source
 distribution on manual dispatch or a `v*` tag, writes SHA-256 checksums, uploads
 the complete artifact set, clean-installs the wheel on Linux and Windows, and
-builds a zipped Windows x64 launcher folder with its own SHA-256 file. It
-intentionally does not publish to PyPI or create a GitHub Release.
+builds a zipped Windows x64 launcher plus an unsigned Inno Setup installer.
+The workflow validates install, launch, migration, upload queueing, restart,
+resume, and uninstall. It intentionally does not publish to PyPI or create a
+GitHub Release.
 
 Before tagging a candidate:
 
@@ -76,6 +79,8 @@ Before tagging a candidate:
   wheel for development and diagnostic use.
 - [x] Use an unsigned portable Windows launcher folder for the first internal
   candidate, before building a signed installer.
+- [x] Build and validate an unsigned current-user Windows installer; defer
+  signing until the application is complete.
 - [x] Detect Ollama and GROBID locally, start an already-installed Ollama
   service on request, and keep model downloads user-initiated and off-device
   corpus count zero.
@@ -131,3 +136,6 @@ The Windows launcher job runs
 before archiving. The gate validates the frozen executable, schema migration,
 dependency report, PDF upload, durable cancellation, restart, resume, and
 local-only state. Its machine-readable report ships beside the ZIP.
+The same job uses pinned Inno Setup 6.7.3 and
+`packaging/windows/validate_installer.ps1`; the generated executable remains
+explicitly unsigned.

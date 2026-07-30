@@ -236,15 +236,21 @@ keeps installed, active, compatible, and certified states distinct. After a
 profile is selected, `/` opens the normal Ask view; model management remains
 available from the **Local Models** navigation item.
 For local alpha use, `verified-rag launch` starts the application and durable
-worker together and opens the browser. Release-candidate builds also provide a
-Windows x64 portable folder with `VerifiedLiteratureRAG.exe`; Ollama, GROBID,
-and the selected model remain explicit local dependencies.
+worker together and opens the browser. Release-candidate builds provide a
+Windows x64 portable folder and an unsigned current-user installer containing
+`VerifiedLiteratureRAG.exe`; Ollama, GROBID, and the selected model remain
+explicit local dependencies. Code signing is deferred until the application
+is complete.
 The first-run `/setup` view checks RAM, free storage, loopback-only Ollama, and
 the certified local GROBID service. It can start an already-installed Ollama
 service and a fidelity-certified private GROBID sidecar. The sidecar remains a
 separate supervised loopback process with pinned critical checksums, version
 and certification metadata; an external compatible loopback service remains
-supported. GROBID is never replaced with an unvalidated parser build.
+supported. GROBID is never replaced with an unvalidated parser build. The
+official GROBID 0.9.0 native Windows proof failed closed because its bundled
+Windows `pdfalto` is incompatible with the service's required arguments. No
+sidecar is bundled until an exact full-fidelity artifact passes the fixed
+five-paper packaging gate.
 `verified-rag alpha-init` applies current migrations, while
 `verified-rag alpha-readiness` checks provider configuration, active papers,
 accepted evidence, fail-closed parser-review links, the fresh corpus index,

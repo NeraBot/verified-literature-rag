@@ -7,7 +7,15 @@ param(
 
 $ErrorActionPreference = "Stop"
 $workspace = Resolve-Path (Join-Path $PSScriptRoot "..\..")
-$launcherRoot = (Resolve-Path (Join-Path $workspace $LauncherDirectory)).Path
+$launcherCandidate = if (
+    [System.IO.Path]::IsPathRooted($LauncherDirectory)
+) {
+    $LauncherDirectory
+}
+else {
+    Join-Path $workspace $LauncherDirectory
+}
+$launcherRoot = (Resolve-Path -LiteralPath $launcherCandidate).Path
 $executable = Join-Path $launcherRoot "VerifiedLiteratureRAG.exe"
 if (-not (Test-Path -LiteralPath $executable)) {
     throw "Clean validation could not find $executable"
@@ -175,7 +183,12 @@ try {
         resume_status = $resumed.status
         local_only = [bool]$setup.local_only
     }
-    $reportPath = Join-Path $workspace $OutputReport
+    $reportPath = if ([System.IO.Path]::IsPathRooted($OutputReport)) {
+        [System.IO.Path]::GetFullPath($OutputReport)
+    }
+    else {
+        [System.IO.Path]::GetFullPath((Join-Path $workspace $OutputReport))
+    }
     New-Item -ItemType Directory -Path (Split-Path $reportPath) -Force |
         Out-Null
     $report |

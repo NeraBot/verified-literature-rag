@@ -1,0 +1,50 @@
+{
+  "benchmark": {
+    "attempted_paper_count": 1,
+    "benchmark_id": "m3-5-five-paper-development-v1",
+    "completed_paper_count": 0,
+    "expected_paper_count": 5,
+    "gold_integrity_passed": true,
+    "gold_sha256": "f683226171151d769d659ccc67ba697b1258c2d2d4745e87aaedd89832f72d1d",
+    "split": "development"
+  },
+  "candidate": {
+    "revision": "0.9.0",
+    "revision_passed": true,
+    "url": "http://127.0.0.1:8072",
+    "version": "0.9.0",
+    "version_passed": true
+  },
+  "format": "verified-rag-grobid-packaging-parity-v1",
+  "gates": {
+    "application_payload_exact": false,
+    "canonical_tei_exact": false,
+    "off_device_requests": 0,
+    "source_integrity": true
+  },
+  "papers": [
+    {
+      "application_payload_equal": false,
+      "baseline_tei_sha256": "93b88a38647d75308a7349ff199e39852ffad239fd31f0a0bce4e264c4288d05",
+      "candidate_tei_sha256": null,
+      "canonical_tei_equal": false,
+      "paper_id": "bert",
+      "raw_tei_equal": false,
+      "request_failure": {
+        "http_status": 500,
+        "message": "Server error '500 Server Error' for url 'http://127.0.0.1:8072/api/processFulltextDocument'",
+        "response_excerpt": "[PDFALTO_CONVERSION_FAILURE] PDF to XML conversion failed",
+        "type": "HTTPStatusError"
+      },
+      "request_seconds": 0.06154,
+      "source_file": "01-table-heavy-bert.pdf",
+      "source_integrity_passed": true,
+      "source_sha256": "987545ffb087f1ece898142c403a516baeabeb70ce19089397fac6f7db12c3d4"
+    }
+  ],
+  "parity_validation_id": "grobid-parity-857f48bfccb78085",
+  "scope": "packaging parity against existing human-gold-v2 development baseline; not unseen promotion validation",
+  "status": "failed",
+  "validation_sha256": "857f48bfccb780853a91965ce1e684a730ad1f1bff668bbafbefdda18d56cf86",
+  "wall_seconds": 0.376466
+}
