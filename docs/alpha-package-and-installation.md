@@ -72,6 +72,14 @@ interactive installer offers to open Docker's official installation page.
 The user accepts Docker's license and completes that installer explicitly.
 Code signing is deliberately deferred until the application is complete.
 
+Upgrades, reinstalls, and uninstall preserve the per-user library by default.
+This prevents an application update from silently deleting research. To start
+with an empty library, open **Library → Reset library**, type
+`RESET LIBRARY`, close the application completely, and reopen it. The restart
+removes papers, PDFs, parses, evidence, reviews, query history, staged work,
+and indexes before the database opens. Downloaded models, local logs, and
+explicit exports remain.
+
 The locally built candidate also passed executable-level checks for migration,
 dependency preflight, constrained PDF inspection, PDF page rendering, HTTP
 startup, upload of the real 15-page Adam paper, durable `I1_parse` queue

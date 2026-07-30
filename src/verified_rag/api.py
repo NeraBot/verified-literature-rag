@@ -38,6 +38,7 @@ from verified_rag.grobid_docker import GrobidDockerManager
 from verified_rag.grobid_sidecar import SidecarError
 from verified_rag.health_corpus import HealthCorpusManager
 from verified_rag.ids import new_id
+from verified_rag.library_reset import LibraryResetError, LibraryResetService
 from verified_rag.lookup import LookupService, PaperNotFound
 from verified_rag.model_profiles import LocalModelManager, selected_profile_id
 from verified_rag.parser_first import (
@@ -162,6 +163,7 @@ def create_app(
             database, resolved_settings
         )
         app.state.local_models = LocalModelManager(resolved_settings)
+        app.state.library_reset = LibraryResetService(resolved_settings)
         app.state.dependency_bootstrap = DependencyBootstrapService(
             resolved_settings,
             grobid_sidecar=resolved_grobid_sidecar,
@@ -418,7 +420,20 @@ def create_app(
             rows = connection.execute(
                 "SELECT paper_id, title, doi, status FROM papers ORDER BY created_at DESC"
             ).fetchall()
-        return library_view([dict(row) for row in rows])
+        return library_view(
+            [dict(row) for row in rows],
+            reset_scheduled=request.app.state.library_reset.scheduled(),
+        )
+
+    @app.post("/api/library/reset", status_code=202)
+    def reset_library(
+        request: Request,
+        confirmation: str = Form(...),
+    ) -> dict[str, object]:
+        try:
+            return request.app.state.library_reset.schedule(confirmation)
+        except LibraryResetError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/review", response_class=HTMLResponse, include_in_schema=False)
     def review_page(request: Request) -> str:

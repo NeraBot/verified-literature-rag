@@ -130,6 +130,32 @@ def test_retrieval_preview_requires_an_active_corpus_index(settings: Settings) -
     assert "Build the Phase 2 corpus index" in response.json()["detail"]["message"]
 
 
+def test_library_reset_requires_exact_confirmation_and_is_scheduled(
+    settings: Settings,
+) -> None:
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/library")
+        rejected = client.post(
+            "/api/library/reset",
+            data={"confirmation": "reset"},
+        )
+        accepted = client.post(
+            "/api/library/reset",
+            data={"confirmation": "RESET LIBRARY"},
+        )
+        scheduled_page = client.get("/library")
+
+    assert page.status_code == 200
+    assert "Reset library" in page.text
+    assert rejected.status_code == 400
+    assert "RESET LIBRARY" in rejected.json()["detail"]
+    assert accepted.status_code == 202
+    assert accepted.json()["status"] == "scheduled"
+    assert accepted.json()["restart_required"] is True
+    assert scheduled_page.status_code == 200
+    assert "Library reset scheduled" in scheduled_page.text
+
+
 def test_upload_endpoint_returns_existing_identity_for_exact_duplicate(
     settings: Settings,
 ) -> None:

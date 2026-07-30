@@ -1078,3 +1078,23 @@ method answer for unrelated prompts. Requiring the indexed route, separating
 paper identity from evidence relevance, and making every fallback explicit
 restores the intended high-trust retrieval contract without reintroducing
 semantic re-extraction or scientific inference.
+
+## ADR-047 — Installation preserves data; library reset is explicit
+
+**Decision:** Application upgrades, reinstalls, and uninstalls preserve the
+per-user research library by default. The installer must not silently erase
+papers merely because application binaries changed.
+
+The Library page provides a separately confirmed danger-zone reset. The user
+must type `RESET LIBRARY`. Reset is scheduled rather than executed inside the
+running server; on the next launch, before SQLite or the worker opens library
+state, the launcher removes the library database and its WAL files, registered
+PDFs, page renders, staged work, and all indexes. Downloaded-model selection,
+logs, and explicit exports remain. A completion receipt is written to the
+local logs directory. An invalid or unsupported reset marker fails closed.
+
+**Why:** Preserving data is the correct upgrade default, but alpha.3 exposed
+that this could make a newly installed build appear to ship with an old paper.
+A restart-bound reset avoids deleting an open database or racing an ingestion
+worker, while exact typed confirmation prevents an ordinary navigation mistake
+from destroying a research library.

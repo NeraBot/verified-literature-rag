@@ -732,7 +732,11 @@ def review_archive_view(archive_items: list[dict[str, object]]) -> str:
     return shell("Archive", body)
 
 
-def library_view(papers: list[dict[str, object]]) -> str:
+def library_view(
+    papers: list[dict[str, object]],
+    *,
+    reset_scheduled: bool = False,
+) -> str:
     cards = (
         "".join(
             f"<article class='card'><span class='badge {('ok' if p['status'] == 'active' else 'warn')}'>{escape(str(p['status']))}</span><h2><a class='paper-link' href='/library/{escape(str(p['paper_id']))}'>{escape(str(p['title']))}</a></h2><p class='muted'>{escape(str(p.get('doi') or 'No DOI'))}</p><small>{escape(str(p['paper_id']))}</small></article>"
@@ -740,14 +744,39 @@ def library_view(papers: list[dict[str, object]]) -> str:
         )
         or "<p class='muted'>No papers registered.</p>"
     )
+    reset_status = (
+        "<section class='card status-panel success'><h2>Library reset scheduled</h2>"
+        "<p>Close Verified Literature RAG completely and reopen it. The new "
+        "library will be empty; downloaded models, logs, and explicit exports "
+        "will remain.</p></section>"
+        if reset_scheduled
+        else ""
+    )
     body = f"""
-    <h1>Library</h1><div class='grid'>{cards}</div>
+    <h1>Library</h1>{reset_status}<div class='grid'>{cards}</div>
+    <section class="card status-panel failure">
+      <p class="eyebrow">Danger zone</p>
+      <h2>Reset library</h2>
+      <p>This permanently removes all registered papers, PDFs, parses, evidence,
+      reviews, query history, staged work, and search indexes on the next
+      application launch. Downloaded models, logs, and explicit exports are
+      preserved.</p>
+      <form id="library-reset-form">
+        <label>Type <strong>RESET LIBRARY</strong> to confirm
+          <input name="confirmation" autocomplete="off" required>
+        </label>
+        <button class="danger-button" type="submit">Schedule library reset</button>
+      </form>
+      <p id="library-reset-result" class="muted" role="status" aria-live="polite"></p>
+    </section>
     <script>
     const libraryScrollKey='library-scroll-position';
     if('scrollRestoration' in history)history.scrollRestoration='manual';
     function restoreLibraryScroll(){{const saved=sessionStorage.getItem(libraryScrollKey);if(saved!==null)requestAnimationFrame(()=>window.scrollTo(0,Number(saved)));}}
     document.querySelectorAll('.paper-link').forEach(link=>link.addEventListener('click',()=>sessionStorage.setItem(libraryScrollKey,String(window.scrollY))));
     window.addEventListener('pageshow',restoreLibraryScroll);restoreLibraryScroll();
+    const resetForm=document.querySelector('#library-reset-form'),resetResult=document.querySelector('#library-reset-result');
+    resetForm.addEventListener('submit',async event=>{{event.preventDefault();const button=resetForm.querySelector('button'),data=new FormData(resetForm);button.disabled=true;resetResult.className='muted';resetResult.textContent='Scheduling reset…';try{{const response=await fetch('/api/library/reset',{{method:'POST',body:data}}),payload=await response.json();if(!response.ok)throw new Error(payload.detail||'Library reset could not be scheduled.');resetResult.className='ok';resetResult.textContent='Reset scheduled. Close the application completely, then reopen it to create an empty library.';}}catch(error){{resetResult.className='error';resetResult.textContent=error.message;button.disabled=false;}}}});
     </script>
     """
     return shell("Library", body)

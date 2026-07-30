@@ -21,6 +21,7 @@ from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
 from verified_rag.grobid_docker import DockerDesktopManager, GrobidDockerManager
 from verified_rag.grobid_sidecar import SidecarError
+from verified_rag.library_reset import apply_pending_library_reset
 
 APP_DIRECTORY_NAME = "VerifiedLiteratureRAG"
 ALPHA_READINESS_FORMAT = "verified-rag-alpha-readiness-v4"
@@ -246,6 +247,12 @@ def run_local_alpha(
         raise ValueError("port must be between 1 and 65535")
 
     resolved_data_dir = configure_alpha_environment(data_dir=data_dir)
+    applied_reset = apply_pending_library_reset(resolved_data_dir)
+    if applied_reset is not None:
+        print(
+            "The scheduled library reset completed. Downloaded models, logs, "
+            "and explicit exports were preserved."
+        )
     settings = Settings()
     database = Database(settings)
     database.initialize()
