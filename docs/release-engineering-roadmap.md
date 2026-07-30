@@ -10,12 +10,15 @@ validation.
 
 ## Current release baseline
 
-- package version: `0.1.0a3`;
+- package version: `0.1.0a4`;
 - Python requirement: 3.12 or newer;
 - exact v2 alpha certification:
   `er-28321de4-98ef-4e28-958f-859f0cd81e6b`;
 - live `alpha-readiness-v4`: `ready`;
-- all ten fresh isolated upload-to-query trials passed;
+- all ten fresh isolated upload-to-query pipelines completed with local-only
+  processing; the Alpha 4 final prompt suite passed 9/10 automated quality
+  gates, with the known plural results/advantages abstention disclosed in the
+  release notes;
 - exact 8/16/32 GiB local model artifacts installed and certified;
 - one wheel already passed an isolated installation, migration, first-launch,
   ingestion, query, restart, and recovery canary; and

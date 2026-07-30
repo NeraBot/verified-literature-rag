@@ -353,8 +353,10 @@ class GrobidDockerManager:
                 False,
                 version,
                 revision,
-                "Revision mismatch: expected "
-                f"{EXPECTED_GROBID_REVISION}, found {revision}",
+                (
+                    "Revision mismatch: expected "
+                    f"{EXPECTED_GROBID_REVISION}, found {revision}"
+                ),
             )
         return True, version, revision, f"ready ({version}, revision {revision})"
 
@@ -544,4 +546,3 @@ class GrobidDockerManager:
         del timeout_seconds
         # Keep the local parser warm across app restarts. The Setup page and
         # Docker Desktop remain the explicit lifecycle boundary for the alpha.
-        return

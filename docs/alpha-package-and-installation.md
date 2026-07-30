@@ -107,7 +107,7 @@ Build after creating the launcher:
 ./packaging/windows/build_installer.ps1 `
   -LauncherDirectory dist/VerifiedLiteratureRAG `
   -OutputDirectory dist/installer `
-  -Version 0.1.0-alpha.3
+  -Version 0.1.0-alpha.4
 ```
 
 The build requires Inno Setup 6.7.3 and verifies that the result is not
@@ -115,7 +115,7 @@ Authenticode-signed. Validate the exact artifact with:
 
 ```powershell
 ./packaging/windows/validate_installer.ps1 `
-  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe
+  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe
 ```
 
 Local validation installed under a unique current-user temporary directory,

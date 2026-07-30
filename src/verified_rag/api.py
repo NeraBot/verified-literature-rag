@@ -41,12 +41,12 @@ from verified_rag.ids import new_id
 from verified_rag.library_reset import LibraryResetError, LibraryResetService
 from verified_rag.lookup import LookupService, PaperNotFound
 from verified_rag.model_profiles import LocalModelManager, selected_profile_id
+from verified_rag.paper_removal import PaperRemovalError, PaperRemovalService
 from verified_rag.parser_first import (
     ParserGroundedRecoveryError,
     ParserGroundedRecoveryService,
 )
 from verified_rag.parser_review import ParserReviewError, ParserReviewService
-from verified_rag.paper_removal import PaperRemovalError, PaperRemovalService
 from verified_rag.pdf_rendering import (
     PdfRenderError,
     render_pdf_page_isolated,
@@ -196,7 +196,7 @@ def create_app(
 
     app = FastAPI(
         title="Verified Literature RAG",
-        version="0.1.0a3",
+        version="0.1.0a4",
         lifespan=lifespan,
     )
 

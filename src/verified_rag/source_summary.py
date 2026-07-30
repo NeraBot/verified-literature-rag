@@ -652,11 +652,9 @@ class EvidenceSummaryService:
                     query_weight / (60 + ranks_by_paper[paper_id]),
                 )
                 selected_channels.setdefault(evidence_id, []).append(
-                    (
-                        "intent_guard"
-                        if query_id == "original"
-                        else f"{query_id}::intent_guard"
-                    )
+                    "intent_guard"
+                    if query_id == "original"
+                    else f"{query_id}::intent_guard"
                 )
             for paper_id, evidence_ids in query_ids_by_paper.items():
                 if evidence_ids:
