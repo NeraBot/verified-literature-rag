@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
+
+import httpx
 
 from verified_rag.activation import I6ActivationHandler
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.evidence_objects import I3EvidenceFidelityHandler
 from verified_rag.extraction import I2ExtractHandler, OpenAICompatibleExtractionProvider
+from verified_rag.grobid_docker import GrobidDockerManager
 from verified_rag.parser_first import I2ParserFirstHandler
 from verified_rag.parsing import I1ParseHandler
+from verified_rag.providers import ProviderPolicyError, unload_native_ollama_model
 from verified_rag.retrieval import (
     CorpusIndexBuilder,
     OpenAICompatibleEmbeddingProvider,
@@ -18,6 +23,39 @@ from verified_rag.verification import (
     OpenAICompatibleVerificationProvider,
 )
 from verified_rag.worker import PipelineWorker, WorkerRepository
+
+
+class ResourceAwareGrobidRuntime:
+    """Serialize heavy local models so parser and generation RAM do not overlap."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        sidecar: GrobidDockerManager | None = None,
+        unload: Callable[[Settings], bool] = unload_native_ollama_model,
+    ):
+        self.settings = settings
+        self.sidecar = sidecar or GrobidDockerManager(settings)
+        self.unload = unload
+
+    def start(self) -> object:
+        try:
+            self.unload(self.settings)
+        except (httpx.HTTPError, OSError, ProviderPolicyError):
+            # Ollama can be absent during parser-only setup. GROBID readiness
+            # remains independently enforced by the sidecar manager.
+            pass
+        return self.sidecar.start()
+
+    def invalidate(self) -> None:
+        self.sidecar.invalidate()
+
+    def failure_context(self) -> str | None:
+        return self.sidecar.failure_context()
+
+    def stop(self, *, timeout_seconds: float = 10.0) -> None:
+        self.sidecar.stop(timeout_seconds=timeout_seconds)
 
 
 class AlphaRuntimeWorker:
@@ -71,11 +109,16 @@ class AlphaRuntimeWorker:
 def build_worker(database: Database, settings: Settings, owner: str) -> AlphaRuntimeWorker:
     extraction = OpenAICompatibleExtractionProvider(settings)
     verification = OpenAICompatibleVerificationProvider(settings)
+    grobid_runtime = ResourceAwareGrobidRuntime(settings)
     pipeline = PipelineWorker(
         WorkerRepository(database, settings),
         owner=owner,
         handlers={
-            "I1_parse": I1ParseHandler(database, settings),
+            "I1_parse": I1ParseHandler(
+                database,
+                settings,
+                runtime=grobid_runtime,
+            ),
             "I2_extract": I2ParserFirstHandler(
                 database,
                 settings,

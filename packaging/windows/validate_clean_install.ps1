@@ -2,7 +2,12 @@ param(
     [string]$LauncherDirectory = "dist\VerifiedLiteratureRAG",
     [string]$OutputReport = "artifacts\clean-windows-validation.json",
     [int]$Port = 8765,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [switch]$RequireGrobidParse,
+    [switch]$RequireColdGrobid,
+    [string]$IngestionPdf,
+    [int]$GrobidSetupTimeoutSeconds = 2400,
+    [int]$ParseTimeoutSeconds = 900
 )
 
 $ErrorActionPreference = "Stop"
@@ -19,6 +24,16 @@ $launcherRoot = (Resolve-Path -LiteralPath $launcherCandidate).Path
 $executable = Join-Path $launcherRoot "VerifiedLiteratureRAG.exe"
 if (-not (Test-Path -LiteralPath $executable)) {
     throw "Clean validation could not find $executable"
+}
+if ($RequireColdGrobid -and -not $RequireGrobidParse) {
+    throw "-RequireColdGrobid requires -RequireGrobidParse."
+}
+if ($RequireGrobidParse -and [string]::IsNullOrWhiteSpace($IngestionPdf)) {
+    throw "-RequireGrobidParse requires -IngestionPdf with a real test paper."
+}
+$ingestionPdfPath = $null
+if ($RequireGrobidParse) {
+    $ingestionPdfPath = (Resolve-Path -LiteralPath $IngestionPdf).Path
 }
 
 $validationRoot = Join-Path $env:TEMP (
@@ -64,13 +79,18 @@ function Start-Launcher {
     $startInfo = New-Object System.Diagnostics.ProcessStartInfo
     $startInfo.FileName = $executable
     $startInfo.Arguments = (
-        "--no-browser --port $Port --poll-seconds 60 --data-dir " +
+        "--no-browser --port $Port --poll-seconds " +
+        $(if ($RequireGrobidParse) { "1" } else { "60" }) +
+        " --data-dir " +
         '"' + $DataPath + '"'
     )
     $startInfo.UseShellExecute = $false
     $startInfo.CreateNoWindow = $true
-    $startInfo.RedirectStandardOutput = $true
-    $startInfo.RedirectStandardError = $true
+    # Do not redirect output unless it is actively drained. A real hybrid
+    # parse can fill the anonymous pipe buffer and block the frozen server,
+    # making a completed I1-I6 run appear unresponsive to the validator.
+    $startInfo.RedirectStandardOutput = $false
+    $startInfo.RedirectStandardError = $false
     return [System.Diagnostics.Process]::Start($startInfo)
 }
 
@@ -102,6 +122,12 @@ function Stop-Launcher {
 
 $first = $null
 $second = $null
+$grobidParseRun = $null
+$grobidParsePassed = $false
+$grobidParseTerminalStatus = "not_run"
+$grobidSetupPollFailureCount = 0
+$grobidParsePollFailureCount = 0
+$grobidLastPollError = $null
 try {
     $first = Start-Launcher -DataPath $dataDirectory
     $firstHealth = Wait-ForHealth
@@ -178,9 +204,156 @@ try {
         -TimeoutSec 5 |
         Out-Null
 
+    if ($RequireGrobidParse) {
+        if ($RequireColdGrobid -and [bool]$grobidDependency.installed) {
+            throw (
+                "Cold GROBID validation requires a machine without the pinned " +
+                "image already installed."
+            )
+        }
+        Invoke-RestMethod `
+            -Method Post `
+            -Uri "http://127.0.0.1:$Port/api/setup/dependencies/grobid/start" `
+            -TimeoutSec 30 |
+            Out-Null
+        $setupDeadline = (Get-Date).AddSeconds(
+            $GrobidSetupTimeoutSeconds
+        )
+        $setupStatus = $null
+        $startedGrobid = $null
+        while ((Get-Date) -lt $setupDeadline) {
+            try {
+                $setupStatus = Invoke-RestMethod `
+                    -Uri "http://127.0.0.1:$Port/api/setup/dependencies" `
+                    -TimeoutSec 10
+                $grobidLastPollError = $null
+            }
+            catch {
+                $grobidSetupPollFailureCount += 1
+                $grobidLastPollError = $_.Exception.Message
+                Start-Sleep -Seconds 2
+                continue
+            }
+            $setupOperation = $setupStatus.operations.grobid
+            $startedGrobid = $setupStatus.dependencies |
+                Where-Object { $_.dependency_id -eq "grobid" } |
+                Select-Object -First 1
+            if ($setupOperation.state -eq "failed") {
+                throw (
+                    "Pinned GROBID setup failed during " +
+                    "$($setupOperation.phase_label): " +
+                    "$($setupOperation.phase_detail)"
+                )
+            }
+            if (
+                $setupOperation.state -eq "ready" -and
+                $null -ne $startedGrobid -and
+                [bool]$startedGrobid.reachable -and
+                [bool]$startedGrobid.managed
+            ) {
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        if (
+            $null -eq $setupStatus -or
+            $setupStatus.operations.grobid.state -ne "ready" -or
+            $null -eq $startedGrobid -or
+            -not [bool]$startedGrobid.reachable -or
+            -not [bool]$startedGrobid.managed
+        ) {
+            throw (
+                "Pinned GROBID did not pass managed full-text readiness " +
+                "inside the $GrobidSetupTimeoutSeconds-second limit. " +
+                "Last phase: $($setupStatus.operations.grobid.phase_label)."
+            )
+        }
+
+        $parseUploadJson = & curl.exe `
+            --silent `
+            --show-error `
+            --fail-with-body `
+            -X POST `
+            -F "file=@$ingestionPdfPath;type=application/pdf" `
+            -F "title=Cold GROBID first-parse validation" `
+            "http://127.0.0.1:$Port/api/uploads"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Cold GROBID validation upload failed: $parseUploadJson"
+        }
+        $parseUpload = $parseUploadJson | ConvertFrom-Json
+        $grobidParseRun = $parseUpload.run_id
+        $parseDeadline = (Get-Date).AddSeconds($ParseTimeoutSeconds)
+        while ((Get-Date) -lt $parseDeadline) {
+            try {
+                $parseDetail = Invoke-RestMethod `
+                    -Uri "http://127.0.0.1:$Port/api/runs/$grobidParseRun" `
+                    -TimeoutSec 10
+                $grobidLastPollError = $null
+            }
+            catch {
+                $grobidParsePollFailureCount += 1
+                $grobidLastPollError = $_.Exception.Message
+                Start-Sleep -Seconds 2
+                continue
+            }
+            $parseRun = $parseDetail.run
+            if ($parseRun.status -eq "failed") {
+                throw (
+                    "Cold first parse failed with $($parseRun.error_code): " +
+                    $parseRun.error_message
+                )
+            }
+            if (
+                $parseRun.current_step -ne "I1_parse" -or
+                $parseRun.status -eq "active"
+            ) {
+                $grobidParsePassed = $true
+                $grobidParseTerminalStatus = $parseRun.status
+                break
+            }
+            Start-Sleep -Seconds 1
+        }
+        if (-not $grobidParsePassed) {
+            throw (
+                "Cold first parse did not complete inside the " +
+                "$ParseTimeoutSeconds-second limit."
+            )
+        }
+        if ($parseRun.status -ne "active") {
+            Invoke-RestMethod `
+                -Method Post `
+                -Uri "http://127.0.0.1:$Port/api/runs/$grobidParseRun/cancel" `
+                -TimeoutSec 10 |
+                Out-Null
+        }
+    }
+
+    $reportStatus = if ($RequireGrobidParse) {
+        "passed"
+    }
+    else {
+        "packaging_passed_ingestion_not_run"
+    }
+    $certificationScope = if ($RequireGrobidParse) {
+        "packaging_and_real_grobid_first_parse"
+    }
+    else {
+        "packaging_lifecycle_only"
+    }
+    $ingestionPdfSha256 = if ($RequireGrobidParse) {
+        (
+            Get-FileHash `
+                -LiteralPath $ingestionPdfPath `
+                -Algorithm SHA256
+        ).Hash.ToLowerInvariant()
+    }
+    else {
+        $null
+    }
     $report = [ordered]@{
-        format = "verified-rag-clean-windows-validation-v1"
-        status = "passed"
+        format = "verified-rag-clean-windows-validation-v2"
+        status = $reportStatus
+        certification_scope = $certificationScope
         launcher_sha256 = (
             Get-FileHash -LiteralPath $executable -Algorithm SHA256
         ).Hash.ToLowerInvariant()
@@ -206,6 +379,15 @@ try {
         run_id = $upload.run_id
         restart_status = $restarted.run.status
         resume_status = $resumed.status
+        grobid_parse_required = [bool]$RequireGrobidParse
+        cold_grobid_required = [bool]$RequireColdGrobid
+        grobid_parse_run_id = $grobidParseRun
+        grobid_parse_passed = $grobidParsePassed
+        grobid_parse_terminal_status = $grobidParseTerminalStatus
+        grobid_setup_poll_failure_count = $grobidSetupPollFailureCount
+        grobid_parse_poll_failure_count = $grobidParsePollFailureCount
+        grobid_last_poll_error = $grobidLastPollError
+        ingestion_pdf_sha256 = $ingestionPdfSha256
         local_only = [bool]$setup.local_only
     }
     $reportPath = if ([System.IO.Path]::IsPathRooted($OutputReport)) {

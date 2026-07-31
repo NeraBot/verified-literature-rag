@@ -69,6 +69,15 @@ def test_first_launch_routes_through_dependencies_then_models(
     assert "/api/setup/dependencies/${encodeURIComponent(dependency)}/start" in (
         setup_page.text
     )
+    assert "setupRequestActive" in setup_page.text
+    assert "Repeated starts are intentionally blocked" in setup_page.text
+    assert "A single startup is already running" in setup_page.text
+    assert "Startup failed without a diagnostic" in setup_page.text
+    assert "Download and verify local parser" in setup_page.text
+    assert "Start and verify local parser" in setup_page.text
+    assert "GROBID startup progress" in setup_page.text
+    assert "Stage ${index} of ${total}" in setup_page.text
+    assert "progress-bar indeterminate" in setup_page.text
     assert models_page.status_code == 200
     assert "Choose your reasoning engine" in models_page.text
     assert "Use recommended profile" in models_page.text
@@ -313,6 +322,8 @@ def test_upload_page_has_durable_progress_feedback(settings: Settings) -> None:
     assert "Estimated completion:" in response.text
     assert "conservative laptop baseline" in response.text
     assert "Cancel ingestion" in response.text
+    assert "Retry parse" in response.text
+    assert "/retry-parse" in response.text
     assert '<a href="/help">Help</a>' in response.text
     assert str(settings.max_upload_bytes) in response.text
     assert str(settings.max_pdf_pages) in response.text

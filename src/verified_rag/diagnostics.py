@@ -32,10 +32,15 @@ ERROR_GUIDES: dict[str, dict[str, object]] = {
     },
     "grobid_unavailable": {
         "title": "The PDF parser is unavailable",
-        "summary": "The local GROBID service did not respond while parsing the PDF.",
+        "summary": (
+            "The local GROBID service disconnected or did not respond while "
+            "loading its models or parsing the PDF. The run was not partially "
+            "committed and is safe to retry."
+        ),
         "steps": [
-            "Open Setup and start Docker Desktop plus the pinned GROBID container, or confirm an external compatible loopback service is healthy.",
-            "Retry after the parser responds to /api/isalive.",
+            "Open Setup and wait until the full-text parser readiness check passes, not only the basic liveness check.",
+            "Retry the same parse from Upload; this reuses the registered PDF and does not create a duplicate paper.",
+            "If it disconnects again, inspect Docker for a container restart or memory limit failure.",
         ],
     },
     "grobid_rejected": {

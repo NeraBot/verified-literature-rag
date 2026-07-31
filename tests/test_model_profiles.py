@@ -24,6 +24,7 @@ from verified_rag.providers import (
     ProviderPolicyError,
     model_endpoint,
     native_think_control,
+    unload_native_ollama_model,
 )
 from verified_rag.retrieval import OpenAICompatibleRelevanceProvider
 from verified_rag.verification import OpenAICompatibleVerificationProvider
@@ -50,6 +51,30 @@ def test_selection_resolves_one_profile_across_generation_roles(
         "reasoning_effort": "high",
         "options": {"num_ctx": 16384},
     }
+
+
+def test_managed_model_can_be_unloaded_before_parser_runtime(
+    settings: Settings,
+) -> None:
+    LocalModelManager(settings).select("standard-16g-system-v1")
+    requests: list[tuple[str, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append((request.url.path, json.loads(request.read())))
+        return httpx.Response(200, json={"done": True})
+
+    unloaded = unload_native_ollama_model(
+        settings,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert unloaded is True
+    assert requests == [
+        (
+            "/api/generate",
+            {"model": "qwen3.5:9b-q4_K_M", "keep_alive": 0},
+        )
+    ]
 
 
 def test_native_thinking_control_matches_model_family_contract() -> None:
@@ -194,6 +219,7 @@ def test_selected_profile_controls_real_generation_request(
     assert path == "/api/chat"
     assert payload["model"] == "qwen3.5:4b-q4_K_M"
     assert payload["think"] is True
+    assert payload["keep_alive"] == "30s"
     assert payload["options"] == {
         "temperature": 0,
         "num_ctx": 16384,

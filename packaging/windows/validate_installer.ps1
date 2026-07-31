@@ -3,7 +3,10 @@ param(
     [string]$Installer,
     [string]$OutputReport = "artifacts\clean-windows-installer-validation.json",
     [int]$Port = 8875,
-    [string]$PythonExecutable = "python"
+    [string]$PythonExecutable = "python",
+    [switch]$RequireGrobidParse,
+    [switch]$RequireColdGrobid,
+    [string]$IngestionPdf
 )
 
 $ErrorActionPreference = "Stop"
@@ -60,7 +63,10 @@ try {
         -LauncherDirectory $installDirectory `
         -OutputReport $cleanReport `
         -Port $Port `
-        -PythonExecutable $PythonExecutable
+        -PythonExecutable $PythonExecutable `
+        -RequireGrobidParse:$RequireGrobidParse `
+        -RequireColdGrobid:$RequireColdGrobid `
+        -IngestionPdf $IngestionPdf
     if ($LASTEXITCODE -ne 0) {
         throw "Installed launcher validation failed."
     }
@@ -87,6 +93,18 @@ try {
         installation_scope = "current-user"
         silent_install = $true
         launcher_validation_status = $launcherValidation.status
+        launcher_certification_scope = (
+            $launcherValidation.certification_scope
+        )
+        grobid_parse_required = [bool](
+            $launcherValidation.grobid_parse_required
+        )
+        cold_grobid_required = [bool](
+            $launcherValidation.cold_grobid_required
+        )
+        grobid_parse_passed = [bool](
+            $launcherValidation.grobid_parse_passed
+        )
         schema_version = $launcherValidation.schema_version
         local_only = [bool]$launcherValidation.local_only
         docker_desktop_required = $true

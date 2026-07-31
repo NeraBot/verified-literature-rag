@@ -10,21 +10,25 @@ validation.
 
 ## Current release baseline
 
-- package version: `0.1.0a4`;
+- package version: `0.1.0a4.post1`;
 - Python requirement: 3.12 or newer;
 - exact v2 alpha certification:
   `er-28321de4-98ef-4e28-958f-859f0cd81e6b`;
 - live `alpha-readiness-v4`: `ready`;
 - all ten fresh isolated upload-to-query pipelines completed with local-only
-  processing; the Alpha 4 final prompt suite passed 9/10 automated quality
+  processing; the Alpha 4.1 prompt suite passed 9/10 automated quality
   gates, with the known plural results/advantages abstention disclosed in the
   release notes;
+- ten forced-cold managed GROBID lifecycles alternated real BERT and Adam
+  full-text parses with 10/10 success, zero restarts/OOMs, and a 3.722 GiB
+  observed peak under the 8 GiB container limit;
 - exact 8/16/32 GiB local model artifacts installed and certified;
 - one wheel already passed an isolated installation, migration, first-launch,
   ingestion, query, restart, and recovery canary; and
-- the exact alpha.3 unsigned installer passed current-user installation,
-  local-only dependency discovery, upload/cancel/restart/resume, and uninstall
-  on a Docker-ready Windows machine; and
+- the exact Alpha 4.1 unsigned installer passed current-user installation,
+  schema 22, managed full-text readiness, a real BERT I1 parse,
+  upload/cancel/restart/resume, local-only checks, and uninstall on a
+  Docker-ready Windows machine; and
 - normal ingestion is model-free and runtime inference remains loopback-only.
 
 End-user human relevance and usability validation are alpha outcomes.
@@ -141,10 +145,38 @@ The Windows launcher job runs
 `packaging/windows/validate_clean_install.ps1` on the fresh Actions runner
 before archiving. The gate validates the frozen executable, schema migration,
 dependency report, PDF upload, durable cancellation, restart, resume, and
-local-only state. Its machine-readable report ships beside the ZIP.
+local-only state. That hosted-runner check is a packaging lifecycle check; it
+does not certify parser execution and its v2 report says
+`packaging_passed_ingestion_not_run`. Its machine-readable report ships beside
+the ZIP.
 The same job uses pinned Inno Setup 6.7.1 and
 `packaging/windows/validate_installer.ps1`; the generated executable remains
 explicitly unsigned.
+
+A release that claims cold GROBID compatibility must additionally run the
+installed executable on a disposable Windows machine where Docker Desktop is
+ready but the pinned GROBID image is absent:
+
+```powershell
+.\packaging\windows\validate_installer.ps1 `
+  -Installer .\dist\installer\VerifiedLiteratureRAG-<version>-win-x64-unsigned.exe `
+  -RequireGrobidParse `
+  -RequireColdGrobid `
+  -IngestionPdf C:\validation\bert.pdf
+```
+
+That gate downloads the exact pinned image, waits for a real
+`processFulltextDocument` warmup, uploads the supplied real paper through the
+installed application, and refuses to pass until I1 has produced its durable
+parse checkpoint. A warm shared container cannot satisfy
+`-RequireColdGrobid`.
+
+The steady-state resource gate is separate: load the selected Ollama profile,
+submit a real upload, confirm the generation model is unloaded before I1,
+confirm the managed GROBID container is released after I1, and repeat real
+BERT/Adam parses while checking Docker restart and OOM state. Parser and
+generation runtimes must not remain resident together on the 8 or 16 GB
+profiles.
 
 The locally recertified alpha.3 installer is 1,758,006,894 bytes with SHA-256
 `c19367d6867946af5d6fed1b47af80634926d47a9571976ceb669bd1386bfd6a`.

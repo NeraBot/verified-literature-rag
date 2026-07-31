@@ -1,0 +1,39 @@
+{
+  "format": "verified-rag-alpha41-grobid-lifecycle-stress-summary-v1",
+  "date": "2026-07-31",
+  "source_report": "tmp/alpha41-grobid-stress-20260731/report.json",
+  "source_report_sha256": "39769f74923d7d41a1521700ae65baa044d1d8dd757394317d8231dc48e05876",
+  "status": "passed",
+  "local_only": true,
+  "off_device_request_count": 0,
+  "configuration": {
+    "parser": "digest-pinned managed GROBID 0.9.0 full",
+    "memory_limit_mib": 8192,
+    "cycle_count": 10,
+    "papers": [
+      "BERT",
+      "Adam"
+    ],
+    "mode": "forced stopped-to-ready real full-text parse then stop"
+  },
+  "results": {
+    "parse_pass_count": 10,
+    "parse_count": 10,
+    "restart_count": 0,
+    "oom_killed": false,
+    "max_container_memory_usage": "3.722GiB / 8GiB",
+    "max_parse_seconds": 30.456,
+    "max_cycle_seconds": 115.004,
+    "suite_wall_seconds": 1130.638,
+    "setup_phases_observed": [
+      "initialize_models",
+      "verify_fulltext",
+      "complete"
+    ]
+  },
+  "scope": {
+    "source_lifecycle_certified": true,
+    "exact_installer_cold_machine_certified": false,
+    "reason": "The pinned image was already present on the validation host; exact-artifact packaging validation is a separate gate."
+  }
+}

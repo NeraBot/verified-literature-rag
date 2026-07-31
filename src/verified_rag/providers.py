@@ -169,6 +169,35 @@ def uses_native_ollama(
     )
 
 
+def unload_native_ollama_model(
+    settings: Settings,
+    *,
+    role: ModelRole = "answer",
+    transport: httpx.BaseTransport | None = None,
+    timeout_seconds: float = 10.0,
+) -> bool:
+    """Release a managed generation model before memory-intensive parsing."""
+    endpoint = model_endpoint(settings, role)
+    if not uses_native_ollama(settings, endpoint):
+        return False
+    parsed = urlparse(endpoint.base_url)
+    host = parsed.hostname or "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    native_base_url = f"{parsed.scheme}://{host}:{parsed.port}"
+    with httpx.Client(
+        timeout=timeout_seconds,
+        transport=transport,
+        headers=endpoint.headers,
+    ) as client:
+        response = client.post(
+            native_base_url + "/api/generate",
+            json={"model": endpoint.model, "keep_alive": 0},
+        )
+        response.raise_for_status()
+    return True
+
+
 def native_think_control(
     *,
     model: str,
@@ -234,6 +263,7 @@ def structured_chat_completion(
                     "model": endpoint.model,
                     "messages": messages,
                     "stream": False,
+                    "keep_alive": "30s",
                     "format": wire_schema,
                     "options": {
                         "temperature": 0,

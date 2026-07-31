@@ -107,7 +107,7 @@ Build after creating the launcher:
 ./packaging/windows/build_installer.ps1 `
   -LauncherDirectory dist/VerifiedLiteratureRAG `
   -OutputDirectory dist/installer `
-  -Version 0.1.0-alpha.4
+  -Version 0.1.0-alpha.4.1
 ```
 
 The build requires Inno Setup 6.7.1 and verifies that the result is not
@@ -115,13 +115,25 @@ Authenticode-signed. Validate the exact artifact with:
 
 ```powershell
 ./packaging/windows/validate_installer.ps1 `
-  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe
+  -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4.1-win-x64-unsigned.exe
 ```
 
 Local validation installed under a unique current-user temporary directory,
 applied schema 22, exercised upload/cancel/restart/resume, and removed the
 application through its uninstaller. Release hashes are generated anew for
 every exact candidate.
+
+The exact Alpha 4.1 installer validated on 2026-07-31 is
+`VerifiedLiteratureRAG-0.1.0-alpha.4.1-win-x64-unsigned.exe`
+(1,758,009,076 bytes; SHA-256
+`902c16d8a99ea22b5fc0f52efee8c744bfd08b0605d2247d69a96b5357c15645`).
+Its frozen launcher SHA-256 is
+`7572ff2b5ac74118e3a0ba8f54298d5400dc3e237900e916be58a499d2fdaf52`.
+The current-user install applied schema 22, started and full-text verified the
+managed parser, completed a real BERT I1 parse, preserved cancellation across
+restart, resumed the run, remained local-only, and uninstalled successfully.
+The pinned GROBID image was already installed, so this exact-artifact run is a
+warm-image first-parse check, not a cold-image download certification.
 
 The exact alpha.3 installer validated on 2026-07-30 is
 `VerifiedLiteratureRAG-0.1.0-alpha.3-win-x64-unsigned.exe` (1,758,006,894

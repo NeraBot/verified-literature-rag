@@ -1,0 +1,42 @@
+{
+  "format": "verified-rag-alpha41-application-stress-summary-v1",
+  "date": "2026-07-31",
+  "source_report": "tmp/alpha41-final-stress-20260731/report.json",
+  "source_report_sha256": "1e63d0c0d887390ad4a3c19fb279d70c05e0a69e35d47664eb802b96d788313a",
+  "status": "completed_with_known_query_relevance_gap",
+  "trial_count": 10,
+  "trial_pass_count": 9,
+  "suite_wall_time_seconds": 516.394582,
+  "local_only": true,
+  "off_device_request_count": 0,
+  "parser": {
+    "backend": "real local GROBID",
+    "parse_count": 20,
+    "docling_enabled": false,
+    "scope_note": "This bounded application stress run complements, but does not replace, the separate parser-fidelity evaluation."
+  },
+  "index": {
+    "embedding_model": "bge-m3",
+    "backend": "LanceDB",
+    "retrieval": "dense plus lexical hybrid",
+    "fresh_isolated_corpus_per_trial": true
+  },
+  "passed_gates": {
+    "upload_ingestion_activation_indexing": "10/10",
+    "unsupported_question_abstention": "10/10",
+    "restart_idempotency": "10/10",
+    "duplicate_evidence_groups": 0,
+    "pipeline_errors": 0
+  },
+  "known_failure": {
+    "trial_id": "trial-06",
+    "question": "What results or advantages does each paper report?",
+    "papers": [
+      "Adam",
+      "Deep Residual Learning"
+    ],
+    "behavior": "With no local answer model configured, the deterministic answer layer abstained rather than claim complete two-paper coverage.",
+    "impact": "Known query-intent/contextualization gap; not an ingestion, parser-transport, citation-integrity, privacy, or restart failure.",
+    "release_disposition": "Disclosed Alpha limitation; not counted as a pass."
+  }
+}

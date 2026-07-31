@@ -14,6 +14,7 @@ from verified_rag.db import Database
 from verified_rag.parsing import (
     GrobidClient,
     GrobidRejected,
+    GrobidUnavailable,
     I1ParseHandler,
     PageSurface,
     ParsedFigure,
@@ -607,3 +608,82 @@ def test_i1_grobid_outage_is_retryable(database: Database, settings: Settings) -
         ).fetchone()
         assert connection.execute("SELECT count(*) FROM document_parses").fetchone()[0] == 0
     assert tuple(run) == ("retrying", 1, "grobid_unavailable")
+
+
+def test_i1_grobid_protocol_disconnect_is_retryable(
+    database: Database,
+    settings: Settings,
+) -> None:
+    registration = UploadService(database, settings).register_pdf(
+        BytesIO(make_pdf(marker="protocol retry")),
+        filename="protocol-retry.pdf",
+        content_type="application/pdf",
+        title="Protocol retry paper",
+    )
+
+    def disconnecting_transport(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/version":
+            return httpx.Response(200, text="0.9.0")
+        raise httpx.RemoteProtocolError(
+            "Server disconnected without sending a response.",
+            request=request,
+        )
+
+    client = GrobidClient(
+        settings,
+        transport=httpx.MockTransport(disconnecting_transport),
+    )
+    with pytest.raises(GrobidUnavailable, match="connection failed"):
+        client.parse_pdf(settings.data_dir / registration.stored_path)
+
+    class Runtime:
+        def __init__(self) -> None:
+            self.started = 0
+            self.invalidated = 0
+            self.stopped = 0
+
+        def start(self) -> None:
+            self.started += 1
+
+        def invalidate(self) -> None:
+            self.invalidated += 1
+
+        def failure_context(self) -> str:
+            return (
+                "container_status=running; oom_killed=False; "
+                "restart_count=1"
+            )
+
+        def stop(self) -> None:
+            self.stopped += 1
+
+    runtime = Runtime()
+    PipelineWorker(
+        WorkerRepository(database, settings),
+        owner="parser-worker",
+        handlers={
+            "I1_parse": I1ParseHandler(
+                database,
+                settings,
+                client=client,
+                runtime=runtime,
+            ),
+        },
+    ).run_once()
+
+    with database.connection() as connection:
+        run = connection.execute(
+            """
+            SELECT status, retry_count, error_code, error_message
+            FROM pipeline_runs WHERE run_id = ?
+            """,
+            (registration.run_id,),
+        ).fetchone()
+        parse_count = connection.execute(
+            "SELECT count(*) FROM document_parses"
+        ).fetchone()[0]
+
+    assert tuple(run[:3]) == ("retrying", 1, "grobid_unavailable")
+    assert "restart_count=1" in run["error_message"]
+    assert parse_count == 0
+    assert (runtime.started, runtime.invalidated, runtime.stopped) == (1, 1, 1)

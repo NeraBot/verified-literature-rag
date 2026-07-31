@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import RLock
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
@@ -41,6 +44,53 @@ GROBID_DOCKER_CERTIFICATION_ID = (
 )
 MANAGED_LABEL = "io.nerabot.verified-literature-rag.managed"
 IMAGE_LABEL = "io.nerabot.verified-literature-rag.image-digest"
+_GROBID_LIFECYCLE_LOCK = RLock()
+
+
+def _grobid_warmup_pdf() -> bytes:
+    """Build a small text PDF that forces GROBID's full-text route to load."""
+    content = (
+        b"BT /F1 12 Tf 72 730 Td "
+        b"(Verified Literature RAG parser readiness check.) Tj "
+        b"0 -24 Td (Abstract: local scientific document processing.) Tj "
+        b"0 -24 Td (Methods: deterministic full text warmup.) Tj "
+        b"0 -24 Td (References: Example 2026.) Tj ET"
+    )
+    objects = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"
+        ),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        (
+            b"<< /Length "
+            + str(len(content)).encode("ascii")
+            + b" >>\nstream\n"
+            + content
+            + b"\nendstream"
+        ),
+    ]
+    body = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = []
+    for number, value in enumerate(objects, start=1):
+        offsets.append(len(body))
+        body.extend(f"{number} 0 obj\n".encode("ascii"))
+        body.extend(value)
+        body.extend(b"\nendobj\n")
+    xref_offset = len(body)
+    body.extend(f"xref\n0 {len(objects) + 1}\n".encode("ascii"))
+    body.extend(b"0000000000 65535 f \n")
+    for offset in offsets:
+        body.extend(f"{offset:010d} 00000 n \n".encode("ascii"))
+    body.extend(
+        (
+            f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\n"
+            f"startxref\n{xref_offset}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(body)
 
 
 @dataclass(frozen=True)
@@ -326,6 +376,7 @@ class GrobidDockerManager:
         self.transport = transport
         self.docker = docker or DockerDesktopManager(settings, wait=wait)
         self.wait = wait
+        self._warmed = False
 
     @property
     def base_url(self) -> str:
@@ -359,6 +410,47 @@ class GrobidDockerManager:
                 ),
             )
         return True, version, revision, f"ready ({version}, revision {revision})"
+
+    def _certification_marker(self) -> Path:
+        return (
+            self.settings.data_dir.resolve()
+            / "local-runtime"
+            / "grobid-fulltext-ready.json"
+        )
+
+    def _is_certified(self) -> bool:
+        try:
+            payload = json.loads(
+                self._certification_marker().read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return False
+        return (
+            payload.get("image") == GROBID_DOCKER_IMAGE
+            and payload.get("version") == EXPECTED_GROBID_VERSION
+            and payload.get("revision") == EXPECTED_GROBID_REVISION
+        )
+
+    def _record_certification(self) -> None:
+        marker = self._certification_marker()
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        temporary = marker.with_name(
+            f"{marker.name}.{uuid.uuid4().hex}.tmp"
+        )
+        temporary.write_text(
+            json.dumps(
+                {
+                    "format": "verified-rag-grobid-fulltext-ready-v1",
+                    "image": GROBID_DOCKER_IMAGE,
+                    "version": EXPECTED_GROBID_VERSION,
+                    "revision": EXPECTED_GROBID_REVISION,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            encoding="utf-8",
+        )
+        temporary.replace(marker)
 
     def _image_id(self) -> str | None:
         result = self.docker.run(
@@ -409,6 +501,30 @@ class GrobidDockerManager:
                     "The managed GROBID container name is occupied by an "
                     "unapproved image."
                 )
+            elif container_image_id == image_id:
+                context = self.failure_context()
+                if context and "container_status=running" in context:
+                    detail = (
+                        "The pinned GROBID container is running and still "
+                        "initializing its full-text service. Wait for the "
+                        "current Start operation; do not start it again. "
+                        f"{context}"
+                    )
+                elif context and (
+                    "oom_killed=True" in context
+                    or "exit_code=0" not in context
+                ):
+                    detail = (
+                        "The pinned GROBID container stopped unexpectedly. "
+                        "Use Start once to retry; if it stops again, include "
+                        "this diagnostic in the bug report. "
+                        f"{context}"
+                    )
+                else:
+                    detail = (
+                        "The pinned GROBID parser is installed and stopped. "
+                        "It starts automatically when a paper is uploaded."
+                    )
         return GrobidSidecarStatus(
             installed=image_id is not None,
             reachable=reachable,
@@ -421,6 +537,8 @@ class GrobidDockerManager:
             certification_id=(
                 GROBID_DOCKER_CERTIFICATION_ID
                 if image_id is not None
+                and container_image_id in {None, image_id}
+                and self._is_certified()
                 else None
             ),
             accuracy_contract=SIDECAR_ACCURACY_CONTRACT,
@@ -437,6 +555,52 @@ class GrobidDockerManager:
             raise SidecarError(
                 "Managed Docker GROBID must bind to loopback port 8070."
             )
+
+    def _warmup(self, *, deadline: float) -> None:
+        if self._warmed and self._is_certified():
+            return
+        last_error = "no full-text response"
+        while time.monotonic() < deadline:
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                with httpx.Client(
+                    timeout=min(self.settings.grobid_timeout_seconds, remaining),
+                    transport=self.transport,
+                ) as client:
+                    response = client.post(
+                        f"{self.base_url}/api/processFulltextDocument",
+                        files={
+                            "input": (
+                                "verified-rag-warmup.pdf",
+                                _grobid_warmup_pdf(),
+                                "application/pdf",
+                            )
+                        },
+                        data={"segmentSentences": "1"},
+                    )
+                    response.raise_for_status()
+                    if not response.content:
+                        raise SidecarError(
+                            "GROBID returned an empty full-text warmup response."
+                        )
+                self._warmed = True
+                self._record_certification()
+                return
+            except httpx.HTTPStatusError as exc:
+                last_error = f"HTTP {exc.response.status_code}"
+                if exc.response.status_code < 500:
+                    raise SidecarError(
+                        "GROBID rejected its packaged readiness PDF: "
+                        f"{last_error}"
+                    ) from exc
+            except (httpx.TransportError, OSError, SidecarError) as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+            self.wait(min(0.5, max(0.0, deadline - time.monotonic())))
+        raise TimeoutError(
+            "GROBID passed its liveness check but its full-text parser did not "
+            "finish warming before the startup limit. Last failure: "
+            f"{last_error}"
+        )
 
     def _pull_image(self) -> None:
         result = self.docker.run(
@@ -512,24 +676,36 @@ class GrobidDockerManager:
             )
 
     def start(self, *, wait_seconds: float | None = None) -> GrobidSidecarStatus:
+        with _GROBID_LIFECYCLE_LOCK:
+            return self._start_locked(wait_seconds=wait_seconds)
+
+    def _start_locked(
+        self,
+        *,
+        wait_seconds: float | None = None,
+    ) -> GrobidSidecarStatus:
         self._validate_endpoint()
-        current = self.status()
-        if current.reachable:
-            return current
-        self.docker.start()
-        if self._image_id() is None:
-            self._pull_image()
-        self._start_container()
         timeout = (
             self.settings.grobid_docker_startup_seconds
             if wait_seconds is None
             else wait_seconds
         )
+        current = self.status()
+        if current.reachable:
+            if current.managed:
+                self._warmup(deadline=time.monotonic() + timeout)
+                return self.status()
+            return current
+        self.docker.start()
+        if self._image_id() is None:
+            self._pull_image()
+        self._start_container()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             current = self.status()
             if current.reachable:
-                return current
+                self._warmup(deadline=deadline)
+                return self.status()
             self.wait(min(0.5, max(0.0, deadline - time.monotonic())))
         raise TimeoutError(
             "The managed GROBID container did not become ready before its "
@@ -538,11 +714,78 @@ class GrobidDockerManager:
 
     def start_if_installed(self) -> GrobidSidecarStatus:
         current = self.status()
-        if current.reachable or not current.installed:
+        if not current.installed:
             return current
         return self.start()
 
+    def invalidate(self) -> None:
+        with _GROBID_LIFECYCLE_LOCK:
+            self._warmed = False
+            try:
+                self._certification_marker().unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def failure_context(self) -> str | None:
+        try:
+            result = self.docker.run(
+                [
+                    "container",
+                    "inspect",
+                    GROBID_DOCKER_CONTAINER,
+                    "--format",
+                    (
+                        '{"state":{{json .State}},"restart_count":'
+                        "{{.RestartCount}},"
+                        '"memory_limit":{{.HostConfig.Memory}}}'
+                    ),
+                ],
+                timeout_seconds=10.0,
+            )
+        except (FileNotFoundError, OSError, subprocess.SubprocessError):
+            return None
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        try:
+            payload = json.loads(result.stdout)
+        except ValueError:
+            return result.stdout.strip()[-1000:]
+        state = payload.get("state")
+        state = state if isinstance(state, dict) else {}
+        return (
+            f"container_status={state.get('Status', 'unknown')}; "
+            f"oom_killed={bool(state.get('OOMKilled', False))}; "
+            f"exit_code={state.get('ExitCode', 'unknown')}; "
+            f"restart_count={payload.get('restart_count', 'unknown')}; "
+            f"memory_limit_bytes={payload.get('memory_limit', 'unknown')}"
+        )
+
     def stop(self, *, timeout_seconds: float = 10.0) -> None:
-        del timeout_seconds
-        # Keep the local parser warm across app restarts. The Setup page and
-        # Docker Desktop remain the explicit lifecycle boundary for the alpha.
+        with _GROBID_LIFECYCLE_LOCK:
+            self._stop_locked(timeout_seconds=timeout_seconds)
+
+    def _stop_locked(self, *, timeout_seconds: float = 10.0) -> None:
+        self._warmed = False
+        try:
+            approved_image = self._image_id()
+            container_image = self._container_image_id()
+        except (FileNotFoundError, OSError, subprocess.SubprocessError):
+            return
+        if approved_image is None or container_image != approved_image:
+            return
+        result = self.docker.run(
+            [
+                "stop",
+                "--time",
+                str(max(1, math.ceil(timeout_seconds))),
+                GROBID_DOCKER_CONTAINER,
+            ],
+            timeout_seconds=max(5.0, timeout_seconds + 5.0),
+        )
+        if result.returncode != 0:
+            detail = result.stderr.strip() or result.stdout.strip()
+            if "is not running" not in detail.lower():
+                raise SidecarError(
+                    "Docker could not stop the managed GROBID container: "
+                    + detail[-2000:]
+                )

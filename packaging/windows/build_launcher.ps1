@@ -100,7 +100,7 @@ Copy-Item `
     -Force
 Copy-Item `
     -LiteralPath (
-        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.4.md"
+        Join-Path $workspace "docs\alpha-release-notes-v0.1.0-alpha.4.1.md"
     ) `
     -Destination (
         Join-Path $output "VerifiedLiteratureRAG\RELEASE_NOTES.md"

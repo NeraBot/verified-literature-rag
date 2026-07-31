@@ -10,13 +10,14 @@ from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 from statistics import median
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
+from verified_rag.grobid_sidecar import SidecarError
 from verified_rag.ids import new_id
 from verified_rag.parser_review import insert_parser_review_item
 from verified_rag.policy import stage_policy_fingerprint
@@ -1295,8 +1296,11 @@ class GrobidClient:
                             raise ParserOutputLimitExceeded(
                                 "GROBID output exceeded the configured parser output limit"
                             )
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            raise GrobidUnavailable(f"GROBID is unreachable: {exc}") from exc
+        except httpx.TransportError as exc:
+            raise GrobidUnavailable(
+                "GROBID connection failed while loading or parsing the PDF: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
         except httpx.HTTPStatusError as exc:
             if exc.response.status_code >= 500:
                 raise GrobidUnavailable(
@@ -1310,6 +1314,16 @@ class GrobidClient:
         )
 
 
+class GrobidRuntime(Protocol):
+    def start(self) -> object: ...
+
+    def invalidate(self) -> None: ...
+
+    def failure_context(self) -> str | None: ...
+
+    def stop(self, *, timeout_seconds: float = 10.0) -> None: ...
+
+
 class I1ParseHandler:
     def __init__(
         self,
@@ -1317,6 +1331,7 @@ class I1ParseHandler:
         settings: Settings,
         client: GrobidClient | None = None,
         layout_client: Any | None = None,
+        runtime: GrobidRuntime | None = None,
     ):
         self.database = database
         self.settings = settings
@@ -1326,6 +1341,7 @@ class I1ParseHandler:
 
             layout_client = DoclingClient(settings)
         self.layout_client = layout_client
+        self.runtime = runtime
 
     def __call__(self, claim: RunClaim) -> StepOutcome:
         with self.database.connection() as connection:
@@ -1348,7 +1364,33 @@ class I1ParseHandler:
         if not pdf_path.is_relative_to(data_root) or not pdf_path.is_file():
             raise PermanentStepFailure("The registered PDF path is missing or escapes the data root")
 
-        parsed = self.client.parse_pdf(pdf_path)
+        if self.runtime is not None:
+            try:
+                self.runtime.start()
+            except (FileNotFoundError, OSError, TimeoutError, SidecarError) as exc:
+                raise GrobidUnavailable(
+                    "The managed GROBID runtime could not be prepared: "
+                    f"{type(exc).__name__}: {exc}"
+                ) from exc
+        try:
+            parsed = self.client.parse_pdf(pdf_path)
+        except GrobidUnavailable as exc:
+            if self.runtime is not None:
+                self.runtime.invalidate()
+                context = self.runtime.failure_context()
+                if context:
+                    raise GrobidUnavailable(
+                        f"{exc.message}. Managed runtime: {context}"
+                    ) from exc
+            raise
+        finally:
+            if self.runtime is not None:
+                try:
+                    self.runtime.stop()
+                except (OSError, SidecarError):
+                    # A completed parse remains valid even if optional resource
+                    # release fails. The next attempt revalidates the runtime.
+                    pass
         validate_source_anchors(parsed, expected_page_count=row["page_count"])
         parsed_title = (parsed.metadata.title or "").strip() or None
         parsed_doi = next(

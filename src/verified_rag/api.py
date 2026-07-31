@@ -196,7 +196,7 @@ def create_app(
 
     app = FastAPI(
         title="Verified Literature RAG",
-        version="0.1.0a4",
+        version="0.1.0a4.post1",
         lifespan=lifespan,
     )
 

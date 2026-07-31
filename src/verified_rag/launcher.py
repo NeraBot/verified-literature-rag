@@ -293,11 +293,13 @@ def run_local_alpha(
                 "Docker Desktop: ready "
                 f"({docker_status.version or 'version unavailable'})"
             )
-        managed_status = grobid_sidecar.start_if_installed()
+        managed_status = grobid_sidecar.status()
         if managed_status.managed:
+            grobid_sidecar.stop()
+        if managed_status.installed:
             print(
-                "GROBID: managed Docker parser ready "
-                f"({managed_status.version or 'version unavailable'})"
+                "GROBID: managed Docker parser available on demand; "
+                "it will be released after each parse"
             )
     except (FileNotFoundError, TimeoutError, SidecarError) as exc:
         print(f"Managed local parser: not ready ({exc})")

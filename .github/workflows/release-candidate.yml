@@ -109,7 +109,7 @@ jobs:
           ./packaging/windows/build_installer.ps1 `
             -LauncherDirectory dist/VerifiedLiteratureRAG `
             -OutputDirectory dist/installer `
-            -Version 0.1.0-alpha.4
+            -Version 0.1.0-alpha.4.1
 
       - name: Validate clean Windows package
         shell: pwsh
@@ -122,7 +122,7 @@ jobs:
         shell: pwsh
         run: |
           ./packaging/windows/validate_installer.ps1 `
-            -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe `
+            -Installer dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4.1-win-x64-unsigned.exe `
             -OutputReport artifacts/clean-windows-installer-validation.json
 
       - name: Archive launcher and record checksum
@@ -140,7 +140,7 @@ jobs:
           "$hash  VerifiedLiteratureRAG-win-x64.zip" |
             Set-Content -LiteralPath artifacts/SHA256SUMS-win-x64.txt
           Copy-Item `
-            -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe `
+            -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4.1-win-x64-unsigned.exe `
             -Destination artifacts
           Copy-Item `
             -LiteralPath dist/installer/installer-manifest.json `
@@ -148,23 +148,27 @@ jobs:
           $installerHash = (
             Get-FileHash `
               -Algorithm SHA256 `
-              -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4-win-x64-unsigned.exe
+              -LiteralPath dist/installer/VerifiedLiteratureRAG-0.1.0-alpha.4.1-win-x64-unsigned.exe
           ).Hash.ToLowerInvariant()
           @{
             format = "verified-literature-rag-windows-release-v1"
-            version = "0.1.0a4"
+            version = "0.1.0a4.post1"
             git_commit = "${{ github.sha }}"
             platform = "windows-x64"
             local_only = $true
             signed = $false
-            alpha_certification_id = "alpha4-final-stress-2026-07-31"
-            alpha_report_sha256 = "d768eab698914ea16290dcae85d9f70e269c21485d00988548b707f315dea5c0"
+            alpha_certification_id = "alpha4.1-grobid-lifecycle-stress-2026-07-31"
+            alpha_report_sha256 = "39769f74923d7d41a1521700ae65baa044d1d8dd757394317d8231dc48e05876"
+            application_stress_report_sha256 = "1e63d0c0d887390ad4a3c19fb279d70c05e0a69e35d47664eb802b96d788313a"
             archive_sha256 = $hash
             installer_sha256 = $installerHash
             installer_signed = $false
             docker_desktop_required = $true
             docker_installation_user_consent_required = $true
             grobid_runtime = "managed-docker"
+            packaging_validation_scope = "packaging_lifecycle_only"
+            cold_grobid_first_parse_certified = $false
+            source_grobid_lifecycle_stress_passed = $true
             grobid_docker_image = (
               "grobid/grobid:0.9.0-full@" +
               "sha256:52774a8375b30a9bd541936964b48600c65afdb2e9120ae4764322478ab0ca0d"

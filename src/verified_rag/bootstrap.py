@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from threading import Lock, Thread
 from typing import TYPE_CHECKING, Protocol
 
 import httpx
@@ -20,6 +21,7 @@ from verified_rag.grobid_docker import (
 from verified_rag.grobid_sidecar import (
     SIDECAR_ACCURACY_CONTRACT,
     GrobidSidecarStatus,
+    SidecarError,
 )
 from verified_rag.model_profiles import hardware_snapshot
 
@@ -56,6 +58,7 @@ class DependencyStatus:
     managed_installation: bool = False
     ownership: str = "none"
     version: str | None = None
+    certification_id: str | None = None
 
 
 def find_ollama_executable(
@@ -102,6 +105,10 @@ class DependencyBootstrapService:
             wait=wait,
         )
         self.wait = wait
+        self._grobid_start_lock = Lock()
+        self._grobid_starting = False
+        self._grobid_started_at: float | None = None
+        self._grobid_start_error: str | None = None
 
     @property
     def ollama_base_url(self) -> str:
@@ -138,25 +145,96 @@ class DependencyBootstrapService:
     def _probe_grobid(self) -> DependencyStatus:
         endpoint = f"{self.settings.grobid_url.rstrip('/')}/api/isalive"
         sidecar = self.grobid_sidecar.status()
+        detail = sidecar.detail
+        if self._grobid_starting:
+            detail = (
+                "GROBID startup is already running. The initial image download "
+                "and model warmup can take several minutes; do not click Start "
+                "again."
+            )
         return DependencyStatus(
             dependency_id="grobid",
             label="GROBID 0.9.0 local service",
             endpoint=endpoint,
             reachable=sidecar.reachable,
             installed=sidecar.installed or sidecar.reachable,
-            detail=sidecar.detail,
-            action_label=(
-                "Download and start pinned GROBID parser"
-                if sidecar.can_start
-                else "Open GROBID Docker guidance"
-            ),
+            detail=detail,
+            action_label="Open parser setup and troubleshooting guide",
             action_url=GROBID_DOCKER_GUIDANCE_URL,
             can_start=sidecar.can_start,
             managed=sidecar.managed,
             managed_installation=sidecar.installed,
             ownership=sidecar.ownership,
             version=sidecar.version,
+            certification_id=sidecar.certification_id,
         )
+
+    def _grobid_operation(
+        self,
+        dependency: DependencyStatus,
+    ) -> dict[str, object]:
+        if self._grobid_starting:
+            if not dependency.installed:
+                phase_id = "download_image"
+                phase_label = "Download pinned parser image"
+                phase_index = 1
+                phase_detail = (
+                    "Downloading the digest-pinned full GROBID image. This is "
+                    "normally the longest first-run transfer."
+                )
+            elif not dependency.reachable:
+                phase_id = "initialize_models"
+                phase_label = "Start container and load parser models"
+                phase_index = 2
+                phase_detail = (
+                    "The local container is loading GROBID's full neural and "
+                    "Wapiti model set. It has not opened port 8070 yet."
+                )
+            else:
+                phase_id = "verify_fulltext"
+                phase_label = "Verify full-text extraction"
+                phase_index = 3
+                phase_detail = (
+                    "GROBID is reachable. The app is processing a packaged "
+                    "PDF before certifying the parser."
+                )
+            state = "starting"
+        elif self._grobid_start_error:
+            state = "failed"
+            phase_id = "failed"
+            phase_label = "Parser startup failed"
+            phase_index = 0
+            phase_detail = self._grobid_start_error
+        elif dependency.reachable or dependency.certification_id is not None:
+            state = "ready"
+            phase_id = "complete"
+            phase_label = "Parser installed and verified"
+            phase_index = 3
+            phase_detail = (
+                "The pinned parser passed its full-text readiness check and "
+                "is available on demand."
+            )
+        else:
+            state = "idle"
+            phase_id = "not_started"
+            phase_label = "Parser setup has not started"
+            phase_index = 0
+            phase_detail = dependency.detail
+        return {
+            "state": state,
+            "phase_id": phase_id,
+            "phase_label": phase_label,
+            "phase_detail": phase_detail,
+            "phase_index": phase_index,
+            "phase_total": 3,
+            "elapsed_seconds": (
+                max(0.0, time.monotonic() - self._grobid_started_at)
+                if self._grobid_starting
+                and self._grobid_started_at is not None
+                else None
+            ),
+            "error": self._grobid_start_error,
+        }
 
     def _probe_docker(self) -> DependencyStatus:
         status = self.docker_manager.status()
@@ -182,10 +260,18 @@ class DependencyBootstrapService:
             self._probe_ollama(),
             self._probe_grobid(),
         )
+        docker = dependencies[0]
+        grobid = dependencies[2]
         blockers = [
             dependency.dependency_id
             for dependency in dependencies
             if not dependency.reachable
+            and not (
+                dependency.dependency_id == "grobid"
+                and dependency.installed
+                and dependency.certification_id is not None
+                and docker.reachable
+            )
         ]
         return {
             "format": "verified-rag-dependency-bootstrap-v1",
@@ -198,6 +284,10 @@ class DependencyBootstrapService:
             "docker_install_user_consent_required": True,
             "managed_sidecar_supported": False,
             "managed_docker_grobid_supported": True,
+            "grobid_on_demand": True,
+            "operations": {
+                "grobid": self._grobid_operation(grobid)
+            },
             "grobid_docker_image": GROBID_DOCKER_IMAGE,
             "grobid_accuracy_contract": SIDECAR_ACCURACY_CONTRACT,
         }
@@ -223,8 +313,40 @@ class DependencyBootstrapService:
         )
 
     def start_grobid(self) -> dict[str, object]:
-        self.grobid_sidecar.start()
+        current = self._probe_grobid()
+        if current.reachable:
+            return self.status()
+        if not current.can_start:
+            raise FileNotFoundError(current.detail)
+        if not self._grobid_start_lock.acquire(blocking=False):
+            return self.status()
+        self._grobid_starting = True
+        self._grobid_started_at = time.monotonic()
+        self._grobid_start_error = None
+        Thread(
+            target=self._run_grobid_start,
+            name="verified-rag-grobid-start",
+            daemon=True,
+        ).start()
         return self.status()
+
+    def _run_grobid_start(self) -> None:
+        try:
+            if isinstance(self.grobid_sidecar, GrobidDockerManager):
+                self.grobid_sidecar.start(
+                    wait_seconds=max(
+                        600.0,
+                        self.settings.grobid_docker_startup_seconds,
+                    )
+                )
+            else:
+                self.grobid_sidecar.start()
+        except (FileNotFoundError, OSError, TimeoutError, SidecarError) as exc:
+            self._grobid_start_error = f"{type(exc).__name__}: {exc}"
+        finally:
+            self._grobid_starting = False
+            self._grobid_started_at = None
+            self._grobid_start_lock.release()
 
     def start_docker(self) -> dict[str, object]:
         self.docker_manager.start()
