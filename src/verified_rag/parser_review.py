@@ -8,8 +8,8 @@ from typing import Literal
 
 from verified_rag.config import canonical_json
 from verified_rag.db import Database, utc_now
-from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.evidence_objects import EvidenceObjectService
+from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.ids import new_id
 
 ReviewDecision = Literal["accepted", "edited", "rejected", "resolved"]
