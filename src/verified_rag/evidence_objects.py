@@ -9,6 +9,7 @@ from typing import Any
 
 from verified_rag.config import canonical_json
 from verified_rag.db import Database, utc_now
+from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.ids import new_id
 from verified_rag.worker import PermanentStepFailure, RunClaim, StepHandler, StepOutcome
 
@@ -537,6 +538,8 @@ class EvidenceObjectService:
         }
         for row in rows:
             item = self._public_object(row)
+            if item["answer_eligibility"] != "answer_eligible":
+                continue
             kind = str(item.get("object_kind") or "").casefold()
             formula_like_prose = False
             # Parser notes without a page anchor are overwhelmingly bibliography
@@ -642,9 +645,11 @@ class EvidenceObjectService:
                 """,
                 (*evidence_object_ids, *paper_ids),
             ).fetchall()
-        by_id = {
-            str(row["evidence_object_id"]): self._public_object(row) for row in rows
-        }
+        by_id: dict[str, dict[str, object]] = {}
+        for row in rows:
+            item = self._public_object(row)
+            if item["answer_eligibility"] == "answer_eligible":
+                by_id[str(row["evidence_object_id"])] = item
         return [
             by_id[evidence_id]
             for evidence_id in evidence_object_ids
@@ -893,6 +898,8 @@ class EvidenceObjectService:
                 JOIN papers p ON p.paper_id = current.paper_id
                 JOIN extractions e ON e.extraction_id = current.extraction_id
                 WHERE current.evidence_object_id = ?
+                  AND p.status = 'active'
+                  AND p.active_run_id = current.run_id
                 """,
                 (evidence_object_id,),
             ).fetchone()
@@ -929,6 +936,9 @@ class EvidenceObjectService:
             """,
             (review_item_id,),
         ).fetchall()
+        selected_evidence_object_id = str(
+            value.get("evidence_object_id") or ""
+        ).strip()
         for row in linked:
             evidence_object_id = str(row["evidence_object_id"])
             if decision in {"accepted", "resolved"}:
@@ -954,6 +964,11 @@ class EvidenceObjectService:
                     created_at=created_at,
                 )
             elif decision == "edited":
+                if (
+                    selected_evidence_object_id
+                    and evidence_object_id != selected_evidence_object_id
+                ):
+                    continue
                 self._append_human_correction(
                     connection,
                     row=row,
@@ -1328,7 +1343,7 @@ class EvidenceObjectService:
         item = dict(row)
         item["canonical_payload"] = json.loads(item.pop("canonical_payload_json"))
         item["bbox"] = json.loads(item.pop("bbox_json"))
-        return item
+        return EvidencePresentationService.decorate(item)
 
 
 class I3EvidenceFidelityHandler:

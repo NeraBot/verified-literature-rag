@@ -8,6 +8,10 @@ from urllib.parse import urlparse
 import httpx
 
 from verified_rag.config import ProviderLocation, Settings, canonical_json
+from verified_rag.generation_candidates import (
+    adapt_candidate_messages,
+    generation_candidate_for_model,
+)
 from verified_rag.model_profiles import (
     profile_provenance,
     reasoning_request_fields,
@@ -159,7 +163,10 @@ def uses_native_ollama(
 ) -> bool:
     """Return true only for explicit managed profiles on local Ollama."""
 
-    if selected_profile(settings) is None:
+    if (
+        selected_profile(settings) is None
+        and generation_candidate_for_model(endpoint.model) is None
+    ):
         return False
     parsed = urlparse(endpoint.base_url)
     return (
@@ -205,6 +212,9 @@ def native_think_control(
 ) -> bool | str:
     """Map profile reasoning intent to the model family's Ollama contract."""
 
+    candidate = generation_candidate_for_model(model)
+    if candidate is not None:
+        return candidate.native_think
     if model.casefold().startswith("gpt-oss"):
         return reasoning_effort
     return reasoning_effort != "none"
@@ -225,12 +235,33 @@ def structured_chat_completion(
     """Execute one schema-bound generation request through the resolved provider."""
 
     profile = selected_profile(settings)
+    candidate = generation_candidate_for_model(endpoint.model)
     if uses_native_ollama(settings, endpoint):
-        assert profile is not None
-        context_tokens = (
+        if profile is None and candidate is None:
+            raise ProviderPolicyError(
+                "Native Ollama generation requires a managed profile or a "
+                "registered P2.7B candidate."
+            )
+        context_limit = (
             profile.context_tokens
+            if profile is not None
+            else candidate.context_tokens
+        )
+        reasoning_effort = (
+            profile.reasoning_effort if profile is not None else "high"
+        )
+        effective_output_tokens = min(
+            max_output_tokens,
+            (
+                candidate.max_output_tokens
+                if candidate is not None and endpoint.role == "answer"
+                else max_output_tokens
+            ),
+        )
+        context_tokens = (
+            context_limit
             if context_tokens_override is None
-            else max(1024, min(context_tokens_override, profile.context_tokens))
+            else max(1024, min(context_tokens_override, context_limit))
         )
         parsed = urlparse(endpoint.base_url)
         host = parsed.hostname or "127.0.0.1"
@@ -238,18 +269,25 @@ def structured_chat_completion(
             host = f"[{host}]"
         native_base_url = f"{parsed.scheme}://{host}:{parsed.port}"
         wire_schema = ollama_wire_schema(response_schema)
+        adapted_messages = (
+            adapt_candidate_messages(candidate, messages)
+            if candidate is not None
+            else messages
+        )
         controls: dict[str, object] = {
-            "reasoning_effort": profile.reasoning_effort,
+            "reasoning_effort": reasoning_effort,
             "native_think": native_think_control(
                 model=endpoint.model,
-                reasoning_effort=profile.reasoning_effort,
+                reasoning_effort=reasoning_effort,
             ),
             "context_tokens": context_tokens,
-            "max_output_tokens": max_output_tokens,
+            "max_output_tokens": effective_output_tokens,
             "wire_schema_sha256": hashlib.sha256(
                 canonical_json(wire_schema).encode("utf-8")
             ).hexdigest(),
         }
+        if candidate is not None:
+            controls["generation_candidate"] = candidate.manifest()
         request_timeout_seconds = timeout_seconds or settings.llm_timeout_seconds
         controls["timeout_seconds"] = request_timeout_seconds
         with httpx.Client(
@@ -261,18 +299,24 @@ def structured_chat_completion(
                 native_base_url + "/api/chat",
                 json={
                     "model": endpoint.model,
-                    "messages": messages,
+                    "messages": adapted_messages,
                     "stream": False,
                     "keep_alive": "30s",
                     "format": wire_schema,
                     "options": {
                         "temperature": 0,
                         "num_ctx": context_tokens,
-                        "num_predict": max_output_tokens,
+                        "num_predict": effective_output_tokens,
+                        **(
+                            {"stop": list(candidate.stop_sequences)}
+                            if candidate is not None
+                            and candidate.stop_sequences
+                            else {}
+                        ),
                     },
                     "think": native_think_control(
                         model=endpoint.model,
-                        reasoning_effort=profile.reasoning_effort,
+                        reasoning_effort=reasoning_effort,
                     ),
                 },
             )
@@ -392,13 +436,19 @@ def model_endpoint(settings: Settings, role: ModelRole) -> ModelEndpoint:
             f"Local-only mode blocked the {role} provider. Use a loopback endpoint "
             "and a non-cloud local model; off-device fallback is prohibited."
         )
+    generation_candidate = generation_candidate_for_model(model)
+    profile = (
+        generation_candidate.manifest()
+        if generation_candidate is not None
+        else profile_provenance(settings)
+    )
     return ModelEndpoint(
         role=role,
         location=location,
         base_url=base_url,
         model=model,
         api_key=api_key,
-        profile=profile_provenance(settings),
+        profile=profile,
     )
 
 

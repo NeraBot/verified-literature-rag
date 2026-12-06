@@ -1,0 +1,99 @@
+{
+  "protocol": "independent_annotation_package_manifest_v1",
+  "package_id": "second-gold-multidomain-annotation-v1",
+  "status": "codex_frozen_claude_pending_human_pending",
+  "created_at": "2026-07-29",
+  "source_authority": "original_pdf_only",
+  "final_gold": false,
+  "source_manifest": {
+    "path": "../second-gold-multidomain-source-v1.json",
+    "sha256": "150122e6c619a091f8c106e5c1d4ca812b7735f34a76ad3cd0ac27b99f7c9262"
+  },
+  "source_pdfs": [
+    {
+      "paper_id": "perylene-tepl",
+      "path": "../../../data/evaluations/source-papers/multidomain-gold-v1/chemistry-perylene-tip-photoluminescence-2024.pdf",
+      "sha256": "83bc5629a4b7f0416e5db9c9aac26602786bf3cdffd2ffd76148922ffc511afd",
+      "page_count": 4
+    },
+    {
+      "paper_id": "ocean-co2-uptake",
+      "path": "../../../data/evaluations/source-papers/multidomain-gold-v1/environmental-ocean-co2-uptake-2024.pdf",
+      "sha256": "d76f8de49972c53a2c9a2c252d444173d9b8470ec97bdf8cc7a89ac1899112a7",
+      "page_count": 9
+    },
+    {
+      "paper_id": "liver-fibrosis-scaling",
+      "path": "../../../data/evaluations/source-papers/multidomain-gold-v1/biomedical-liver-fibrosis-scaling-2024.pdf",
+      "sha256": "3f187953d65fe446ddacf61d64f3117c5a34c40cfa87c559b655454e0cd1c993",
+      "page_count": 10
+    },
+    {
+      "paper_id": "vrpilot-vulnerability-repair",
+      "path": "../../../data/evaluations/source-papers/multidomain-gold-v1/cybersecurity-llm-vulnerability-repair-2024.pdf",
+      "sha256": "69916965dfce597f3c9aac0c3c2e277c07f65bb68eac4b796e6847269d93f57c",
+      "page_count": 9
+    }
+  ],
+  "components": {
+    "package_readme": {
+      "path": "README.md",
+      "sha256": "a438d431bded0c73ededbd6b835f0979f9401273a57799d67770e0983d9d640d"
+    },
+    "codex_round": {
+      "path": "codex-sealed/codex-round-v1.json",
+      "sha256": "fa315d5a908285049a0b84a5e9cf782e541f3a3016b5d69a4451754b90df0fa6",
+      "status": "frozen_pending_human_adjudication",
+      "object_count": 57,
+      "kind_counts": {
+        "claim": 32,
+        "figure": 14,
+        "table": 6,
+        "formula": 5
+      }
+    },
+    "claude_instructions": {
+      "path": "claude-handoff/CLAUDE-INSTRUCTIONS.md",
+      "sha256": "04f2f41ba89ec26ea190466434d0a37a5c5e797fbd17d7de43bffc509c60f1d4"
+    },
+    "claude_template": {
+      "path": "claude-handoff/claude-round-template-v1.json",
+      "sha256": "20a513181eb2499e36e56665de399a8ab080ed2eafef67a1c98633a41e759c63",
+      "status": "blank_independent_template"
+    },
+    "human_instructions": {
+      "path": "human-adjudication/README.md",
+      "sha256": "66851f181fd9a0527f3abb6cfd272072e9261bbbc3d757bc91c8b9f16d916ac9"
+    },
+    "human_template": {
+      "path": "human-adjudication/adjudication-template.csv",
+      "sha256": "674e19c684720655e7027a0303cb5ff69f564b9d62183fd39dd76d8c94274bd7",
+      "status": "blank_pending_both_frozen_rounds"
+    }
+  },
+  "separation_rules": {
+    "give_to_claude": [
+      "claude-handoff/CLAUDE-INSTRUCTIONS.md",
+      "claude-handoff/claude-round-template-v1.json",
+      "../second-gold-multidomain-source-v1.json",
+      "the four original PDFs"
+    ],
+    "withhold_from_claude_until_round_frozen": [
+      "codex-sealed/codex-round-v1.json",
+      "human-adjudication/",
+      "all parser and application extraction artifacts"
+    ],
+    "open_human_adjudication_after": "both independent round files are frozen and checksummed"
+  },
+  "validation": {
+    "all_pdf_hashes_match": true,
+    "all_pages_rendered_and_visually_reviewed": true,
+    "codex_json_parses": true,
+    "claude_template_json_parses": true,
+    "codex_item_ids_unique": true,
+    "codex_item_page_bounds_valid": true,
+    "required_claim_transcriptions_present": true,
+    "required_figure_and_table_captions_present": true,
+    "claude_handoff_contains_codex_judgments": false
+  }
+}

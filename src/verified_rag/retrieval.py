@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, ensure_default_config, utc_now
+from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.ids import new_id
 from verified_rag.model_profiles import (
     adaptive_setting,
@@ -456,7 +457,8 @@ class CorpusIndexBuilder:
     def build(self) -> dict[str, object]:
         generation_id = new_id("corpus_index_generation")
         created_at = utc_now()
-        with self.database.connection() as connection:
+        with self.database.connection() as connection, connection:
+            EvidencePresentationService().sync_active(connection)
             config_version = ensure_default_config(connection, self.settings)
             chunks = [dict(row) for row in connection.execute(self._chunk_query())]
             summaries = [dict(row) for row in connection.execute(self._summary_query())]
@@ -724,8 +726,11 @@ class CorpusIndexBuilder:
         FROM papers p
         JOIN current_evidence_objects eo
           ON eo.paper_id = p.paper_id AND eo.run_id = p.active_run_id
+        JOIN evidence_navigation_metadata navigation
+          ON navigation.evidence_object_id = eo.evidence_object_id
         WHERE p.status = 'active' AND p.active_run_id = eo.run_id
           AND eo.verification_state = 'accepted'
+          AND navigation.answer_eligibility = 'answer_eligible'
         UNION ALL
         SELECT ('parser-table:' || pt.table_id) AS record_id,
                'parser_table' AS record_kind,

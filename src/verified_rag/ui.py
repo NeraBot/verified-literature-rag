@@ -5,7 +5,7 @@ from html import escape
 
 STYLE = """
 :root{color-scheme:light dark;font-family:Inter,system-ui,sans-serif;--bg:#0d1117;--panel:#161b22;--panel-raised:#1c2330;--line:#30363d;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--accent-soft:#1f3a5f;--ok:#3fb950;--warn:#d29922;--danger:#f85149}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;z-index:10;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}.error{color:var(--danger)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button.secondary{background:#21262d}button.danger-button{background:#8e1519}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}.file-summary{margin:-.5rem 0 1rem}.status-panel{border-left:4px solid var(--accent)}.status-panel.success{border-left-color:var(--ok)}.status-panel.failure{border-left-color:var(--danger)}.progress-track{height:.65rem;background:#21262d;border-radius:99px;overflow:hidden;margin:.75rem 0}.progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}.progress-bar.indeterminate{width:38%;animation:progress-sweep 1.4s ease-in-out infinite}.progress-bar.complete{width:100%;background:var(--ok)}@keyframes progress-sweep{from{transform:translateX(-110%)}to{transform:translateX(290%)}}.status-actions{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem}.activity.current{border-color:var(--accent)}.help-item{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}.pdf-page{display:block;width:100%;height:auto;background:white;border:1px solid var(--line);border-radius:8px}.back-button{display:inline-block;padding:.55rem .8rem;border:1px solid var(--line);border-radius:8px;background:#21262d;text-decoration:none}.reason-options{display:grid;gap:.55rem;margin:.5rem 0 1rem}.reason-option{display:flex;gap:.6rem;align-items:flex-start}.reason-option input{width:auto;margin:.2rem 0 0}.reason-option span{line-height:1.35}.other-reason-details[hidden]{display:none}.inline-evidence{margin:.75rem 0;border:1px solid var(--line);border-radius:8px;background:var(--bg)}.inline-evidence summary{cursor:pointer;padding:.75rem;color:var(--accent);font-weight:600}.inline-evidence[open] summary{border-bottom:1px solid var(--line)}.inline-evidence-content{padding:.75rem}.inline-evidence-content blockquote{margin-top:.5rem}.page-intro{max-width:760px;margin-bottom:1.5rem}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:.76rem;font-weight:700;color:var(--accent)}.privacy-banner{display:flex;gap:1rem;align-items:flex-start;background:linear-gradient(135deg,#132a22,var(--panel));border-color:#285d43}.privacy-mark{display:grid;place-items:center;flex:0 0 2.5rem;height:2.5rem;border-radius:50%;background:#173d2b;color:var(--ok);font-weight:800}.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:1rem 0}.summary-item{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:.85rem}.summary-item strong{display:block;font-size:1.12rem;margin-top:.25rem}.setup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.85rem}.setup-choice{background:var(--panel-raised);border:1px solid var(--line);border-radius:10px;padding:1rem;display:flex;flex-direction:column}.setup-choice p{flex:1}.model-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.model-card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:1.1rem;display:flex;flex-direction:column;min-height:390px}.model-card.recommended{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-soft)}.model-card.selected{border-color:var(--ok)}.model-title{display:flex;justify-content:space-between;gap:.75rem;align-items:flex-start}.model-title h3{margin:.35rem 0}.model-copy{min-height:3.6rem}.model-specs{display:grid;grid-template-columns:1fr 1fr;gap:.55rem;margin:1rem 0}.model-spec{background:var(--bg);border-radius:8px;padding:.65rem}.model-spec small{display:block;color:var(--muted)}.model-actions{display:flex;gap:.55rem;flex-wrap:wrap;margin-top:auto}.model-actions button{flex:1}.button-link{display:inline-block;background:#238636;color:white;text-decoration:none;padding:.65rem;border-radius:8px;border:1px solid var(--line)}.button-link.secondary{background:#21262d}.operation-panel{position:sticky;bottom:1rem;z-index:8;box-shadow:0 10px 30px #0008}.readiness-list{display:grid;gap:.55rem;margin-top:1rem}.readiness-item{display:flex;gap:.65rem;align-items:flex-start;padding:.65rem;border-radius:8px;background:var(--bg)}.readiness-icon{font-weight:800}.compact{margin:.35rem 0}.digest{font-family:ui-monospace,monospace;font-size:.78rem;word-break:break-all}.section-heading{display:flex;justify-content:space-between;gap:1rem;align-items:end;margin:2rem 0 1rem}@media(prefers-reduced-motion:reduce){.progress-bar.indeterminate{animation:none;width:100%;opacity:.6}}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem;gap:.75rem;overflow-x:auto}main{padding:1rem}.model-specs{grid-template-columns:1fr}.section-heading{align-items:start;flex-direction:column}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}a{color:var(--accent)}nav{position:sticky;top:0;z-index:10;padding:1rem 2rem;background:#010409;border-bottom:1px solid var(--line);display:flex;gap:1.25rem;align-items:center}nav strong{margin-right:auto}main{max-width:1050px;margin:0 auto;padding:2rem}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:1rem;margin-bottom:1rem}.muted{color:var(--muted)}.badge{display:inline-block;border:1px solid var(--line);border-radius:99px;padding:.2rem .55rem;font-size:.8rem}.ok{color:var(--ok)}.warn{color:var(--warn)}.error{color:var(--danger)}input,select,textarea,button{font:inherit;padding:.65rem;border-radius:8px;border:1px solid var(--line)}input,select,textarea{background:var(--bg);color:var(--text);width:100%;margin:.25rem 0 1rem}textarea{min-height:7rem;resize:vertical}button{background:#238636;color:white;cursor:pointer}button.secondary{background:#21262d}button.danger-button{background:#8e1519}button:disabled{opacity:.6;cursor:wait}blockquote{border-left:3px solid var(--accent);padding-left:1rem;margin-left:0}.claim{border-top:1px solid var(--line);padding-top:1rem;margin-top:1rem}.activity{font-family:ui-monospace,monospace;font-size:.9rem}.cols{display:grid;grid-template-columns:2fr 1fr;gap:1rem}.file-summary{margin:-.5rem 0 1rem}.status-panel{border-left:4px solid var(--accent)}.status-panel.success{border-left-color:var(--ok)}.status-panel.failure{border-left-color:var(--danger)}.progress-track{height:.65rem;background:#21262d;border-radius:99px;overflow:hidden;margin:.75rem 0}.progress-bar{height:100%;width:0;background:var(--accent);transition:width .2s}.progress-bar.indeterminate{width:38%;animation:progress-sweep 1.4s ease-in-out infinite}.progress-bar.complete{width:100%;background:var(--ok)}@keyframes progress-sweep{from{transform:translateX(-110%)}to{transform:translateX(290%)}}.status-actions{display:flex;gap:.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem}.activity.current{border-color:var(--accent)}.help-item{border-top:1px solid var(--line);padding-top:.75rem;margin-top:.75rem}.pdf-page{display:block;width:100%;height:auto;background:white;border:1px solid var(--line);border-radius:8px}.back-button{display:inline-block;padding:.55rem .8rem;border:1px solid var(--line);border-radius:8px;background:#21262d;text-decoration:none}.reason-options{display:grid;gap:.55rem;margin:.5rem 0 1rem}.reason-option{display:flex;gap:.6rem;align-items:flex-start}.reason-option input{width:auto;margin:.2rem 0 0}.reason-option span{line-height:1.35}.other-reason-details[hidden]{display:none}.inline-evidence{margin:.75rem 0;border:1px solid var(--line);border-radius:8px;background:var(--bg)}.inline-evidence summary{cursor:pointer;padding:.75rem;color:var(--accent);font-weight:600}.inline-evidence[open] summary{border-bottom:1px solid var(--line)}.inline-evidence-content{padding:.75rem}.inline-evidence-content blockquote{margin-top:.5rem}.page-intro{max-width:760px;margin-bottom:1.5rem}.eyebrow{text-transform:uppercase;letter-spacing:.12em;font-size:.76rem;font-weight:700;color:var(--accent)}.privacy-banner{display:flex;gap:1rem;align-items:flex-start;background:linear-gradient(135deg,#132a22,var(--panel));border-color:#285d43}.privacy-mark{display:grid;place-items:center;flex:0 0 2.5rem;height:2.5rem;border-radius:50%;background:#173d2b;color:var(--ok);font-weight:800}.summary-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:.75rem;margin:1rem 0}.summary-item{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:.85rem}.summary-item strong{display:block;font-size:1.12rem;margin-top:.25rem}.setup-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:.85rem}.setup-choice{background:var(--panel-raised);border:1px solid var(--line);border-radius:10px;padding:1rem;display:flex;flex-direction:column}.setup-choice p{flex:1}.model-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}.model-card{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:1.1rem;display:flex;flex-direction:column;min-height:390px}.model-card.recommended{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent-soft)}.model-card.selected{border-color:var(--ok)}.model-title{display:flex;justify-content:space-between;gap:.75rem;align-items:flex-start}.model-title h3{margin:.35rem 0}.model-copy{min-height:3.6rem}.model-specs{display:grid;grid-template-columns:1fr 1fr;gap:.55rem;margin:1rem 0}.model-spec{background:var(--bg);border-radius:8px;padding:.65rem}.model-spec small{display:block;color:var(--muted)}.model-actions{display:flex;gap:.55rem;flex-wrap:wrap;margin-top:auto}.model-actions button{flex:1}.button-link{display:inline-block;background:#238636;color:white;text-decoration:none;padding:.65rem;border-radius:8px;border:1px solid var(--line)}.button-link.secondary{background:#21262d}.operation-panel{position:sticky;bottom:1rem;z-index:8;box-shadow:0 10px 30px #0008}.readiness-list{display:grid;gap:.55rem;margin-top:1rem}.readiness-item{display:flex;gap:.65rem;align-items:flex-start;padding:.65rem;border-radius:8px;background:var(--bg)}.readiness-icon{font-weight:800}.compact{margin:.35rem 0}.digest{font-family:ui-monospace,monospace;font-size:.78rem;word-break:break-all}.section-heading{display:flex;justify-content:space-between;gap:1rem;align-items:end;margin:2rem 0 1rem}.evidence-card{border:1px solid var(--line);border-radius:10px;padding:1rem;margin-top:.8rem;background:var(--bg)}.evidence-card[hidden]{display:none}.evidence-card h3{margin:.65rem 0 .35rem}.evidence-card details{margin-top:.75rem}.evidence-filters{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}.evidence-filter[aria-pressed=true]{box-shadow:0 0 0 2px var(--accent);background:var(--accent-soft)}.evidence-meta{display:flex;gap:.45rem;flex-wrap:wrap;align-items:center}.pdf-stage{position:relative;width:100%}.evidence-highlight{position:absolute;border:3px solid #ffbf00;background:rgba(255,191,0,.24);border-radius:3px;pointer-events:none;z-index:2}.evidence-highlight:focus{outline:3px solid white;outline-offset:2px}.highlight-label{display:inline-block;margin:.5rem 0;color:#ffcf40;font-weight:700}@media(prefers-reduced-motion:reduce){.progress-bar.indeterminate{animation:none;width:100%;opacity:.6}}@media(max-width:760px){.cols{grid-template-columns:1fr}nav{padding:1rem;gap:.75rem;overflow-x:auto}main{padding:1rem}.model-specs{grid-template-columns:1fr}.section-heading{align-items:start;flex-direction:column}}
 """
 
 
@@ -38,6 +38,11 @@ def setup_view() -> str:
       <div id="dependency-list" class="readiness-list" aria-live="polite">
         <div class="readiness-item"><span class="readiness-icon">·</span><span>Checking local services…</span></div>
       </div>
+      <h3>Active library review boundary</h3>
+      <div id="setup-review-summary" class="summary-grid" aria-live="polite">
+        <div class="summary-item"><span class="muted">Status</span><strong>Checking…</strong></div>
+      </div>
+      <p><a href="/review">Open the evidence Review workbench</a></p>
     </section>
 
     <section class="card">
@@ -61,6 +66,7 @@ def setup_view() -> str:
     <script>
     const dependencyList=document.querySelector('#dependency-list');
     const systemSummary=document.querySelector('#system-summary');
+    const setupReviewSummary=document.querySelector('#setup-review-summary');
     const operation=document.querySelector('#setup-operation');
     const operationTitle=document.querySelector('#setup-operation-title');
     const operationMessage=document.querySelector('#setup-operation-message');
@@ -81,6 +87,8 @@ def setup_view() -> str:
     function setSetupDisabled(disabled){refresh.disabled=disabled;dependencyList.querySelectorAll('[data-start]').forEach(button=>button.disabled=disabled);}
     function render(data){
       systemSummary.innerHTML=`<div class="summary-item"><span class="muted">System memory</span><strong>${escapeHtml(humanBytes(data.system.total_system_memory_bytes))}</strong></div><div class="summary-item"><span class="muted">Free storage</span><strong>${escapeHtml(humanBytes(data.system.available_disk_bytes))}</strong></div><div class="summary-item"><span class="muted">Boundary</span><strong>${data.local_only?'Local only':'Check configuration'}</strong></div>`;
+      const review=data.active_corpus_review_summary||{};
+      setupReviewSummary.innerHTML=`<div class="summary-item"><span class="muted">Pending parser tasks</span><strong>${Number(review.pending||0)}</strong></div><div class="summary-item"><span class="muted">Evidence needing review</span><strong>${Number(review.needs_review_evidence_objects||0)}</strong></div><div class="summary-item"><span class="muted">Linked pending tasks</span><strong>${Number(review.linked_pending_tasks||0)}</strong></div><div class="summary-item"><span class="muted">Unmaterialized risks</span><strong>${Number(review.unmaterialized_pending_risks||0)}</strong></div>`;
       const grobidOperation=data.operations?.grobid||{};
       const wasGrobidStarting=serverStartupActive;
       const grobidStarting=grobidOperation.state==='starting';
@@ -262,6 +270,8 @@ def models_view() -> str:
       const modelChecks=(data.checks||[]).filter(item=>selectedCodes.has(item.code));
       const otherBlockers=(data.blockers||[]).filter(item=>!selectedCodes.has(item.code));
       const rows=modelChecks.map(item=>`<div class="readiness-item"><span class="readiness-icon ${item.status==='passed'?'ok':'warn'}">${item.status==='passed'?'✓':'!'}</span><span><strong>${escapeHtml(item.code.replaceAll('_',' '))}</strong><br><span class="muted">${escapeHtml(item.detail)}</span></span></div>`);
+      const review=data.active_corpus_review_summary||{};
+      rows.push(`<div class="readiness-item"><span class="readiness-icon ${Number(review.pending||0)||Number(review.needs_review_evidence_objects||0)?'warn':'ok'}">${Number(review.pending||0)||Number(review.needs_review_evidence_objects||0)?'!':'✓'}</span><span><strong>Active library review boundary</strong><br><span class="muted">${Number(review.pending||0)} pending parser task(s), ${Number(review.needs_review_evidence_objects||0)} evidence object(s) needing review, ${Number(review.linked_pending_tasks||0)} linked task(s), and ${Number(review.unmaterialized_pending_risks||0)} unmaterialized risk(s). <a href="/review">Open Review</a>.</span></span></div>`);
       if(otherBlockers.length)rows.push(`<div class="readiness-item"><span class="readiness-icon warn">!</span><span><strong>${otherBlockers.length} corpus or evaluation gate${otherBlockers.length===1?'':'s'} remain</strong><br><span class="muted">Model setup can finish now. Upload, indexing, evaluation, or provider checks are tracked separately.</span></span></div>`);
       if(data.status==='ready')rows.unshift('<div class="readiness-item"><span class="readiness-icon ok">✓</span><span><strong>This device is ready for local alpha use.</strong></span></div>');
       readinessList.innerHTML=rows.join('')||'<div class="readiness-item"><span class="warn">!</span><span>No readiness details were returned.</span></div>';
@@ -442,7 +452,7 @@ def ask_view(papers: list[dict[str, object]]) -> str:
         panel.querySelectorAll('.answer-suggestion').forEach(button=>button.addEventListener('click',()=>{{form.question.value=button.textContent;form.requestSubmit();}}));
         panel.querySelectorAll('.inline-evidence').forEach(details=>details.addEventListener('toggle',async()=>{{
           if(!details.open||details.dataset.loaded)return;details.dataset.loaded='loading';const content=details.querySelector('.inline-evidence-content');content.innerHTML='<p class="muted">Loading exact evidence…</p>';
-          try{{const evidenceResponse=await fetch(`/api/evidence/${{encodeURIComponent(details.dataset.spanId)}}`,{{cache:'no-store'}}),evidence=await evidenceResponse.json();if(!evidenceResponse.ok)throw new Error(evidence.detail||'Evidence could not be loaded');const page=Number(evidence.page_start),pdfUrl=`/library/${{encodeURIComponent(evidence.paper_id)}}/pdf/view?page=${{page}}`;content.innerHTML=`<p><strong>${{escapeHtml(evidence.title)}}</strong> · Page ${{page}}${{evidence.section?` · ${{escapeHtml(evidence.section)}}`:''}}</p><blockquote>${{escapeHtml(evidence.quote_text)}}</blockquote><p class="muted">This is the exact stored source used for the answer above.</p><p><a class="back-button" href="${{pdfUrl}}" target="_blank" rel="noopener">Open original PDF at page ${{page}}</a></p>`;details.dataset.loaded='true';}}
+          try{{const evidenceResponse=await fetch(`/api/evidence/${{encodeURIComponent(details.dataset.spanId)}}`,{{cache:'no-store'}}),evidence=await evidenceResponse.json();if(!evidenceResponse.ok)throw new Error(evidence.detail||'Evidence could not be loaded');const hasPage=evidence.page_start!==null&&evidence.page_start!==undefined,page=hasPage?Number(evidence.page_start):null,pdfUrl=hasPage?`/library/${{encodeURIComponent(evidence.paper_id)}}/pdf/view?page=${{page}}&evidence=${{encodeURIComponent(evidence.span_id)}}`:null,pageLabel=hasPage?`Page ${{page}}`:'Document-level; no page anchor',sourceAction=pdfUrl?`<p><a class="back-button" href="${{pdfUrl}}" target="_blank" rel="noopener">Open highlighted source</a></p>`:'<p class="muted">No PDF page action is available for this source.</p>';content.innerHTML=`<p><strong>${{escapeHtml(evidence.title)}}</strong> · ${{pageLabel}}${{evidence.section?` · ${{escapeHtml(evidence.section)}}`:''}}</p><blockquote>${{escapeHtml(evidence.quote_text)}}</blockquote><p class="muted">This is the exact stored source used for the answer above.</p>${{sourceAction}}`;details.dataset.loaded='true';}}
           catch(error){{content.innerHTML=`<p class="error">${{escapeHtml(error.message)}}</p>`;delete details.dataset.loaded;}}
         }}));
       }}catch(error){{panel.innerHTML=`<span class="badge warn">error</span><p>${{escapeHtml(error.message)}}</p>`;}}
@@ -612,7 +622,14 @@ def diagnostic_evidence_view(item: dict[str, object]) -> str:
     return shell("Diagnostic evidence", body)
 
 
-def review_view(pending_items: list[dict[str, object]]) -> str:
+def review_view(
+    pending_items: list[dict[str, object]],
+    *,
+    parser_batches: list[dict[str, object]] | None = None,
+    parser_summary: dict[str, object] | None = None,
+) -> str:
+    parser_batches = parser_batches or []
+    parser_summary = parser_summary or {"pending": 0, "counts": {}}
     cards = ""
     for item in pending_items:
         evidence = "".join(
@@ -620,7 +637,7 @@ def review_view(pending_items: list[dict[str, object]]) -> str:
             f"<p>Page {escape(str(span['page_start']))} · "
             f"{escape(str(span.get('section') or 'unsectioned'))} · "
             f"{escape(str(span['source_kind']))} · "
-            f"<a href='/library/{escape(str(item['paper_id']))}/pdf/view?page={int(span['page_start'])}'>Open PDF at this page</a></p>"
+            f"<a href='/library/{escape(str(item['paper_id']))}/pdf/view?page={int(span['page_start'])}&amp;evidence={escape(str(span['span_id']))}'>Open highlighted source</a></p>"
             for span in item["evidence"]
         )
         verification = item.get("verification") or {}
@@ -665,23 +682,162 @@ def review_view(pending_items: list[dict[str, object]]) -> str:
           <div class="review-result" role="status" aria-live="polite"></div>
         </article>
         """
-    if not cards:
+    parser_cards = ""
+    for batch in parser_batches:
+        batch_pages = batch.get("pages")
+        pages = batch_pages if isinstance(batch_pages, list) else []
+        page_links = " · ".join(
+            f"<a href='/library/{escape(str(batch['paper_id']))}/pdf/view?page={page}'>page {page}</a>"
+            for page in pages
+            if isinstance(page, int)
+        )
+        parser_items = ""
+        for item in batch.get("items", []):
+            evidence_payload = item.get("evidence")
+            evidence_map = (
+                evidence_payload
+                if isinstance(evidence_payload, dict)
+                else {}
+            )
+            linked_payload = item.get("linked_evidence_objects")
+            linked_objects = (
+                linked_payload if isinstance(linked_payload, list) else []
+            )
+            edit_objects = ""
+            for index, linked in enumerate(linked_objects):
+                if not isinstance(linked, dict):
+                    continue
+                evidence_object_id = str(
+                    linked.get("evidence_object_id") or ""
+                )
+                page_start = linked.get("page_start")
+                source_link = (
+                    f"<a href='/evidence/{escape(evidence_object_id)}' "
+                    "target='_blank' rel='noopener'>Open exact source</a>"
+                    if evidence_object_id
+                    else "No exact source action is available."
+                )
+                card_title = str(
+                    linked.get("card_title")
+                    or linked.get("object_kind")
+                    or "Evidence object"
+                )
+                if page_start is not None:
+                    card_title += f" · page {int(page_start)}"
+                canonical_payload = linked.get("canonical_payload")
+                canonical_text = json.dumps(
+                    (
+                        canonical_payload
+                        if isinstance(canonical_payload, dict)
+                        else {}
+                    ),
+                    indent=2,
+                    sort_keys=True,
+                )
+                edit_objects += f"""
+                <fieldset class="parser-edit-object" data-edit-object="{escape(evidence_object_id)}">
+                  <legend>
+                    <label><input type="radio" name="edit_target" value="{escape(evidence_object_id)}" {"checked" if index == 0 else ""} style="width:auto"> {escape(card_title)}</label>
+                  </legend>
+                  <p>{source_link}</p>
+                  <label>Corrected source text
+                    <textarea class="edited-display-text" minlength="1" maxlength="12000">{escape(str(linked.get("display_text") or ""))}</textarea>
+                  </label>
+                  <details>
+                    <summary>Advanced structured content</summary>
+                    <p class="muted">Normally leave this unchanged. If the correction changes a number, operator, table cell, or formula structure, update the matching structured value too.</p>
+                    <label>Structured JSON
+                      <textarea class="edited-canonical-payload" spellcheck="false">{escape(canonical_text)}</textarea>
+                    </label>
+                  </details>
+                </fieldset>
+                """
+            edit_panel = (
+                f"""
+                <details class="parser-edit-panel">
+                  <summary>Correct this source object</summary>
+                  <p class="muted">Choose the exact object you checked. The correction creates a new append-only human version; it never overwrites parser output.</p>
+                  {edit_objects}
+                </details>
+                """
+                if edit_objects
+                else (
+                    "<p class='muted'>This parser risk is not linked to a current "
+                    "evidence object, so it can be accepted, resolved, or rejected "
+                    "but not edited here.</p>"
+                )
+            )
+            parser_items += f"""
+            <article class="evidence-card parser-review-item" data-review-item-id="{escape(str(item["review_item_id"]))}">
+              <div class="evidence-meta">
+                <span class="badge warn">{escape(str(item["severity"]))}</span>
+                <span class="badge">{escape(str(item["object_kind"]).replace("_", " "))}</span>
+              </div>
+              <h3>{escape(str(item["reason_code"]).replace("_", " ").title())}</h3>
+              <p>{escape(str(item["recommended_action"]).replace("_", " "))}</p>
+              <p class="muted">Object key: <code>{escape(str(item["object_key"]))}</code></p>
+              <details><summary>Parser evidence and diagnostics</summary><pre>{escape(json.dumps(evidence_map, indent=2, sort_keys=True))}</pre></details>
+              {edit_panel}
+              <form class="parser-decision-form">
+                <input type="hidden" name="reviewer" value="local_user">
+                <input type="hidden" name="value_json" value="{{}}">
+                <label><input type="checkbox" name="source_confirmed" style="width:auto"> I checked the exact source before accepting, resolving, or editing this item.</label>
+                <div class="status-actions">
+                  <button type="submit" data-decision="accepted">Accept source object</button>
+                  {"<button class='secondary' type='submit' data-decision='edited'>Save checked correction</button>" if edit_objects else ""}
+                  <button class="secondary" type="submit" data-decision="resolved">Resolve without change</button>
+                  <button class="danger-button" type="submit" data-decision="rejected">Reject source object</button>
+                </div>
+              </form>
+              <div class="review-result" role="status" aria-live="polite"></div>
+            </article>
+            """
+        parser_cards += f"""
+        <section class="card parser-review-batch">
+          <div class="evidence-meta">
+            <span class="badge warn">{escape(str(batch["highest_severity"]))}</span>
+            <span class="badge">{int(batch["item_count"])} parser item(s)</span>
+          </div>
+          <h2>{escape(str(batch["title"]))}</h2>
+          <p class="muted">Reasons: {escape(", ".join(str(value).replace("_", " ") for value in batch["reason_codes"]))}</p>
+          <p>{page_links or "No verified page anchor is available for this batch."}</p>
+          {parser_items}
+        </section>
+        """
+    if not cards and not parser_cards:
         cards = (
             "<section class='card'><span class='badge ok'>clear</span>"
-            "<h2>No excluded claims need review</h2>"
-            "<p class='muted'>Claims appear here only when automatic verification blocks them.</p></section>"
+            "<h2>No evidence or claims need review</h2>"
+            "<p class='muted'>Parser uncertainty and blocked claims appear here instead of being hidden.</p></section>"
         )
+    parser_pending = int(parser_summary.get("pending", 0))
+    needs_review_objects = int(
+        parser_summary.get("needs_review_evidence_objects", 0)
+    )
+    linked_pending = int(parser_summary.get("linked_pending_tasks", 0))
+    unmaterialized = int(
+        parser_summary.get("unmaterialized_pending_risks", 0)
+    )
     body = f"""
-    <h1>Review claims</h1>
-    <p class="muted">Only unresolved problems stay in this queue. Accepting a claim creates an evidence-linked revision; rejecting it archives the bad extraction. Neither action erases the original.</p>
+    <h1>Review evidence and claims</h1>
+    <p class="muted">This queue combines parser uncertainty with blocked semantic claims. Decisions are append-only: accepting or rejecting never erases the original parser output.</p>
+    <div class="summary-grid" aria-label="Active corpus review totals">
+      <div class="summary-item"><span class="muted">Pending parser tasks</span><strong>{parser_pending}</strong></div>
+      <div class="summary-item"><span class="muted">Evidence objects needing review</span><strong>{needs_review_objects}</strong></div>
+      <div class="summary-item"><span class="muted">Linked pending tasks</span><strong>{linked_pending}</strong></div>
+      <div class="summary-item"><span class="muted">Unmaterialized parser risks</span><strong>{unmaterialized}</strong></div>
+    </div>
     <p><a class="back-button" href="/archive">Open Archive and decision log</a></p>
-    <h2>Needs your decision ({len(pending_items)})</h2>
+    <h2>Parser evidence needing review ({parser_pending})</h2>
+    {parser_cards}
+    <h2>Excluded claims needing review ({len(pending_items)})</h2>
     {cards}
     <script>
     function escapeHtml(value){{const element=document.createElement('div');element.textContent=String(value);return element.innerHTML;}}
     async function submitReview(form,url,workingLabel,button){{const container=form.closest('.review-item,.archive-item'),result=container.querySelector('.review-result'),buttons=form.querySelectorAll('button');buttons.forEach(item=>item.disabled=true);const originalLabel=button.textContent;button.textContent=workingLabel;try{{const response=await fetch(url,{{method:'POST',body:new FormData(form)}}),data=await response.json();if(!response.ok)throw new Error(data.detail?.message||data.detail||'Review action failed');window.location.reload();}}catch(error){{result.innerHTML=`<p class="error">${{escapeHtml(error.message)}}</p>`;buttons.forEach(item=>item.disabled=false);button.textContent=originalLabel;}}}}
     {REASON_CONTROLS_SCRIPT}
     document.querySelectorAll('.claim-decision-form').forEach(form=>form.addEventListener('submit',event=>{{event.preventDefault();const card=form.closest('.review-item'),action=event.submitter?.dataset.action;if(!prepareReason(form))return;if(action==='accept'&&!form.confirm.checked){{card.querySelector('.review-result').innerHTML='<p class="error">Confirm that you checked the original PDF before accepting.</p>';return;}}const rejecting=action==='reject',url=rejecting?`/api/reviews/claims/${{encodeURIComponent(card.dataset.claimId)}}/reject`:`/api/reviews/claims/${{encodeURIComponent(card.dataset.claimId)}}`;submitReview(form,url,rejecting?'Archiving…':'Recording review…',event.submitter);}}));
+    document.querySelectorAll('.parser-decision-form').forEach(form=>form.addEventListener('submit',event=>{{event.preventDefault();const card=form.closest('.parser-review-item'),decision=event.submitter?.dataset.decision,result=card.querySelector('.review-result');if(decision!=='rejected'&&!form.source_confirmed.checked){{result.innerHTML='<p class="error">Confirm that you checked the exact source before accepting, resolving, or editing this parser item.</p>';return;}}const data=new FormData(form);data.set('decision',decision);if(decision==='edited'){{const selected=card.querySelector('input[name="edit_target"]:checked');if(!selected){{result.innerHTML='<p class="error">Choose the linked evidence object you corrected.</p>';return;}}const editor=[...card.querySelectorAll('[data-edit-object]')].find(item=>item.dataset.editObject===selected.value),displayText=editor?.querySelector('.edited-display-text')?.value.trim(),canonicalText=editor?.querySelector('.edited-canonical-payload')?.value||'{{}}';if(!displayText){{result.innerHTML='<p class="error">Corrected source text cannot be empty.</p>';return;}}let canonicalPayload;try{{canonicalPayload=JSON.parse(canonicalText);}}catch(error){{result.innerHTML='<p class="error">Structured content must be valid JSON.</p>';return;}}if(!canonicalPayload||Array.isArray(canonicalPayload)||typeof canonicalPayload!=='object'){{result.innerHTML='<p class="error">Structured content must be a JSON object.</p>';return;}}data.set('value_json',JSON.stringify({{evidence_object_id:selected.value,display_text:displayText,canonical_payload:canonicalPayload}}));}}const buttons=form.querySelectorAll('button'),button=event.submitter,original=button.textContent;buttons.forEach(item=>item.disabled=true);button.textContent='Recording decision…';fetch(`/api/parser-review/${{encodeURIComponent(card.dataset.reviewItemId)}}/decision`,{{method:'POST',body:data}}).then(async response=>{{const payload=await response.json();if(!response.ok)throw new Error(payload.detail?.message||payload.detail||'Parser review action failed');window.location.reload();}}).catch(error=>{{result.innerHTML=`<p class="error">${{escapeHtml(error.message)}}</p>`;buttons.forEach(item=>item.disabled=false);button.textContent=original;}});}}));
     </script>
     """
     return shell("Review", body)
@@ -807,26 +963,96 @@ def library_view(
     return shell("Library", body)
 
 
-def pdf_page_view(*, paper_id: str, title: str, page: int, page_count: int) -> str:
+def pdf_page_view(
+    *,
+    paper_id: str,
+    title: str,
+    page: int,
+    page_count: int,
+    highlight: dict[str, object] | None = None,
+) -> str:
     safe_paper_id = escape(paper_id)
+    evidence_id = (
+        escape(str(highlight["evidence_id"])) if highlight is not None else ""
+    )
+
+    def page_url(target_page: int) -> str:
+        suffix = f"&amp;evidence={evidence_id}" if evidence_id else ""
+        return f"/library/{safe_paper_id}/pdf/view?page={target_page}{suffix}"
+
     previous = (
-        f'<a href="/library/{safe_paper_id}/pdf/view?page={page - 1}">← Previous page</a>'
+        f'<a href="{page_url(page - 1)}">← Previous page</a>'
         if page > 1
         else ""
     )
     following = (
-        f'<a href="/library/{safe_paper_id}/pdf/view?page={page + 1}">Next page →</a>'
+        f'<a href="{page_url(page + 1)}">Next page →</a>'
         if page < page_count
         else ""
     )
+    overlays = ""
+    highlight_status = ""
+    highlight_controls = ""
+    if highlight is not None:
+        boxes = highlight.get("boxes")
+        box_list = boxes if isinstance(boxes, list) else []
+        overlays = "".join(
+            (
+                "<span class='evidence-highlight' tabindex='0' "
+                "aria-label='Exact evidence region' "
+                f"style='left:{float(box['left_percent']):.5f}%;"
+                f"top:{float(box['top_percent']):.5f}%;"
+                f"width:{float(box['width_percent']):.5f}%;"
+                f"height:{float(box['height_percent']):.5f}%'></span>"
+            )
+            for box in box_list
+            if isinstance(box, dict)
+        )
+        pages = highlight.get("pages")
+        source_pages = pages if isinstance(pages, list) else []
+        page_links = " ".join(
+            f"<a href='{page_url(source_page)}'>page {source_page}</a>"
+            for source_page in source_pages
+            if isinstance(source_page, int)
+        )
+        if overlays:
+            highlight_status = (
+                "<p class='highlight-label' role='status'>"
+                "Highlighted source region</p>"
+                f"<p class='muted'>Evidence pages: {page_links}</p>"
+            )
+            highlight_controls = (
+                "<button id='toggle-highlight' class='secondary' type='button' "
+                "aria-pressed='true'>Hide highlight</button>"
+            )
+        else:
+            page_hint = (
+                f" Source pages: {page_links}." if page_links else ""
+            )
+            highlight_status = (
+                "<p class='warn' role='status'><strong>Exact region unavailable "
+                "on this page.</strong> No location has been estimated."
+                f"{page_hint}</p>"
+            )
     body = f"""
     <p><a href="/library/{safe_paper_id}">← {escape(title)}</a></p>
     <h1>{escape(title)}</h1>
     <section class="card">
       <div class="status-actions">{previous}<strong>Page {page} of {page_count}</strong>{following}</div>
+      {highlight_status}
+      <div class="status-actions">{highlight_controls}</div>
       <p><a href="/library/{safe_paper_id}/pdf?download=true">Download the original PDF</a></p>
-      <img class="pdf-page" src="/library/{safe_paper_id}/pdf/pages/{page}.png" alt="{escape(title)}, page {page}">
+      <div id="pdf-stage" class="pdf-stage">
+        <img class="pdf-page" src="/library/{safe_paper_id}/pdf/pages/{page}.png" alt="{escape(title)}, page {page}">
+        {overlays}
+      </div>
     </section>
+    <script>
+    const toggle=document.querySelector('#toggle-highlight');
+    if(toggle)toggle.addEventListener('click',()=>{{const visible=toggle.getAttribute('aria-pressed')==='true';document.querySelectorAll('.evidence-highlight').forEach(region=>region.hidden=visible);toggle.setAttribute('aria-pressed',String(!visible));toggle.textContent=visible?'Show highlight':'Hide highlight';}});
+    const firstHighlight=document.querySelector('.evidence-highlight');
+    if(firstHighlight)requestAnimationFrame(()=>firstHighlight.scrollIntoView({{block:'center'}}));
+    </script>
     """
     return shell(f"{title} · page {page}", body)
 
@@ -850,24 +1076,135 @@ def paper_view(result: dict[str, object]) -> str:
         sections += f"<section class='card'><h2>{escape(kind.replace('_', ' ').title())}</h2>{items}</section>"
     source_objects = result.get("evidence_objects") or []
     if source_objects:
+        quality = result.get("evidence_quality") or {}
+        filter_order = (
+            "answer_eligible",
+            "needs_review",
+            "context_only",
+            "bibliography",
+            "excluded_fragment",
+        )
+        default_filter = next(
+            (
+                status
+                for status in filter_order
+                if int(quality.get(status, 0)) > 0
+            ),
+            "answer_eligible",
+        )
+        kind_counts: dict[str, int] = {}
+        for source_item in source_objects:
+            source_kind = str(source_item.get("object_kind") or "other")
+            kind_counts[source_kind] = kind_counts.get(source_kind, 0) + 1
+        kind_options = (
+            f"<option value='all'>All object types ({len(source_objects)})</option>"
+            + "".join(
+                f"<option value='{escape(kind)}'>{escape(kind.replace('_', ' ').title())} ({count})</option>"
+                for kind, count in sorted(kind_counts.items())
+            )
+        )
+        filters = "".join(
+            (
+                f"<button class='secondary evidence-filter' type='button' "
+                f"data-evidence-filter='{escape(status)}' "
+                f"aria-pressed='{'true' if status == default_filter else 'false'}'>"
+                f"{escape(status.replace('_', ' ').title())} "
+                f"({int(quality.get(status, 0))})</button>"
+            )
+            for status in filter_order
+            if quality.get(status, 0)
+        )
         source_items = ""
         for item in source_objects:
+            eligibility = str(item["answer_eligibility"])
+            payload = item.get("canonical_payload")
+            section_path = ""
+            if isinstance(payload, dict):
+                section_path = str(payload.get("section") or "").strip()
+                structure = payload.get("structure")
+                if not section_path and isinstance(structure, dict):
+                    raw_path = structure.get("section_path")
+                    if isinstance(raw_path, list):
+                        section_path = " › ".join(
+                            str(value).strip()
+                            for value in raw_path
+                            if str(value).strip()
+                        )
+            page_start = item.get("page_start")
+            page_end = item.get("page_end")
+            page_label = (
+                (
+                    f"Page {page_start}"
+                    if page_start == page_end or page_end is None
+                    else f"Pages {page_start}–{page_end}"
+                )
+                if page_start is not None
+                else "Document-level; no page anchor"
+            )
+            description = (
+                "<p><span class='badge'>Description · not evidence</span> "
+                f"{escape(str(item['description']))}</p>"
+                if item.get("description")
+                else ""
+            )
+            source_action = (
+                f"<a class='back-button' href='/library/{paper_id}/pdf/view?"
+                f"page={int(page_start)}&amp;evidence="
+                f"{escape(str(item['evidence_object_id']))}'>"
+                "Open highlighted source</a>"
+                if page_start is not None and item.get("bbox")
+                else (
+                    f"<a class='back-button' href='/library/{paper_id}/pdf/view?"
+                    f"page={int(page_start)}&amp;evidence="
+                    f"{escape(str(item['evidence_object_id']))}'>"
+                    "Open source page</a>"
+                    if page_start is not None
+                    else "<span class='muted'>No PDF page action available</span>"
+                )
+            )
+            review_badge = (
+                "<span class='badge warn'>human review pending</span>"
+                if eligibility == "needs_review"
+                else ""
+            )
             source_items += (
-                "<div class='claim'>"
+                f"<article class='evidence-card' data-evidence-eligibility='{escape(eligibility)}' "
+                f"data-evidence-kind='{escape(str(item['object_kind']))}' "
+                f"{'' if eligibility == default_filter else 'hidden'}>"
+                "<div class='evidence-meta'>"
                 f"<span class='badge ok'>{escape(str(item['verification_state']).replace('_', ' '))}</span>"
-                f"<p>{escape(str(item['display_text']))}</p>"
-                f"<p><a class='evidence-link' href='/evidence/{escape(str(item['evidence_object_id']))}'>"
-                f"Source object · {escape(str(item['object_kind']))} · "
-                f"p.{escape(str(item['page_start'] or '?'))}</a></p></div>"
+                f"<span class='badge {'ok' if eligibility == 'answer_eligible' else 'warn'}'>"
+                f"{escape(eligibility.replace('_', ' '))}</span>"
+                f"{review_badge}</div>"
+                f"<h3>{escape(str(item['card_title']))}</h3>"
+                f"{description}"
+                f"<p class='muted'>{escape(str(item['object_kind']).title())} · "
+                f"{escape(section_path or 'Unsectioned')} · {escape(page_label)}</p>"
+                "<details><summary>Exact source text</summary>"
+                f"<blockquote>{escape(str(item['display_text']))}</blockquote></details>"
+                "<div class='status-actions'>"
+                f"{source_action}"
+                f"<a class='evidence-link back-button' href='/evidence/{escape(str(item['evidence_object_id']))}'>"
+                "Inspect provenance</a></div></article>"
             )
         sections += (
-            "<section class='card'><h2>Accepted source objects</h2>"
+            "<section class='card'><h2>Source evidence</h2>"
             "<p class='muted'>These objects were checked for fidelity to the "
-            "immutable parse. This label does not assess scientific validity.</p>"
+            "immutable parse. Source fidelity, answer eligibility, and "
+            "scientific validity are separate concepts.</p>"
+            f"<div class='evidence-filters' aria-label='Evidence filters'>{filters}</div>"
+            "<label for='evidence-kind-filter'>Object type</label>"
+            f"<select id='evidence-kind-filter'>{kind_options}</select>"
             f"{source_items}</section>"
         )
     summary = escape(
-        str(extraction.get("navigation_summary") or "No navigation summary")
+        str(
+            extraction.get("navigation_summary")
+            or (
+                "No source-validated navigation description is available. "
+                "Use the evidence labels and exact excerpts below."
+            )
+        )
     )
     removal = """
     <section class="card status-panel failure">
@@ -895,6 +1232,10 @@ def paper_view(result: dict[str, object]) -> str:
     if('scrollRestoration' in history)history.scrollRestoration='manual';
     function restorePaperScroll(){{const saved=sessionStorage.getItem(paperScrollKey);if(saved!==null)requestAnimationFrame(()=>window.scrollTo(0,Number(saved)));}}
     document.querySelectorAll('.evidence-link').forEach(link=>link.addEventListener('click',()=>sessionStorage.setItem(paperScrollKey,String(window.scrollY))));
+    const evidenceKindFilter=document.querySelector('#evidence-kind-filter');
+    function applyEvidenceFilters(){{const selected=document.querySelector('.evidence-filter[aria-pressed=true]')?.dataset.evidenceFilter,kind=evidenceKindFilter?.value||'all';document.querySelectorAll('.evidence-card').forEach(card=>card.hidden=card.dataset.evidenceEligibility!==selected||(kind!=='all'&&card.dataset.evidenceKind!==kind));}}
+    document.querySelectorAll('.evidence-filter').forEach(button=>button.addEventListener('click',()=>{{document.querySelectorAll('.evidence-filter').forEach(item=>item.setAttribute('aria-pressed',String(item===button)));applyEvidenceFilters();}}));
+    if(evidenceKindFilter)evidenceKindFilter.addEventListener('change',applyEvidenceFilters);
     const removalForm=document.querySelector('#paper-removal-form'),removalResult=document.querySelector('#paper-removal-result');
     removalForm.addEventListener('submit',async event=>{{event.preventDefault();const button=removalForm.querySelector('button'),data=new FormData(removalForm);button.disabled=true;removalResult.className='muted';removalResult.textContent='Removing paper…';try{{const response=await fetch('/api/library/{paper_id}/remove',{{method:'POST',body:data}}),payload=await response.json();if(!response.ok)throw new Error(payload.detail||'Paper could not be removed.');window.location.assign('/library');}}catch(error){{removalResult.className='error';removalResult.textContent=error.message;button.disabled=false;}}}});
     window.addEventListener('pageshow',restorePaperScroll);restorePaperScroll();
@@ -905,17 +1246,53 @@ def paper_view(result: dict[str, object]) -> str:
 
 def evidence_view(item: dict[str, object]) -> str:
     boxes = escape(str(item["bbox"]))
-    source_page = int(item["page_start"] or 1)
-    pdf_url = f"/library/{escape(str(item['paper_id']))}/pdf/view?page={source_page}"
     source_object = str(item["span_id"]).startswith("eo-")
     title = "Accepted source object" if source_object else "Curated claim"
     quote_title = (
         "Source-faithful parser content" if source_object else "Verbatim evidence"
     )
     identity_title = "Evidence object" if source_object else "Claim"
+    page_start = item.get("page_start")
+    page_label = (
+        f"Page {int(page_start)}"
+        if page_start is not None
+        else "Document-level; no page anchor"
+    )
+    if page_start is not None:
+        evidence_parameter = (
+            f"&amp;evidence={escape(str(item['span_id']))}"
+            if item.get("bbox")
+            else ""
+        )
+        link_label = (
+            "Open and highlight the exact source region"
+            if evidence_parameter
+            else "Open the original PDF at this page"
+        )
+        source_link = (
+            "<p><a href='/library/"
+            f"{escape(str(item['paper_id']))}/pdf/view?page={int(page_start)}"
+            f"{evidence_parameter}'>{link_label}</a></p>"
+        )
+    else:
+        source_link = (
+            "<p class='muted'>No PDF page action is shown because this object "
+            "does not have a verified page anchor.</p>"
+        )
+    presentation = ""
+    if source_object:
+        eligibility = str(item.get("answer_eligibility") or "needs_review")
+        card_title = str(item.get("card_title") or "Source evidence")
+        presentation = (
+            f"<h2>{escape(card_title)}</h2>"
+            f"<p><span class='badge {'ok' if eligibility == 'answer_eligible' else 'warn'}'>"
+            f"{escape(eligibility.replace('_', ' '))}</span></p>"
+            "<p class='muted'>This label is navigation metadata. The exact "
+            "source content below remains the evidence.</p>"
+        )
     body = f"""
     <p><a class="back-button" href="/library/{escape(str(item["paper_id"]))}">← Back to paper</a></p><h1>Evidence inspector</h1>
-    <div class="card"><span class="badge ok">{escape(str(item["verification_status"]).replace("_", " "))}</span><h2>{title}</h2><p>{escape(str(item["claim_text"]))}</p><h2>{quote_title}</h2><blockquote>{escape(str(item["quote_text"]))}</blockquote><p>{escape(str(item["title"]))} · Page {item["page_start"]} · {escape(str(item.get("section") or "unsectioned"))}</p><p><a href="{pdf_url}">Open the original PDF at this page</a></p><details class="help-item"><summary>Technical source anchor</summary><p class="muted">Source coordinates: {boxes}</p><p class="muted">Coordinates are retained for exact anchoring, fidelity checks, review, and future page highlighting. This status confirms correspondence to the paper; it does not assess scientific validity.</p></details></div>
+    <div class="card"><span class="badge ok">{escape(str(item["verification_status"]).replace("_", " "))}</span>{presentation}<h2>{title}</h2><p>{escape(str(item["claim_text"]))}</p><h2>{quote_title}</h2><blockquote>{escape(str(item["quote_text"]))}</blockquote><p>{escape(str(item["title"]))} · {escape(page_label)} · {escape(str(item.get("section") or "unsectioned"))}</p>{source_link}<details class="help-item"><summary>Technical source anchor</summary><p class="muted">Source coordinates: {boxes}</p><p class="muted">Coordinates are retained for exact anchoring, fidelity checks, and review. Source fidelity confirms correspondence to the paper; it does not assess scientific validity.</p></details></div>
     <div class="card"><h2>Provenance</h2><p>{identity_title}: <code>{escape(str(item["claim_id"]))}</code><br>Source locator: <code>{escape(str(item["span_id"]))}</code><br>Extraction: <code>{escape(str(item["extraction_id"]))}</code><br>Parse: <code>{escape(str(item["parse_id"]))}</code><br>Config: <code>{escape(str(item["model_config_version"]))}</code></p></div>
     """
     return shell("Evidence", body)

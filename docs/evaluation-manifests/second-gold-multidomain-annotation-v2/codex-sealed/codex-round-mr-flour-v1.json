@@ -1,0 +1,1405 @@
+{
+  "protocol": "independent_parser_gold_candidate_v1",
+  "round_id": "second-gold-mr-flour-codex-round-v1",
+  "annotator": "codex",
+  "status": "complete_pending_human_adjudication",
+  "completed_at": "2026-07-30",
+  "source_manifest": "../../second-gold-multidomain-source-v2.json",
+  "source_authority": "original_pdf_only",
+  "parser_artifacts_consulted": false,
+  "other_annotator_round_consulted": false,
+  "scope": "fifth-paper supplement only; the four-paper v1 Codex round remains frozen",
+  "drafting_aids": [
+    "pypdf local text extraction used only as a transcription draft",
+    "every submitted item checked against a 200 dpi rendering of the original PDF"
+  ],
+  "transcription_policy": {
+    "physical_line_wraps": "joined",
+    "layout_word_break_hyphens": "removed",
+    "authored_spelling_punctuation_symbols_units": "preserved",
+    "source_errors": "preserved_and_noted",
+    "citation_markers": "preserved_inside_selected_evidence_spans",
+    "visual_verification": "complete",
+    "formula_representation": "linearized_unicode_with_notes"
+  },
+  "allowed_kinds": [
+    "claim",
+    "figure",
+    "chart",
+    "table",
+    "formula",
+    "algorithm",
+    "code_listing"
+  ],
+  "papers": [
+    {
+      "paper_id": "mr-flour-relative-localization",
+      "source_file": "robotics-mr-flour-2025.pdf",
+      "sha256": "2e1f52dce4df762741499e3c87dab20a91c8ae4489b4b1ae27ade156d7f8ed2a",
+      "page_count": 15,
+      "license_scope": "local_nonredistributable_evaluation_copy",
+      "items": [
+        {
+          "item_id": "codex-mr-flour-claim-001",
+          "kind": "claim",
+          "claim_kind": "method",
+          "pages": [
+            1
+          ],
+          "label": "Abstract method summary",
+          "normalized_claim": "MR-FLOUR detects robots by LiDAR circle fitting plus UWB identity/range matching, estimates orientation from successive detections with odometry-based rejection, and fuses LiDAR, UWB, and odometry constraints in PGO.",
+          "description": "Abstract method summary on PDF page 1.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "First, we propose an efficient method to integrate UWB ranging with LiDAR data for proximal robot detection. We cluster the LiDAR point cloud and apply circle-fitting on the clusters based on the expected radius of the robot to reject clusters that do not conform to the expected shape of the robot. Then match the UWB ranging with cluster distances to determine nearby robot positions. Next, we estimate the identified robot’s orientation from successive detections, with outliers filtered using short-term odometry data. Finally, through Pose Graph Optimization (PGO), we fuse odometry and UWB ranging constraints with our proposed LiDAR detection constraint, which not only accounts for the position and orientation estimations of the nearby robots but also incorporates the relative pose estimation between them.",
+          "caption_transcription": null,
+          "coordinates": "page 1, abstract",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-002",
+          "kind": "claim",
+          "claim_kind": "result",
+          "pages": [
+            1
+          ],
+          "label": "Abstract headline result",
+          "normalized_claim": "Across three indoor environments and three robots, MR-FLOUR improves over traditional UWB localization by as much as 33.3% in translation and 45.5% in rotation.",
+          "description": "Abstract headline result on PDF page 1.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "We validated the approach with three robots in three indoor environments, achieving up to 33.3% improvement in translation and 45.5% in rotation over traditional UWB localization.",
+          "caption_transcription": null,
+          "coordinates": "page 1, final abstract sentence",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-003",
+          "kind": "claim",
+          "claim_kind": "method",
+          "pages": [
+            2
+          ],
+          "label": "Map-independent operating assumption",
+          "normalized_claim": "The system centralizes robot sensor outputs for optimization but uses LiDAR only for nearby-robot detection, not mapping; the displayed map is visualization-only.",
+          "description": "Map-independent operating assumption on PDF page 2.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Our proposed solution assumes all the robots will feedback their odometry, UWB, and LiDAR detection outcomes to a centralized computer for optimization. Fig. 1 illustrates our method, utilizing the map for visualization purposes only. Notably, LiDAR is only used for detecting nearby robots, not for mapping.",
+          "caption_transcription": null,
+          "coordinates": "page 2, left column, middle",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-004",
+          "kind": "claim",
+          "claim_kind": "method",
+          "pages": [
+            4
+          ],
+          "label": "LiDAR-UWB proximal detection rule",
+          "normalized_claim": "The proximal detector accepts the circle-fitted cluster with the smallest LiDAR-to-UWB range discrepancy only when that discrepancy is below δ.",
+          "description": "LiDAR-UWB proximal detection rule on PDF page 4.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "We keep the cluster whose absolute range-difference error = |d_lidar − r| is smallest. If this best error is below the UWB threshold δ, we accept c as the proximal robot detection; otherwise we discard it for this scan.",
+          "caption_transcription": null,
+          "coordinates": "page 4, right column below Equation (1)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Variables are linearized from the printed indexed notation."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-claim-005",
+          "kind": "claim",
+          "claim_kind": "method",
+          "pages": [
+            4
+          ],
+          "label": "Fallback when LiDAR detections are absent",
+          "normalized_claim": "When LiDAR produces no candidate robot position, PGO continues with odometry and all UWB measurements.",
+          "description": "Fallback when LiDAR detections are absent on PDF page 4.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "However, if no cluster positions are detected by Algorithm 1 at any given time, localization will still be performed via PGO using odometry and UWB ranging. All UWB measurements are utilized regardless of the presence of LiDAR detections, ensuring continuous pose estimates even during temporary LiDAR unavailability due to occlusions or limited field of view.",
+          "caption_transcription": null,
+          "coordinates": "page 4, right column, lower half",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-006",
+          "kind": "claim",
+          "claim_kind": "result",
+          "pages": [
+            8
+          ],
+          "label": "Communication bottleneck",
+          "normalized_claim": "Raw LiDAR dominates centralized communication: 12,000-byte scans at 20 Hz produce 720 kB/s for three robots.",
+          "description": "Communication bottleneck on PDF page 8.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "The LiDAR sensor, running at 20 Hz, produces significantly larger messages (12,000 bytes per scan), leading to the highest bandwidth requirement of 720kB/s when considering all three robots. Overall, the table highlights that raw LiDAR data dominate the communication load in our centralized setup.",
+          "caption_transcription": null,
+          "coordinates": "page 8, left column below Table 2",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-007",
+          "kind": "claim",
+          "claim_kind": "result",
+          "pages": [
+            9
+          ],
+          "label": "Selected detection thresholds",
+          "normalized_claim": "A 0.4 m UWB gate improves proximal-detection translation accuracy by 67.4% in the corridor and 83.5% in the complex environment versus no gate.",
+          "description": "Selected detection thresholds on PDF page 9.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "With the 0.4 m UWB threshold in place, our proximal robot detection approach improved the translation accuracy by 67.4% (δ = 0.4 vs. δ = ∞) in the long corridor environment and 83.5% (δ = 0.4 vs. δ = ∞) in the complex indoor environment as compared to the proximal robot detection with a UWB threshold of ∞.",
+          "caption_transcription": null,
+          "coordinates": "page 9, left column below Table 5",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-008",
+          "kind": "claim",
+          "claim_kind": "result",
+          "pages": [
+            11
+          ],
+          "label": "Long-corridor result",
+          "normalized_claim": "In the long corridor, MR-FLOUR reaches 0.17 m and 0.034 rad average relative error and improves over the prior LiDAR/UWB approach by 29.2% and 10.5%.",
+          "description": "Long-corridor result on PDF page 11.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "With these modifications, the proposed MR-FLOUR approach achieved an average relative accuracy of 0.17 m in translation and 0.034 rad in rotation. Hence, our proposed MR-FLOUR approach demonstrates better accuracy for practical applications compared to CSM [18] and the traditional UWB ranging localization. Notably, our proposed MR-FLOUR approach achieves higher accuracy compared to the approach in [29], improving the average relative accuracy by 29.2% and 10.5% in translation and rotation, respectively.",
+          "caption_transcription": null,
+          "coordinates": "page 11, left column, middle",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-009",
+          "kind": "claim",
+          "claim_kind": "result",
+          "pages": [
+            12
+          ],
+          "label": "Complex-environment comparison",
+          "normalized_claim": "Karto SLAM performs best in the complex indoor environment because its rich, non-repetitive geometry supports scan matching.",
+          "description": "Complex-environment comparison on PDF page 12.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Karto achieved the best results among all methods, with an average relative error of 0.11 m in translation and 0.03 rad in rotation. This strong performance can be attributed to the nature of the complex environment itself. Although the environment contains many features, they are generally not repetitive and are distributed across relatively open spaces.",
+          "caption_transcription": null,
+          "coordinates": "page 12, right column",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-010",
+          "kind": "claim",
+          "claim_kind": "result",
+          "pages": [
+            13
+          ],
+          "label": "Cluttered-office result",
+          "normalized_claim": "In the cluttered office, MR-FLOUR has the lowest error and improves on traditional UWB localization by 33.3% in translation and 45.5% in rotation.",
+          "description": "Cluttered-office result on PDF page 13.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "In contrast, MR-FLOUR achieves the lowest error, with an average translation error of 0.18 m and a rotation error of 0.06 rad. This corresponds to improvements of 33.3% in translation and 45.5% in rotation compared to the traditional UWB ranging localization [30]. Additionally, MR-FLOUR improves over the approach in [29] by 30.8% and 40% in translation and rotation respectively.",
+          "caption_transcription": null,
+          "coordinates": "page 13, right column, lower half",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-claim-011",
+          "kind": "claim",
+          "claim_kind": "limitation",
+          "pages": [
+            14
+          ],
+          "label": "Future-work limitation",
+          "normalized_claim": "The current work remains centralized, LiDAR-specific, limited to three robots and short trials; future work targets distributed operation, other sensors, more robots, and longer runs.",
+          "description": "Future-work limitation on PDF page 14.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "claim_boundary",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "In future works, we will employ a distributed system and employ other sensors such as a camera in place of the LiDAR to show that the approach works well across different sensors. Our future experiments will scale up the number of robots involved to complete different tasks, such as coordinated exploration and searching. In addition, we plan to increase the duration of data collection to demonstrate the minimal increase in relative error over time compared to other approaches.",
+          "caption_transcription": null,
+          "coordinates": "page 14, conclusion spanning columns",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-001",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            2
+          ],
+          "label": "Fig. 1",
+          "normalized_claim": null,
+          "description": "Figure 1; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Overview of the proposed MR-FLOUR approach by fusing LiDAR detection outcomes, odometry, and UWB ranging. The LiDAR generates point cloud clusters which are used by our proximal robot detection module on each robot. The proximal robot detection module will refine the point cloud clusters to identify the robot of interest by utilizing UWB ranging. Subsequently, the orientation of the detected robot is estimated using successive detected robot positions. Finally, the LiDAR detection outcomes are fused with odometry from each robot’s mobile base and the UWB ranging measurements between the robots for relative localization.",
+          "coordinates": "page 2, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-002",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            3
+          ],
+          "label": "Fig. 2",
+          "normalized_claim": null,
+          "description": "Figure 2; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Flowchart of the proposed MR-FLOUR localization approach by fusing odometry, UWB ranging, and LiDAR detection outcomes, where N refers to the total number of robots in the environment.",
+          "coordinates": "page 3, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-003",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            4
+          ],
+          "label": "Fig. 3",
+          "normalized_claim": null,
+          "description": "Figure 3; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Visualization of robot frames and inter-robot relative pose notation. Robot 1 (red), Robot 2 (green), and Robot 3 (blue) are shown with their respective local coordinate frames. The poses from PGO and odometry are aligned with the global frame of the ground truth, as they are initialized using the known starting positions. ¹₃xᵗ_prd represents the pose of Robot 3 w.r.t Robot 1. Similarly, ²₁xᵗ_prd denotes the pose of Robot 1 w.r.t Robot 2, and ³₂xᵗ_prd indicates the pose of Robot 2 w.r.t Robot 3.",
+          "coordinates": "page 4, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-004",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Fig. 4",
+          "normalized_claim": null,
+          "description": "Figure 4; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Proximal Robot Detection (Module 1) and Detected Robot Orientation Estimation (Module 2) for Robot 2 (green arrow) and Robot 3 (blue arrow) based on the LiDAR scan (red dots) from Robot 1 (red arrow). The purple and brown arrows represent the detections of Robot 2 and Robot 3 by the LiDAR on Robot 1 from Module 1 and Module 2.",
+          "coordinates": "page 5, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-005",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            7
+          ],
+          "label": "Fig. 5",
+          "normalized_claim": null,
+          "description": "Figure 5; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Maps of the three different indoor environments used in the experiments. The initial positions of the robots in the environments are indicated by red (Robot 1), green (Robot 2), and blue (Robot 3) circles.",
+          "coordinates": "page 7, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-006",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            7
+          ],
+          "label": "Fig. 6",
+          "normalized_claim": null,
+          "description": "Figure 6; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Snapshot of experiment setup with three robots (turtlebots equipped with a LiDAR and a UWB) in a complex indoor environment. Dynamic obstacles in the form of humans were present in this environment.",
+          "coordinates": "page 7, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-007",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            9
+          ],
+          "label": "Fig. 7",
+          "normalized_claim": null,
+          "description": "Figure 7; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Proximal Robot Detections by Robot 1, Robot 2, and Robot 3 in the complex environment.",
+          "coordinates": "page 9, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-008",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            10
+          ],
+          "label": "Fig. 8",
+          "normalized_claim": null,
+          "description": "Figure 8; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Distribution of translation and rotation errors of different approaches in the long corridor environment.",
+          "coordinates": "page 10, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-009",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            11
+          ],
+          "label": "Fig. 9",
+          "normalized_claim": null,
+          "description": "Figure 9; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Estimations of Robot 1, Robot 2, and Robot 3 trajectories through different approaches in a long corridor environment.",
+          "coordinates": "page 11, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-010",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            11
+          ],
+          "label": "Fig. 10",
+          "normalized_claim": null,
+          "description": "Figure 10; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "NLOS situations in the complex indoor environment due to obstacles.",
+          "coordinates": "page 11, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-011",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            12
+          ],
+          "label": "Fig. 11",
+          "normalized_claim": null,
+          "description": "Figure 11; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Estimations of Robot 1, Robot 2, and Robot 3 trajectories through different approaches in a complex indoor environment.",
+          "coordinates": "page 12, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-012",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            12
+          ],
+          "label": "Fig. 12",
+          "normalized_claim": null,
+          "description": "Figure 12; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Distribution of translation and rotation errors of different approaches in the complex environment.",
+          "coordinates": "page 12, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-013",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            13
+          ],
+          "label": "Fig. 13",
+          "normalized_claim": null,
+          "description": "Figure 13; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Estimations of Robot 1, Robot 2, and Robot 3 trajectories through different approaches in a cluttered environment.",
+          "coordinates": "page 13, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-014",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            13
+          ],
+          "label": "Fig. 14",
+          "normalized_claim": null,
+          "description": "Figure 14; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Snapshot of the cluttered office environment. Various static obstacles and dynamic objects in the form of humans were present in this environment.",
+          "coordinates": "page 13, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-015",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            13
+          ],
+          "label": "Fig. 15",
+          "normalized_claim": null,
+          "description": "Figure 15; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Estimations of Robot 1, Robot 2, and Robot 3 trajectories through Karto SLAM [42] in a cluttered environment.",
+          "coordinates": "page 13, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-figure-016",
+          "kind": "figure",
+          "claim_kind": null,
+          "pages": [
+            14
+          ],
+          "label": "Fig. 16",
+          "normalized_claim": null,
+          "description": "Figure 16; visual panels and labels verified against the 200 dpi rendering.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity"
+          ],
+          "exact_transcription": "Numbered main-text figure with the complete caption transcribed below.",
+          "caption_transcription": "Distribution of translation and rotation errors of different approaches in the cluttered office environment.",
+          "coordinates": "page 14, numbered figure",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-001",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            7
+          ],
+          "label": "Table 1",
+          "normalized_claim": null,
+          "description": "Table 1 on PDF page 7.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Wheel encoder | UWB | LiDAR\nOdometry | x |  | \nCSM [18] | x |  | x\nKarto SLAM [42] | x |  | x\nUWB Ranging Localization [30] | x | x | \nApproach in [29] | x | x | x\nProposed MR-FLOUR | x | x | x",
+          "caption_transcription": "Comparison of sensors utilized across different approaches.",
+          "coordinates": "page 7, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-002",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            8
+          ],
+          "label": "Table 2",
+          "normalized_claim": null,
+          "description": "Table 2 on PDF page 8.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Sensor | Frequency (Hz) | Size per message (bytes) | Total size (KB/s)\nOdometry | 50 | 100 | 14.65\nUWB | 50 | 40 | 5.86\nLiDAR | 20 | 12,000 | 720",
+          "caption_transcription": "Communication bandwidth requirements per sensor in a centralized three-robot setup.",
+          "coordinates": "page 8, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-003",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            8
+          ],
+          "label": "Table 3",
+          "normalized_claim": null,
+          "description": "Table 3 on PDF page 8.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Iterations | Edges | Runtime (s) | Memory usage (KB)\nUWB ranging localization [30] | 39 | 9093 | 3.68 | 55,750\nApproach in [29] | 39 | 9319 | 5.33 | 56,078\nProposed MR-FLOUR | 39 | 9552 | 5.22 | 56,324",
+          "caption_transcription": "Evaluation of average computational performance in PGO approaches.",
+          "coordinates": "page 8, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-004",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            8
+          ],
+          "label": "Table 4",
+          "normalized_claim": null,
+          "description": "Table 4 on PDF page 8.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Corridor No. of Detections | Corridor Trans. (m) | Complex No. of Detections | Complex Trans. (m)\nModule 1: Proximal Robot Detection (with Fit threshold ε = ∞) | 352 | 0.46 ± 0.14 | 228 | 0.79 ± 0.10\nModule 1: Proximal Robot Detection (with Fit threshold ε = 0.03) | 201 | 0.16 ± 0.10 | 142 | 0.14 ± 0.09\nModule 1: Proximal Robot Detection (with Fit threshold ε = 0.025) | 184 | 0.15 ± 0.09 | 130 | 0.13 ± 0.07\nModule 1: Proximal Robot Detection (with Fit threshold ε = 0.02) | 152 | 0.16 ± 0.10 | 74 | 0.14 ± 0.09\nModule 1: Proximal Robot Detection (with Fit threshold ε = 0.015) | 27 | 0.15 ± 0.10 | 11 | 0.15 ± 0.10\nModule 1: Proximal Robot Detection (with Fit threshold ε = 0.01) | 14 | 0.15 ± 0.10 | 6 | 0.15 ± 0.10",
+          "caption_transcription": "Average translation accuracy of the proposed proximal robot detection module as compared to other localization approaches with different fit error ε threshold. Results are based on a UWB threshold of δ = 0.4.",
+          "coordinates": "page 8, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-005",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            9
+          ],
+          "label": "Table 5",
+          "normalized_claim": null,
+          "description": "Table 5 on PDF page 9.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Corridor No. of Detections | Corridor Trans. (m) | Complex No. of Detections | Complex Trans. (m)\nOdometry | – | 4.18 ± 3.59 | – | 1.01 ± 0.70\nUWB-Ranging Localization [30] | – | 0.25 ± 0.12 | – | 0.31 ± 0.09\nModule 1: Proximal Robot Detection (with UWB threshold δ = ∞) | 337 | 0.46 ± 0.14 | 258 | 0.79 ± 0.10\nModule 1: Proximal Robot Detection (with UWB threshold δ = 0.5) | 218 | 0.17 ± 0.11 | 188 | 0.14 ± 0.09\nModule 1: Proximal Robot Detection (with UWB threshold δ = 0.4) | 184 | 0.15 ± 0.09 | 130 | 0.13 ± 0.07\nModule 1: Proximal Robot Detection (with UWB threshold δ = 0.3) | 152 | 0.16 ± 0.10 | 103 | 0.14 ± 0.09\nModule 1: Proximal Robot Detection (with UWB threshold δ = 0.2) | 113 | 0.16 ± 0.10 | 95 | 0.15 ± 0.10\nModule 1: Proximal Robot Detection (with UWB threshold δ = 0.1) | 54 | 0.16 ± 0.10 | 32 | 0.15 ± 0.10",
+          "caption_transcription": "Average translation accuracy of the proposed proximal robot detection module with different UWB threshold δ values compared to other localization approaches. Results are based on a fit error threshold of ε = 0.025.",
+          "coordinates": "page 9, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-006",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            10
+          ],
+          "label": "Table 6",
+          "normalized_claim": null,
+          "description": "Table 6 on PDF page 10.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Corridor No. of Detections | Corridor Rot. (rad) | Complex No. of Detections | Complex Rot. (rad)\nModule 2: Detected Robot Orientation Estimation (with orientation rejection ϑ = ∞) | 183 | 0.27 ± 0.25 | 129 | 0.31 ± 0.37\nModule 2: Detected Robot Orientation Estimation (with orientation rejection ϑ = 0.5) | 152 | 0.13 ± 0.07 | 112 | 0.14 ± 0.08\nModule 2: Detected Robot Orientation Estimation (with orientation rejection ϑ = 0.4) | 138 | 0.12 ± 0.03 | 109 | 0.14 ± 0.07\nModule 2: Detected Robot Orientation Estimation (with orientation rejection ϑ = 0.3) | 130 | 0.11 ± 0.03 | 95 | 0.13 ± 0.08\nModule 2: Detected Robot Orientation Estimation (with orientation rejection ϑ = 0.2) | 103 | 0.13 ± 0.07 | 74 | 0.14 ± 0.08\nModule 2: Detected Robot Orientation Estimation (with orientation rejection ϑ = 0.1) | 63 | 0.13 ± 0.08 | 58 | 0.14 ± 0.09",
+          "caption_transcription": "Average rotation accuracy of the proposed detected robot orientation estimation module with different outlier rejection threshold ϑ values. Results are based on a Fit error threshold of ε = 0.025 and a UWB threshold of δ = 0.4.",
+          "coordinates": "page 10, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-007",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            10
+          ],
+          "label": "Table 7",
+          "normalized_claim": null,
+          "description": "Table 7 on PDF page 10.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Corridor Trans (m) | Corridor Rot. (rad) | Complex Trans (m) | Complex Rot. (rad)\nw_position = 1 | 0.21 ± 0.11 | 0.06 ± 0.02 | 0.30 ± 0.094 | 0.11 ± 0.04\nw_position = 10 | 0.17 ± 0.09 | 0.03 ± 0.01 | 0.25 ± 0.05 | 0.07 ± 0.02\nw_position = 100 | 0.18 ± 0.09 | 0.04 ± 0.02 | 0.26 ± 0.06 | 0.08 ± 0.02\nw_position = 1000 | 0.18 ± 0.10 | 0.05 ± 0.02 | 0.28 ± 0.08 | 0.08 ± 0.03\nw_position = 10,000 | 0.19 ± 0.10 | 0.05 ± 0.02 | 0.27 ± 0.07 | 0.09 ± 0.03",
+          "caption_transcription": "Average translation and rotation accuracy of the proposed MR-FLOUR approach with different LiDAR position information matrix values w_position. Results are based on a LiDAR orientation information matrix value of w_orientation = 10,000.",
+          "coordinates": "page 10, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-008",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            10
+          ],
+          "label": "Table 8",
+          "normalized_claim": null,
+          "description": "Table 8 on PDF page 10.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | Corridor Trans (m) | Corridor Rot. (rad) | Complex Trans (m) | Complex Rot. (rad)\nw_orientation = 1 | 0.21 ± 0.12 | 0.06 ± 0.03 | 0.26 ± 0.05 | 0.09 ± 0.03\nw_orientation = 10 | 0.21 ± 0.11 | 0.05 ± 0.02 | 0.26 ± 0.08 | 0.09 ± 0.03\nw_orientation = 100 | 0.19 ± 0.11 | 0.05 ± 0.02 | 0.26 ± 0.07 | 0.09 ± 0.03\nw_orientation = 1000 | 0.18 ± 0.10 | 0.04 ± 0.02 | 0.26 ± 0.06 | 0.08 ± 0.02\nw_orientation = 10,000 | 0.17 ± 0.09 | 0.03 ± 0.01 | 0.25 ± 0.05 | 0.07 ± 0.02",
+          "caption_transcription": "Average translation and rotation accuracy of the proposed MR-FLOUR approach with different LiDAR orientation information matrix values w_orientation. Results are based on a LiDAR orientation information matrix value of w_position = 10.0.",
+          "coordinates": "page 10, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-009",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            11
+          ],
+          "label": "Table 9",
+          "normalized_claim": null,
+          "description": "Table 9 on PDF page 11.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | R1 w.r.t R2 Trans. | Rot. | R1 w.r.t R3 Trans. | Rot. | R2 w.r.t R3 Trans. | Rot. | Average Trans. | Rot.\nOdometry | 5.92 ± 4.28 | 0.38 ± 0.23 | 4.09 ± 3.77 | 0.27 ± 0.21 | 2.58 ± 1.08 | 0.16 ± 0.05 | 4.18 ± 3.59 | 0.27 ± 0.20\nCSM [18] | 0.56 ± 0.35 | 0.033 ± 0.05 | 1.90 ± 1.14 | 0.10 ± 0.07 | 1.55 ± 1.10 | 0.072 ± 0.05 | 1.32 ± 1.08 | 0.067 ± 0.06\nKarto SLAM [42] | 0.21 ± 0.18 | 0.030 ± 0.03 | 0.35 ± 0.35 | 0.040 ± 0.04 | 0.39 ± 0.34 | 0.040 ± 0.04 | 0.32 ± 0.31 | 0.040 ± 0.04\nUWB Ranging Localization [30] | 0.32 ± 0.14 | 0.053 ± 0.02 | 0.28 ± 0.11 | 0.066 ± 0.02 | 0.19 ± 0.06 | 0.030 ± 0.01 | 0.26 ± 0.12 | 0.047 ± 0.02\nApproach in [29] | 0.28 ± 0.17 | 0.045 ± 0.03 | 0.26 ± 0.07 | 0.044 ± 0.02 | 0.20 ± 0.06 | 0.029 ± 0.01 | 0.24 ± 0.12 | 0.038 ± 0.02\nProposed MR-FLOUR | 0.21 ± 0.12 | 0.037 ± 0.02 | 0.13 ± 0.04 | 0.038 ± 0.01 | 0.16 ± 0.07 | 0.028 ± 0.01 | 0.17 ± 0.09 | 0.034 ± 0.01",
+          "caption_transcription": "Evaluation of different approaches based on the average relative translational error (meters) and relative rotational error (radians) between different robots in a long corridor environment.",
+          "coordinates": "page 11, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-010",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            12
+          ],
+          "label": "Table 10",
+          "normalized_claim": null,
+          "description": "Table 10 on PDF page 12.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | R1 w.r.t R2 Trans. | Rot. | R1 w.r.t R3 Trans. | Rot. | R2 w.r.t R3 Trans. | Rot. | Average Trans. | Rot.\nOdometry | 0.75 ± 0.40 | 0.12 ± 0.06 | 1.18 ± 0.56 | 0.15 ± 0.09 | 1.09 ± 0.97 | 0.18 ± 0.15 | 0.99 ± 0.70 | 0.15 ± 0.11\nCSM [18] | 1.14 ± 0.64 | 0.20 ± 0.08 | 0.72 ± 0.52 | 0.13 ± 0.09 | 0.61 ± 0.32 | 0.10 ± 0.07 | 0.84 ± 0.57 | 0.14 ± 0.09\nKarto SLAM [42] | 0.10 ± 0.07 | 0.030 ± 0.03 | 0.11 ± 0.06 | 0.030 ± 0.03 | 0.13 ± 0.09 | 0.030 ± 0.05 | 0.11 ± 0.07 | 0.030 ± 0.04\nUWB Ranging Localization [30] | 0.26 ± 0.08 | 0.090 ± 0.03 | 0.36 ± 0.09 | 0.13 ± 0.03 | 0.34 ± 0.07 | 0.10 ± 0.03 | 0.32 ± 0.09 | 0.11 ± 0.03\nApproach in [29] | 0.24 ± 0.06 | 0.074 ± 0.02 | 0.32 ± 0.07 | 0.084 ± 0.04 | 0.34 ± 0.08 | 0.088 ± 0.03 | 0.30 ± 0.08 | 0.081 ± 0.03\nProposed MR-FLOUR | 0.22 ± 0.05 | 0.073 ± 0.02 | 0.24 ± 0.05 | 0.060 ± 0.02 | 0.30 ± 0.03 | 0.076 ± 0.02 | 0.25 ± 0.06 | 0.070 ± 0.02",
+          "caption_transcription": "Evaluation of different approaches based on the average relative translational error (meters) and relative rotational error (radians) between different robots in a complex indoor environment.",
+          "coordinates": "page 12, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-table-011",
+          "kind": "table",
+          "claim_kind": null,
+          "pages": [
+            13
+          ],
+          "label": "Table 11",
+          "normalized_claim": null,
+          "description": "Table 11 on PDF page 13.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "caption_fidelity",
+            "label_fidelity",
+            "headers",
+            "row_order",
+            "cell_fidelity",
+            "numeric_fidelity"
+          ],
+          "exact_transcription": "Approach | R1 w.r.t R2 Trans. | Rot. | R1 w.r.t R3 Trans. | Rot. | R2 w.r.t R3 Trans. | Rot. | Average Trans. | Rot.\nOdometry | 0.67 ± 0.59 | 0.23 ± 0.15 | 0.51 ± 0.42 | 0.17 ± 0.10 | 0.30 ± 0.26 | 0.10 ± 0.08 | 0.47 ± 0.45 | 0.16 ± 0.13\nCSM [18] | 0.61 ± 0.36 | 0.16 ± 0.10 | 0.65 ± 0.47 | 0.18 ± 0.12 | 0.35 ± 0.15 | 0.087 ± 0.08 | 0.52 ± 0.37 | 0.14 ± 0.11\nKarto SLAM [42] | 0.10 ± 0.05 | 0.05 ± 0.04 | 1.58 ± 0.72 | 0.51 ± 0.07 | 1.63.±0.74 | 0.49 ± 0.08 | 1.15 ± 0.93 | 0.36 ± 0.22\nUWB Ranging Localization [30] | 0.17 ± 0.04 | 0.10 ± 0.03 | 0.33 ± 0.11 | 0.13 ± 0.06 | 0.32 ± 0.17 | 0.11 ± 0.08 | 0.27 ± 0.14 | 0.11 ± 0.06\nApproach in [29] | 0.17 ± 0.05 | 0.09 ± 0.02 | 0.30 ± 0.07 | 0.09 ± 0.02 | 0.31 ± 0.12 | 0.11 ± 0.06 | 0.26 ± 0.11 | 0.10 ± 0.04\nProposed MR-FLOUR | 0.16 ± 0.03 | 0.06 ± 0.02 | 0.28 ± 0.09 | 0.09 ± 0.02 | 0.15 ± 0.04 | 0.04 ± 0.02 | 0.18 ± 0.08 | 0.06 ± 0.03",
+          "caption_transcription": "Evaluation of different approaches based on the average relative translational error (meters) and relative rotational error (radians) between different robots in a cluttered office environment.",
+          "coordinates": "page 13, numbered table",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": []
+        },
+        {
+          "item_id": "codex-mr-flour-formula-001",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            4
+          ],
+          "label": "Equation (1), Circle-fit error",
+          "normalized_claim": null,
+          "description": "Equation (1), Circle-fit error on PDF page 4.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "E = ∑ᵢ₌₁ⁿ (√((xᵢ − x_c)² + (yᵢ − y_c)²) − radius)²",
+          "caption_transcription": null,
+          "coordinates": "page 4, numbered Equation (1)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-002",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Equation (2), Detected-position frame transform",
+          "normalized_claim": null,
+          "description": "Equation (2), Detected-position frame transform on PDF page 5.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "ⁱⱼxᵗ_odom = ⁱⱼxᵗ_prd cos ⁱθᵗ_odom − ⁱⱼyᵗ_prd sin ⁱθᵗ_odom + ⁱxᵗ_odom\nⁱⱼyᵗ_odom = ⁱⱼyᵗ_prd cos ⁱθᵗ_odom − ⁱⱼxᵗ_prd sin ⁱθᵗ_odom + ⁱyᵗ_odom",
+          "caption_transcription": null,
+          "coordinates": "page 5, numbered Equation (2)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-003",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Equation (3), Successive-detection orientation",
+          "normalized_claim": null,
+          "description": "Equation (3), Successive-detection orientation on PDF page 5.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "ⁱⱼθᵗ_odom = arctan2(ⁱⱼyᵗ_odom − ⁱⱼyᵗ⁻¹_odom, ⁱⱼxᵗ_odom − ⁱⱼxᵗ⁻¹_odom)",
+          "caption_transcription": null,
+          "coordinates": "page 5, numbered Equation (3)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-004",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Equation (4), 2D homogeneous transform",
+          "normalized_claim": null,
+          "description": "Equation (4), 2D homogeneous transform on PDF page 5.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "T = [[cos θ, −sin θ, x], [sin θ, cos θ, y], [0, 0, 1]]",
+          "caption_transcription": null,
+          "coordinates": "page 5, numbered Equation (4)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-005",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Equation (5), Relative detected-robot transform",
+          "normalized_claim": null,
+          "description": "Equation (5), Relative detected-robot transform on PDF page 5.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "ΔⁱⱼTᵗ_odom = (ⁱⱼTᵗ⁻¹_odom)⁻¹ · ⁱⱼTᵗ_odom",
+          "caption_transcription": null,
+          "coordinates": "page 5, numbered Equation (5)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-006",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Equation (6), Odometry relative orientation",
+          "normalized_claim": null,
+          "description": "Equation (6), Odometry relative orientation on PDF page 5.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "Δʲθᵗ_odom = ʲθᵗ⁻¹_odom − ʲθᵗ_odom",
+          "caption_transcription": null,
+          "coordinates": "page 5, numbered Equation (6)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-007",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            5
+          ],
+          "label": "Equation (7), Odometry edge transformation",
+          "normalized_claim": null,
+          "description": "Equation (7), Odometry edge transformation on PDF page 5.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "ΔⁱTᵗ_odom = (ⁱTᵗ⁻¹_odom)⁻¹ · ⁱTᵗ_odom",
+          "caption_transcription": null,
+          "coordinates": "page 5, numbered Equation (7)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-008",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            6
+          ],
+          "label": "Equation (8), UWB range residual",
+          "normalized_claim": null,
+          "description": "Equation (8), UWB range residual on PDF page 6.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "ⁱⱼeᵗ_uwb = ⁱⱼrᵗ − ‖ⁱxᵗ_pgo − ʲxᵗ_pgo‖",
+          "caption_transcription": null,
+          "coordinates": "page 6, numbered Equation (8)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-009",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            6
+          ],
+          "label": "Equation (9), LiDAR position-orientation residual",
+          "normalized_claim": null,
+          "description": "Equation (9), LiDAR position-orientation residual on PDF page 6.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "ⁱⱼeᵗ_lidar = [1 − exp(−‖ⁱⱼpᵗ_prd − ⁱⱼpᵗ_pgo‖²/(2σ²)), 1 − exp(−(ⁱⱼθᵗ_odom − ⁱⱼθᵗ_pgo)²/(2σ²))]ᵀ",
+          "caption_transcription": null,
+          "coordinates": "page 6, numbered Equation (9)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-010",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            6
+          ],
+          "label": "Equation (10), LiDAR information matrix",
+          "normalized_claim": null,
+          "description": "Equation (10), LiDAR information matrix on PDF page 6.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "Ω_lidar = [[w_position, 0], [0, w_orientation]]",
+          "caption_transcription": null,
+          "coordinates": "page 6, numbered Equation (10)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-formula-011",
+          "kind": "formula",
+          "claim_kind": null,
+          "pages": [
+            6
+          ],
+          "label": "Equation (11), Joint PGO objective",
+          "normalized_claim": null,
+          "description": "Equation (11), Joint PGO objective on PDF page 6.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "equation_number",
+            "symbol_fidelity",
+            "operator_fidelity"
+          ],
+          "exact_transcription": "arg min_{¹:ᴺx_pgo^{¹:ᵀ}} ∑_{t=2}^{T}∑_{i=1}^{N} e(ⁱxᵗ⁻¹_pgo, ⁱxᵗ_pgo, Δⁱxᵗ_odom)ᵀ ⁱΩᵗ_odom e(ⁱxᵗ⁻¹_pgo, ⁱxᵗ_pgo, Δⁱxᵗ_odom) + ∑_{t=1}^{T}∑_{i=1}^{N}∑_{j≠i}^{N} e(ⁱxᵗ_pgo, ʲxᵗ_pgo, ⁱⱼrᵗ)ᵀ ⁱⱼΩᵗ_uwb e(ⁱxᵗ_pgo, ʲxᵗ_pgo, ⁱⱼrᵗ) + ∑_{t=1}^{T}∑_{i=1}^{N}∑_{j≠i}^{N} e(ⁱxᵗ_pgo, ʲxᵗ_pgo, ⁱⱼpᵗ_prd, ⁱⱼθᵗ_odom)ᵀ Ωᵗ_lidar e(ⁱxᵗ_pgo, ʲxᵗ_pgo, ⁱⱼpᵗ_prd, ⁱⱼθᵗ_odom)",
+          "caption_transcription": null,
+          "coordinates": "page 6, numbered Equation (11)",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Linearized Unicode transcription of the printed equation; variable ownership indices and time/method indices are preserved where representable."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-algorithm-001",
+          "kind": "algorithm",
+          "claim_kind": null,
+          "pages": [
+            4
+          ],
+          "label": "Algorithm 1",
+          "normalized_claim": null,
+          "description": "Algorithm 1 on PDF page 4.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "step_order",
+            "symbol_fidelity",
+            "control_flow"
+          ],
+          "exact_transcription": "Input: LiDAR point cloud ⁱPᵗ, UWB ranges {ⁱⱼrᵗ} for each j ≠ i, fit threshold ε, UWB threshold δ.\nOutput: Estimated relative position ⁱⱼpᵗ_prd for each j ≠ i.\n1 ⁱCᵗ ← AdaptiveCluster(ⁱPᵗ);\n2 foreach j ∈ {1, …, N} ≠ {i} do\n3   best_error_j ← ∞, ⁱⱼpᵗ_prd ← null;\n4   C ← [];\n5   foreach C_n ∈ ⁱCᵗ do\n6     E ← FitError(C_n, radius); // Eq. (1)\n7     if E ≤ ε then\n8       C ← C ∪ {center(C_n)};\n9   foreach c ∈ C do\n10    d_lidar ← ‖c‖;\n11    error ← |d_lidar − ⁱⱼrᵗ|;\n12    if error < best_error_j then\n13      best_error_j ← error;\n14      ⁱⱼpᵗ_prd ← c;\n15  if best_error_j < δ then\n16    return ⁱⱼpᵗ_prd;\n17  else\n18    discard ⁱⱼpᵗ_prd;",
+          "caption_transcription": "Determine the relative position of Robot j at time t with reference to Robot i, where j = 1, …, N and j ≠ i.",
+          "coordinates": "page 4, Algorithm 1 block",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Mathematical indices are linearized in Unicode while preserving step order and control flow."
+          ]
+        },
+        {
+          "item_id": "codex-mr-flour-algorithm-002",
+          "kind": "algorithm",
+          "claim_kind": null,
+          "pages": [
+            4
+          ],
+          "label": "Algorithm 2",
+          "normalized_claim": null,
+          "description": "Algorithm 2 on PDF page 4.",
+          "checks": [
+            "presence",
+            "page",
+            "reading_order",
+            "text_fidelity",
+            "step_order",
+            "symbol_fidelity",
+            "control_flow"
+          ],
+          "exact_transcription": "Data: Detected Robot j position at time t and t − 1 from Algorithm 1, and odometry of Robot i and Robot j at time t.\nResult: Estimated orientation ⁱⱼθᵗ_odom of Robot j w.r.t. Robot i at time t, in Robot i odometry frame.\n1 Transform the estimated detected Robot j positions at time t and t − 1 from Algorithm 1 to Robot i’s odometry frame (Equation (2)).\n2 Compute the estimated orientation ⁱⱼθᵗ_odom of Robot j in Robot i’s odometry frame using these 2D positions (Equation (3)).\n3 // Outlier rejection.\n4 Compute the relative transformation ΔⁱⱼTᵗ_odom between t − 1 and t using [ⁱⱼxᵗ_odom, ⁱⱼyᵗ_odom, ⁱⱼθᵗ_odom] (Equation (5)), and extract the relative orientation Δⁱⱼθᵗ_odom.\n5 Compute the odometry-based relative orientation Δʲθᵗ_odom of Robot j (Equation (6)).\n6 if |Δⁱⱼθᵗ_odom − Δʲθᵗ_odom| < ϑ then\n7   return ⁱⱼθᵗ_odom;\n8 else\n9   discard ⁱⱼθᵗ_odom;\n10  return NULL;",
+          "caption_transcription": "Estimate Robot j orientation ⁱⱼθᵗ_odom in Robot i odometry frame based on the detected Robot j position ⁱⱼpᵗ_prd from Algorithm 1, where j = 1, …, N and j ≠ i.",
+          "coordinates": "page 4, Algorithm 2 block",
+          "confidence": "High",
+          "review_status": "codex_reviewed_pending_human",
+          "annotator_notes": [
+            "Mathematical indices are linearized in Unicode while preserving step order and control flow."
+          ]
+        }
+      ]
+    }
+  ]
+}

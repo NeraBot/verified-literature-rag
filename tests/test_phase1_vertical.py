@@ -183,7 +183,9 @@ def evidence_source(
         page_end=1,
         section="Methods",
         char_start=char_start,
-        bbox_json="[]",
+        bbox_json=(
+            '[{"page":1,"x":72,"y":120,"width":360,"height":24}]'
+        ),
     )
 
 
@@ -594,7 +596,7 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(
         assert "<summary>Show evidence</summary>" in ask_page.text
         assert "Show evidence 1" not in ask_page.text
         assert "/api/evidence/" in ask_page.text
-        assert "Open original PDF at page" in ask_page.text
+        assert "Open highlighted source" in ask_page.text
         assert 'target="_blank"' in ask_page.text
         assert 'href="/evidence/' not in ask_page.text
         assert "Phase One Paper" in library_page.text
@@ -621,10 +623,17 @@ def test_complete_phase1_pipeline_lookup_goldens_and_ui(
             "attachment;"
         )
         viewer = client.get(f"/library/{registration.paper_id}/pdf/view?page=1")
+        highlighted_viewer = client.get(
+            f"/library/{registration.paper_id}/pdf/view"
+            f"?page=1&evidence={span_id}"
+        )
         page_image = client.get(f"/library/{registration.paper_id}/pdf/pages/1.png")
         assert viewer.status_code == 200
         assert "Page 1 of 1" in viewer.text
         assert f"/library/{registration.paper_id}/pdf/pages/1.png" in viewer.text
+        assert highlighted_viewer.status_code == 200
+        assert "Highlighted source region" in highlighted_viewer.text
+        assert "style='left:" in highlighted_viewer.text
         assert page_image.status_code == 200
         assert page_image.headers["content-type"] == "image/png"
         assert page_image.content.startswith(b"\x89PNG")
@@ -2332,7 +2341,7 @@ def test_excluded_claim_can_be_manually_reviewed_as_a_new_audited_revision(
         lookup = client.get(f"/api/lookup?paper={registration.paper_id}")
 
     assert queue.status_code == 200
-    assert "Review claims" in queue.text
+    assert "Review evidence and claims" in queue.text
     assert "Archive and decision log" in queue.text
     assert 'href="/archive"' in queue.text
     assert '<details class="card"' not in queue.text
@@ -2527,7 +2536,7 @@ def test_garbage_claim_can_be_rejected_archived_and_reopened(
     assert rejected.status_code == 200
     correction_id = rejected.json()["correction_id"]
     assert "rejected as bad extraction" in archived_page.text
-    assert "No excluded claims need review" in queue_page.text
+    assert "No evidence or claims need review" in queue_page.text
 
     with TestClient(create_app(settings)) as client:
         reopened = client.post(

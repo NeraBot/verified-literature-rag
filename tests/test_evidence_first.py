@@ -123,7 +123,21 @@ def _static_evidence_row(
         "page_start": page_start,
         "page_end": page_start,
         "canonical_payload_json": json.dumps({"section": object_kind}),
-        "bbox_json": "[]",
+        "bbox_json": json.dumps(
+            (
+                [
+                    {
+                        "page": page_start,
+                        "x": 10,
+                        "y": 10,
+                        "width": 100,
+                        "height": 20,
+                    }
+                ]
+                if page_start is not None
+                else []
+            )
+        ),
         "title": "ADAM",
         "verification_state": "accepted",
     }
@@ -869,9 +883,20 @@ def test_parser_objects_support_direct_citation_bound_api_summary(
         semantic_claim_count = connection.execute(
             "SELECT count(*) FROM claims"
         ).fetchone()[0]
+        missing_presentation = connection.execute(
+            """
+            SELECT count(*)
+            FROM current_evidence_objects current
+            LEFT JOIN evidence_navigation_metadata navigation
+              ON navigation.evidence_object_id = current.evidence_object_id
+            WHERE current.verification_state = 'accepted'
+              AND navigation.evidence_object_id IS NULL
+            """
+        ).fetchone()[0]
     assert states["accepted"] > 0
     assert "admitted" not in states
     assert semantic_claim_count == 0
+    assert missing_presentation == 0
 
 
 def test_source_summary_guard_rejects_numbers_and_inference_absent_from_source() -> (
@@ -1215,6 +1240,23 @@ def test_parser_review_decision_updates_linked_evidence_append_only(
             (review_item_id,),
         ).fetchone()
     assert before["verification_state"] == "needs_review"
+    summary_before = ParserReviewService(database).summary(active_only=True)
+    assert summary_before["pending"] >= 1
+    assert summary_before["linked_pending_tasks"] >= 1
+    assert summary_before["needs_review_evidence_objects"] >= 1
+    review_item = next(
+        item
+        for item in ParserReviewService(database).list_items(
+            active_only=True
+        )
+        if item["review_item_id"] == review_item_id
+    )
+    assert review_item["linked_evidence_objects"][0][
+        "evidence_object_id"
+    ] == before["evidence_object_id"]
+    assert review_item["linked_evidence_objects"][0][
+        "verification_state"
+    ] == "needs_review"
 
     ParserReviewService(database).decide(
         review_item_id,
@@ -1254,6 +1296,24 @@ def test_parser_review_decision_updates_linked_evidence_append_only(
             """,
             (before["evidence_object_id"],),
         ).fetchone()
+        presented = connection.execute(
+            """
+            SELECT navigation.answer_eligibility
+            FROM current_evidence_objects current
+            JOIN evidence_navigation_metadata navigation
+              ON navigation.evidence_object_id = current.evidence_object_id
+            WHERE (
+              current.evidence_object_id = ?
+              OR current.supersedes_evidence_object_id = ?
+            )
+            ORDER BY current.created_at DESC
+            LIMIT 1
+            """,
+            (
+                before["evidence_object_id"],
+                before["evidence_object_id"],
+            ),
+        ).fetchone()
         refresh = connection.execute(
             """
             SELECT status, reason FROM retrieval_refresh_queue
@@ -1261,6 +1321,12 @@ def test_parser_review_decision_updates_linked_evidence_append_only(
             """,
             (registration.run_id,),
         ).fetchone()
+    summary_after = ParserReviewService(database).summary(active_only=True)
+    assert summary_after["pending"] == summary_before["pending"] - 1
+    assert presented["answer_eligibility"] in {
+        "answer_eligible",
+        "context_only",
+    }
     assert after["verification_state"] == (
         "accepted" if decision == "accepted" else "superseded"
     )

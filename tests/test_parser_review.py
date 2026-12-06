@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from verified_rag.parser_review import _batch_review_items
+from verified_rag.db import Database
+from verified_rag.parser_review import ParserReviewService, _batch_review_items
 
 
 def _item(
@@ -70,3 +71,20 @@ def test_review_items_are_grouped_without_losing_signals() -> None:
         "review-1",
         "review-2",
     ]
+
+
+def test_active_review_summary_reconciles_independent_counts(
+    database: Database,
+) -> None:
+    summary = ParserReviewService(database).summary(active_only=True)
+
+    assert summary == {
+        "run_id": None,
+        "active_only": True,
+        "total": 0,
+        "pending": 0,
+        "needs_review_evidence_objects": 0,
+        "linked_pending_tasks": 0,
+        "unmaterialized_pending_risks": 0,
+        "counts": {},
+    }

@@ -1,7 +1,7 @@
 # Release engineering roadmap
 
-Status: **Docker-managed parser integrated; unsigned installer recertified on
-a Docker-ready Windows machine**
+Status: **historical installer certification retained; next alpha blocked on
+P2.7B field-failure remediation**
 
 This milestone turns the certified local-first application into a reproducible,
 installable, and supportable alpha release. It does not weaken the evidence
@@ -9,6 +9,12 @@ boundary, upload-to-query tests, local-only requirement, or deferred production
 validation.
 
 ## Current release baseline
+
+Current decision: **pause further Alpha 4.1 distribution pending P2.7B**.
+Development certification established deterministic evidence safety and local
+hybrid retrieval, but field testing exposed release-blocking contextual
+generation, parser lifecycle, and readiness-state failures. See
+[`p2-7b-alpha-recovery-local-generation.md`](p2-7b-alpha-recovery-local-generation.md).
 
 - package version: `0.1.0a4.post1`;
 - Python requirement: 3.12 or newer;
@@ -22,7 +28,8 @@ validation.
 - ten forced-cold managed GROBID lifecycles alternated real BERT and Adam
   full-text parses with 10/10 success, zero restarts/OOMs, and a 3.722 GiB
   observed peak under the 8 GiB container limit;
-- exact 8/16/32 GiB local model artifacts installed and certified;
+- exact 8/16/32 GiB Qwen artifacts passed the historical deterministic safety
+  matrix but are not certified for dependable contextual generation;
 - one wheel already passed an isolated installation, migration, first-launch,
   ingestion, query, restart, and recovery canary; and
 - the exact Alpha 4.1 unsigned installer passed current-user installation,
@@ -33,6 +40,11 @@ validation.
 
 End-user human relevance and usability validation are alpha outcomes.
 Checksum-disjoint parser validation remains a production-promotion dependency.
+
+The next unsigned alpha must not be cut from this baseline merely by rebuilding
+the installer. It requires certified replacement generation profiles, a
+documented GROBID/Docling deployment decision, truthful indexing readiness,
+and clean-machine lifecycle stress from the built artifact.
 
 ## Alpha delivery decision
 

@@ -1,0 +1,92 @@
+{
+  "protocol": "independent_annotation_package_manifest_v2",
+  "package_id": "second-gold-multidomain-annotation-v2",
+  "status": "codex_frozen_claude_pending_human_pending",
+  "created_at": "2026-07-30",
+  "source_authority": "original_pdf_only",
+  "final_gold": false,
+  "scope": "MR-FLOUR fifth-paper supplement; four-paper v1 artifacts preserved",
+  "source_manifest": {
+    "path": "../second-gold-multidomain-source-v2.json",
+    "sha256": "a9597f94600005cccc8df9b9ed374ee139bb90ade45c8fc9da6efefeeb7cf2a1"
+  },
+  "prior_package": {
+    "path": "../second-gold-multidomain-annotation-v1/package-manifest.json",
+    "sha256": "6d8422e3dff71a57b68eacf38e821b63ce4497178cdc7a7471e20a047c9b595d",
+    "preserved_unchanged": true
+  },
+  "source_pdf": {
+    "paper_id": "mr-flour-relative-localization",
+    "path": "../../../data/evaluations/source-papers/multidomain-gold-v2-local/robotics-mr-flour-2025.pdf",
+    "sha256": "2e1f52dce4df762741499e3c87dab20a91c8ae4489b4b1ae27ade156d7f8ed2a",
+    "page_count": 15,
+    "redistribution_allowed": false,
+    "repository_tracking_allowed": false
+  },
+  "components": {
+    "package_readme": {
+      "path": "README.md",
+      "sha256": "150e7e86fc8d717071bc9967b7cc12be393f0fa5018af81d1e31ff1ec2491657"
+    },
+    "codex_round": {
+      "path": "codex-sealed/codex-round-mr-flour-v1.json",
+      "sha256": "6a9a6425c8ae7f6ccc0c256700a3b69f8ad79ac45ad1048342db881331cac36e",
+      "status": "frozen_pending_human_adjudication",
+      "object_count": 51,
+      "kind_counts": {
+        "claim": 11,
+        "figure": 16,
+        "table": 11,
+        "formula": 11,
+        "algorithm": 2
+      }
+    },
+    "claude_instructions": {
+      "path": "claude-handoff/CLAUDE-INSTRUCTIONS.md",
+      "sha256": "15cb4c0767ca547cf59c769f06a22434716a2f6d5efcc1cc4dc33021048b0580"
+    },
+    "claude_template": {
+      "path": "claude-handoff/claude-round-template-mr-flour-v1.json",
+      "sha256": "af135c9136bf416fe9625c7add4da3a33f1aa2c33ef209fff0ad14a603c15565",
+      "status": "blank_independent_template"
+    },
+    "human_instructions": {
+      "path": "human-adjudication/README.md",
+      "sha256": "aa4d6b4c5eac9a12a3f9aa479107e74e19203a592452a93cecf8cd2289fdd5fc"
+    },
+    "human_template": {
+      "path": "human-adjudication/adjudication-template.csv",
+      "sha256": "c68d2877a941f4f6a3022eda69b3cefffb02d3177867a6c8411f8ee8bb500806",
+      "status": "blank_pending_both_frozen_rounds"
+    }
+  },
+  "separation_rules": {
+    "give_to_claude": [
+      "claude-handoff/CLAUDE-INSTRUCTIONS.md",
+      "claude-handoff/claude-round-template-mr-flour-v1.json",
+      "../second-gold-multidomain-source-v2.json",
+      "the original local MR-FLOUR PDF"
+    ],
+    "withhold_from_claude_until_round_frozen": [
+      "codex-sealed/codex-round-mr-flour-v1.json",
+      "human-adjudication/",
+      "all parser and application extraction artifacts",
+      "the existing reconciliation workbook"
+    ],
+    "open_human_adjudication_after": "Claude MR-FLOUR JSON is frozen and checksummed"
+  },
+  "validation": {
+    "pdf_header_and_hash_match": true,
+    "all_15_pages_rendered_at_200_dpi_and_visually_reviewed": true,
+    "codex_json_parses": true,
+    "claude_template_json_parses": true,
+    "codex_item_ids_unique": true,
+    "codex_item_page_bounds_valid": true,
+    "all_numbered_figures_covered": true,
+    "all_numbered_tables_covered": true,
+    "all_numbered_equations_covered": true,
+    "both_algorithms_covered": true,
+    "claude_handoff_contains_codex_judgments": false,
+    "restricted_pdf_excluded_from_git": true
+  }
+}

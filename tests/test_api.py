@@ -23,7 +23,7 @@ def test_health_and_upload_endpoint(settings: Settings) -> None:
         )
 
     assert health.status_code == 200
-    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 22}
+    assert health.json() == {"status": "ok", "database": "ok", "schema_version": 23}
     assert retrieval_health.status_code == 200
     assert retrieval_health.json()["configured"] is False
     assert retrieval_health.json()["last_evaluation"] is None
@@ -76,6 +76,8 @@ def test_first_launch_routes_through_dependencies_then_models(
     assert "Download and verify local parser" in setup_page.text
     assert "Start and verify local parser" in setup_page.text
     assert "GROBID startup progress" in setup_page.text
+    assert "Active library review boundary" in setup_page.text
+    assert "active_corpus_review_summary" in setup_page.text
     assert "Stage ${index} of ${total}" in setup_page.text
     assert "progress-bar indeterminate" in setup_page.text
     assert models_page.status_code == 200
@@ -89,6 +91,37 @@ def test_first_launch_routes_through_dependencies_then_models(
     assert "/api/health/alpha" in models_page.text
     assert configured_launch.status_code == 307
     assert configured_launch.headers["location"] == "/ask"
+
+
+def test_review_counts_agree_across_review_setup_and_readiness(
+    settings: Settings,
+    monkeypatch,
+) -> None:
+    monkeypatch.setattr(
+        DependencyBootstrapService,
+        "status",
+        lambda _self: {
+            "format": "verified-rag-dependency-bootstrap-v1",
+            "ready": False,
+            "local_only": True,
+            "system": {
+                "total_system_memory_bytes": 0,
+                "available_disk_bytes": 0,
+            },
+            "dependencies": [],
+            "operations": {},
+        },
+    )
+    with TestClient(create_app(settings)) as client:
+        canonical = client.get(
+            "/api/parser-review/summary",
+            params={"active_only": True},
+        ).json()
+        setup = client.get("/api/setup/dependencies").json()
+        readiness = client.get("/api/health/alpha").json()
+
+    assert setup["active_corpus_review_summary"] == canonical
+    assert readiness["active_corpus_review_summary"] == canonical
 
 
 def test_setup_rejects_starting_an_unavailable_grobid_runtime(

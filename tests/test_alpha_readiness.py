@@ -26,6 +26,16 @@ def test_alpha_init_reports_actionable_runtime_blockers(settings: Settings) -> N
         "provider_answer",
     }.issubset(blocked)
     assert "normal_ingestion_model_free" not in blocked
+    assert result["active_corpus_review_summary"] == {
+        "run_id": None,
+        "active_only": True,
+        "total": 0,
+        "pending": 0,
+        "needs_review_evidence_objects": 0,
+        "linked_pending_tasks": 0,
+        "unmaterialized_pending_risks": 0,
+        "counts": {},
+    }
     assert result["warnings"][0]["code"] == (
         "parser_unseen_validation_pending"
     )

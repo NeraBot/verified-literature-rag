@@ -8,6 +8,7 @@ import sqlite3
 
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database, utc_now
+from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.ids import new_id
 from verified_rag.policy import stage_policy_fingerprint
 from verified_rag.worker import PermanentStepFailure, RunClaim, StepOutcome
@@ -60,6 +61,10 @@ class I6ActivationHandler:
                 raise ActivationIntegrityFailure(
                     "Parser-grounded activation requires at least one accepted "
                     "evidence object and no unverified admitted objects."
+                )
+            with connection:
+                EvidencePresentationService().sync_extraction(
+                    connection, str(extraction["extraction_id"])
                 )
             invalid = connection.execute(
                 """

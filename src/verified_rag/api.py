@@ -32,6 +32,7 @@ from verified_rag.bootstrap import DependencyBootstrapService, GrobidManager
 from verified_rag.config import Settings
 from verified_rag.db import Database, utc_now
 from verified_rag.diagnostics import ERROR_GUIDES, guide_for, run_diagnostics
+from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.feedback import FeedbackError, HumanFeedbackService
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.grobid_docker import GrobidDockerManager
@@ -115,6 +116,19 @@ def _active_pdf(request: Request, paper_id: str):
     return row, path
 
 
+def _setup_payload(
+    request: Request,
+    payload: dict[str, object],
+) -> dict[str, object]:
+    """Attach the canonical active-corpus review totals to setup status."""
+    return {
+        **payload,
+        "active_corpus_review_summary": (
+            request.app.state.parser_review.summary(active_only=True)
+        ),
+    }
+
+
 def _require_generation_profile(request: Request) -> None:
     settings = request.app.state.settings
     if (
@@ -151,6 +165,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         database.initialize()
+        with database.connection() as connection, connection:
+            EvidencePresentationService().sync_active(connection)
         app.state.settings = resolved_settings
         app.state.generation_provider_override = (
             answer_provider is not None or source_summary_provider is not None
@@ -318,26 +334,38 @@ def create_app(
 
     @app.get("/api/setup/dependencies")
     def setup_dependencies(request: Request) -> dict[str, object]:
-        return request.app.state.dependency_bootstrap.status()
+        return _setup_payload(
+            request,
+            request.app.state.dependency_bootstrap.status(),
+        )
 
     @app.post("/api/setup/dependencies/ollama/start")
     def start_setup_ollama(request: Request) -> dict[str, object]:
         try:
-            return request.app.state.dependency_bootstrap.start_ollama()
+            return _setup_payload(
+                request,
+                request.app.state.dependency_bootstrap.start_ollama(),
+            )
         except (FileNotFoundError, TimeoutError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/setup/dependencies/grobid/start")
     def start_setup_grobid(request: Request) -> dict[str, object]:
         try:
-            return request.app.state.dependency_bootstrap.start_grobid()
+            return _setup_payload(
+                request,
+                request.app.state.dependency_bootstrap.start_grobid(),
+            )
         except (FileNotFoundError, TimeoutError, SidecarError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/setup/dependencies/docker/start")
     def start_setup_docker(request: Request) -> dict[str, object]:
         try:
-            return request.app.state.dependency_bootstrap.start_docker()
+            return _setup_payload(
+                request,
+                request.app.state.dependency_bootstrap.start_docker(),
+            )
         except (FileNotFoundError, TimeoutError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -471,7 +499,17 @@ def create_app(
 
     @app.get("/review", response_class=HTMLResponse, include_in_schema=False)
     def review_page(request: Request) -> str:
-        return review_view(request.app.state.review.list_pending())
+        return review_view(
+            request.app.state.review.list_pending(),
+            parser_batches=request.app.state.parser_review.list_batches(
+                status="pending",
+                limit=200,
+                active_only=True,
+            ),
+            parser_summary=request.app.state.parser_review.summary(
+                active_only=True
+            ),
+        )
 
     @app.get("/archive", response_class=HTMLResponse, include_in_schema=False)
     def review_archive_page(request: Request) -> str:
@@ -580,16 +618,31 @@ def create_app(
         request: Request,
         paper_id: str,
         page: int = Query(default=1, ge=1),
+        evidence: str | None = Query(default=None),
     ) -> str:
         row, _path = _active_pdf(request, paper_id)
         page_count = int(row["page_count"])
         if page > page_count:
             raise HTTPException(status_code=404, detail="PDF page not found")
+        highlight = None
+        if evidence:
+            try:
+                highlight = request.app.state.lookup.evidence_highlight(
+                    paper_id=paper_id,
+                    span_id=evidence,
+                    page=page,
+                )
+            except PaperNotFound as exc:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Evidence source region not found",
+                ) from exc
         return pdf_page_view(
             paper_id=paper_id,
             title=str(row["title"]),
             page=page,
             page_count=page_count,
+            highlight=highlight,
         )
 
     @app.get(
@@ -918,24 +971,37 @@ def create_app(
         request: Request,
         status: str = Query(default="pending"),
         limit: int = Query(default=200, ge=1, le=1000),
+        active_only: bool = Query(default=False),
     ) -> dict[str, object]:
-        items = request.app.state.parser_review.list_items(status=status, limit=limit)
+        items = request.app.state.parser_review.list_items(
+            status=status,
+            limit=limit,
+            active_only=active_only,
+        )
         return {"items": items, "count": len(items)}
 
     @app.get("/api/parser-review/summary")
     def parser_review_summary(
-        request: Request, run_id: str | None = Query(default=None)
+        request: Request,
+        run_id: str | None = Query(default=None),
+        active_only: bool = Query(default=False),
     ) -> dict[str, object]:
-        return request.app.state.parser_review.summary(run_id=run_id)
+        return request.app.state.parser_review.summary(
+            run_id=run_id,
+            active_only=active_only,
+        )
 
     @app.get("/api/parser-review/batches")
     def list_parser_review_batches(
         request: Request,
         status: str = Query(default="pending"),
         limit: int = Query(default=200, ge=1, le=1000),
+        active_only: bool = Query(default=False),
     ) -> dict[str, object]:
         batches = request.app.state.parser_review.list_batches(
-            status=status, limit=limit
+            status=status,
+            limit=limit,
+            active_only=active_only,
         )
         return {
             "policy_version": "review-region-batch-v1",

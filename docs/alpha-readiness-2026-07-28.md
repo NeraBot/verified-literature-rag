@@ -1,6 +1,21 @@
 # Evidence-first alpha readiness
 
-Status: **ready for local alpha**
+Status: **historical certification passed; next alpha build blocked on P2.7B**
+
+Field testing of Alpha 4.1 supersedes the earlier readiness conclusion for
+further tester distribution. Parser startup failed or timed out on tester
+machines, indexing state could appear complete before the corpus was
+query-ready, and the selected Qwen profiles did not provide dependable
+contextual summarization/adjudication. Safe extractive fallback protected the
+evidence boundary, but a fallback-only experience does not satisfy the RAG
+product goal.
+
+The historical certification evidence below remains valid for the exact
+artifacts and deterministic safety gates it measured. It must not be described
+as current release readiness. The next alpha is blocked on
+[`P2.7B`](p2-7b-alpha-recovery-local-generation.md), including replacement
+generation-model certification, parser deployment comparison and lifecycle
+stress, truthful indexing state, and clean-machine package validation.
 
 The `alpha-readiness-v4` policy separates development alpha eligibility from
 production promotion. A passing fixture suite is not sufficient: the live

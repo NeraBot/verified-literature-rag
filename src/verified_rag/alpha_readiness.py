@@ -13,10 +13,11 @@ from verified_rag.model_profiles import (
     selected_profile,
     selected_profile_id,
 )
+from verified_rag.parser_review import ParserReviewService
 from verified_rag.providers import ProviderPolicyError, model_endpoint
 
 ALPHA_READINESS_POLICY_VERSION = "alpha-readiness-v4"
-REQUIRED_SCHEMA_VERSION = 21
+REQUIRED_SCHEMA_VERSION = 23
 
 
 class AlphaReadinessService:
@@ -33,6 +34,7 @@ class AlphaReadinessService:
     def status(self, *, probe_providers: bool = True) -> dict[str, object]:
         checks: list[dict[str, Any]] = []
         warnings: list[dict[str, str]] = []
+        review_summary = self._empty_review_summary()
         if not self.database.path.exists():
             checks.append(
                 self._check(
@@ -41,7 +43,11 @@ class AlphaReadinessService:
                     "Run `verified-rag alpha-init` to create the database.",
                 )
             )
-            return self._report(checks, warnings)
+            return self._report(
+                checks,
+                warnings,
+                review_summary=review_summary,
+            )
 
         try:
             with self.database.connection() as connection:
@@ -123,11 +129,18 @@ class AlphaReadinessService:
                     WHERE status = 'failed'
                     """
                 ).fetchone()[0]
+            review_summary = ParserReviewService(self.database).summary(
+                active_only=True
+            )
         except sqlite3.Error as exc:
             checks.append(
                 self._check("database_readable", False, f"Database error: {exc}")
             )
-            return self._report(checks, warnings)
+            return self._report(
+                checks,
+                warnings,
+                review_summary=review_summary,
+            )
 
         active_index = int(active_index_row is not None)
         index_fresh = False
@@ -455,7 +468,11 @@ class AlphaReadinessService:
                 ),
             }
         )
-        return self._report(checks, warnings)
+        return self._report(
+            checks,
+            warnings,
+            review_summary=review_summary,
+        )
 
     @staticmethod
     def _probe(base_url: str, headers: dict[str, str]) -> bool:
@@ -486,7 +503,10 @@ class AlphaReadinessService:
 
     @staticmethod
     def _report(
-        checks: list[dict[str, Any]], warnings: list[dict[str, str]]
+        checks: list[dict[str, Any]],
+        warnings: list[dict[str, str]],
+        *,
+        review_summary: dict[str, object] | None = None,
     ) -> dict[str, object]:
         blockers = [item for item in checks if item["status"] == "blocked"]
         return {
@@ -496,4 +516,22 @@ class AlphaReadinessService:
             "checks": checks,
             "blockers": blockers,
             "warnings": warnings,
+            "active_corpus_review_summary": (
+                review_summary
+                if review_summary is not None
+                else AlphaReadinessService._empty_review_summary()
+            ),
+        }
+
+    @staticmethod
+    def _empty_review_summary() -> dict[str, object]:
+        return {
+            "run_id": None,
+            "active_only": True,
+            "total": 0,
+            "pending": 0,
+            "needs_review_evidence_objects": 0,
+            "linked_pending_tasks": 0,
+            "unmaterialized_pending_risks": 0,
+            "counts": {},
         }

@@ -1,0 +1,177 @@
+{
+  "protocol": "parser_unseen_source_manifest_v1",
+  "benchmark_id": "second-gold-four-domain-promotion-candidate-v1",
+  "split": "promotion_candidate",
+  "status": "pending_human_annotation",
+  "frozen_at": "2026-07-29",
+  "source_authority": "original_pdf_only",
+  "parser_artifacts_consulted_for_gold": false,
+  "development_overlap_count": 0,
+  "source_root": "data/evaluations/source-papers/multidomain-gold-v1",
+  "selection_constraints": {
+    "domains": [
+      "chemistry",
+      "environmental_science",
+      "biomedical_engineering",
+      "cybersecurity"
+    ],
+    "target_maximum_pages_per_paper": 10,
+    "maximum_selected_pages": 10,
+    "total_selected_pages": 32,
+    "open_access_required": true,
+    "redistribution_allowed_for_all_selected_pdfs": true,
+    "stress_test_diversity_required": true
+  },
+  "papers": [
+    {
+      "paper_id": "perylene-tepl",
+      "domain": "chemistry",
+      "role": "spectroscopy_and_chemical_notation",
+      "title": "Visualizing nanoscale heterogeneity in perylene thin films via tip-enhanced photoluminescence with unsupervised machine learning",
+      "authors": [
+        "Pavel Valencia-Acuna",
+        "Kushal Rijal",
+        "Chih-Feng Wang",
+        "Maxim Ziatdinov",
+        "Wai-Lun Chan",
+        "Patrick Z. El-Khoury"
+      ],
+      "venue": "Chemical Communications",
+      "year": 2024,
+      "doi": "10.1039/D4CC01808G",
+      "source_file": "chemistry-perylene-tip-photoluminescence-2024.pdf",
+      "source_page": "https://pubs.rsc.org/en/content/articlelanding/2024/cc/d4cc01808g",
+      "pdf_url": "https://pubs.rsc.org/en/content/articlepdf/2024/cc/d4cc01808g",
+      "sha256": "83bc5629a4b7f0416e5db9c9aac26602786bf3cdffd2ffd76148922ffc511afd",
+      "page_count": 4,
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "redistribution_allowed": true,
+      "stress_targets": [
+        "two-column journal layout",
+        "long chemical compound names and PTCDI abbreviation",
+        "superscripts, subscripts, Greek symbols, and nanoscale units",
+        "AFM and tip-enhanced photoluminescence image panels",
+        "spectral plots with overlapping traces and compact legends",
+        "latent-space and variational-autoencoder diagrams",
+        "dense multi-panel captions adjacent to body text"
+      ]
+    },
+    {
+      "paper_id": "ocean-co2-uptake",
+      "domain": "environmental_science",
+      "role": "scientific_units_equation_and_multiseries_figures",
+      "title": "Accuracy of Ocean CO2 Uptake Estimates at a Risk by a Reduction in the Data Collection",
+      "authors": [
+        "Yuanxu Dong",
+        "Dorothee C. E. Bakker",
+        "Peter Landschützer"
+      ],
+      "venue": "Geophysical Research Letters",
+      "year": 2024,
+      "doi": "10.1029/2024GL108502",
+      "source_file": "environmental-ocean-co2-uptake-2024.pdf",
+      "source_page": "https://ueaeprints.uea.ac.uk/id/eprint/95049/",
+      "pdf_url": "https://www.vliz.be/imisdocs/publications/400580.pdf",
+      "sha256": "d76f8de49972c53a2c9a2c252d444173d9b8470ec97bdf8cc7a89ac1899112a7",
+      "page_count": 9,
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "redistribution_allowed": true,
+      "stress_targets": [
+        "publisher side rail and changing page geometry",
+        "air-sea CO2 flux equation with subscripts and negative exponents",
+        "fCO2, microatmosphere, degree, latitude, and compound-rate units",
+        "dense multi-panel regional time-series figures",
+        "multiple axes, legends, uncertainty bars, and phase annotations",
+        "statistical percentages and uncertainty language",
+        "long references with identifiers and scientific typography"
+      ]
+    },
+    {
+      "paper_id": "liver-fibrosis-scaling",
+      "domain": "biomedical_engineering",
+      "role": "biomechanics_equations_and_classifier_diagnostics",
+      "title": "Scaling-law mechanical marker for liver fibrosis diagnosis and drug screening through machine learning",
+      "authors": [
+        "Honghao Zhang",
+        "Jiu-Tao Hang",
+        "Zhuo Chang",
+        "Suihuai Yu",
+        "Hui Yang",
+        "Guang-Kui Xu"
+      ],
+      "venue": "Frontiers in Bioengineering and Biotechnology",
+      "year": 2024,
+      "doi": "10.3389/fbioe.2024.1404508",
+      "source_file": "biomedical-liver-fibrosis-scaling-2024.pdf",
+      "source_page": "https://www.frontiersin.org/journals/bioengineering-and-biotechnology/articles/10.3389/fbioe.2024.1404508/full",
+      "pdf_url": "https://www.frontiersin.org/journals/bioengineering-and-biotechnology/articles/10.3389/fbioe.2024.1404508/pdf",
+      "acquisition_mirror": "https://pdfs.semanticscholar.org/90ea/b6f0330c2af26fb02d38631abbb0c0f63b30.pdf",
+      "sha256": "3f187953d65fe446ddacf61d64f3117c5a34c40cfa87c559b655454e0cd1c993",
+      "page_count": 10,
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "redistribution_allowed": true,
+      "stress_targets": [
+        "biomechanical scaling-law equations and hierarchical-model notation",
+        "Greek symbols, indexed variables, fractions, and summations",
+        "SVM classification schematic mixed with biological illustrations",
+        "ROC curves, correlation heatmaps, and 2D and 3D scatter plots",
+        "healthy, diseased, and treated class labels",
+        "feature-ablation diagnostics and dense multi-panel captions",
+        "ethics, methods, and biomedical terminology in a two-column layout"
+      ]
+    },
+    {
+      "paper_id": "vrpilot-vulnerability-repair",
+      "domain": "cybersecurity",
+      "role": "code_patches_security_identifiers_and_dense_tables",
+      "title": "A Case Study of LLM for Automated Vulnerability Repair: Assessing Impact of Reasoning and Patch Validation Feedback",
+      "authors": [
+        "Ummay Kulsum",
+        "Haotian Zhu",
+        "Bowen Xu",
+        "Marcelo d'Amorim"
+      ],
+      "venue": "AIware 2024",
+      "year": 2024,
+      "doi": "10.1145/3664646.3664770",
+      "arxiv_id": "2405.15690",
+      "source_file": "cybersecurity-llm-vulnerability-repair-2024.pdf",
+      "source_page": "https://arxiv.org/abs/2405.15690",
+      "pdf_url": "https://arxiv.org/pdf/2405.15690",
+      "sha256": "69916965dfce597f3c9aac0c3c2e277c07f65bb68eac4b796e6847269d93f57c",
+      "page_count": 9,
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "redistribution_allowed": true,
+      "stress_targets": [
+        "dense ACM-style two-column layout",
+        "C and Java code, inline identifiers, and diff-style patch listings",
+        "CVE and CWE identifiers and security-specific terminology",
+        "workflow diagrams with prompt, feedback, and validation paths",
+        "wide compact tables with grouped headers and percentages",
+        "mathematical problem formulation mixed with source code",
+        "URLs, repository links, footnotes, and long references"
+      ]
+    }
+  ],
+  "verification": {
+    "pdf_header_checked": true,
+    "page_count_reader": "pypdf",
+    "all_pages_rendered_for_visual_review": true,
+    "visual_review_result": "pass",
+    "checked_at": "2026-07-29"
+  },
+  "policies": {
+    "annotation_authority": "human_original_pdf_only",
+    "gold_creation": "blank_workbook_then_human_adjudication",
+    "parser_output_visibility": "forbidden_until_gold_is_frozen",
+    "parser_derived_labels": "forbidden",
+    "promotion_manifest": "create_only_after_human_gold_is_complete_and_checksum_frozen",
+    "promotion_validation": "must_remain_unseen_until_gold_and_annotation_decisions_are_frozen",
+    "source_substitution": "requires_new_manifest_version_and_new_sha256",
+    "license_attribution": "retain_title_authors_venue_doi_and_license_for_every_redistributed_pdf"
+  }
+}

@@ -61,6 +61,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         (20, "0020_evidence_first_realignment.sql"),
         (21, "0021_evidence_first_alpha_promotion.sql"),
         (22, "0022_contextual_atomic_ledger.sql"),
+        (23, "0023_evidence_presentation.sql"),
     ]
     assert state["active_config_version"] == state["config_version"]
     assert {
@@ -115,6 +116,7 @@ def test_initialize_is_idempotent_and_seeds_active_config(database: Database) ->
         "source_summary_citations",
         "evidence_first_alpha_certifications",
         "evidence_first_alpha_profile_observations",
+        "evidence_navigation_metadata",
     }.issubset(tables)
 
 

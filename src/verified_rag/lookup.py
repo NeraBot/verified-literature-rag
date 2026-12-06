@@ -4,11 +4,58 @@ import json
 import sqlite3
 
 from verified_rag.db import Database
+from verified_rag.evidence_presentation import EvidencePresentationService
 from verified_rag.uploads import normalize_doi, normalize_title
 
 
 class PaperNotFound(KeyError):
     pass
+
+
+def _responsive_highlight_boxes(
+    raw_boxes: object,
+    *,
+    page: int,
+    page_width: float,
+    page_height: float,
+    fallback_page: int | None = None,
+) -> list[dict[str, float]]:
+    """Map parser PDF units to responsive percentages without guessing."""
+    if (
+        not isinstance(raw_boxes, list)
+        or page_width <= 0
+        or page_height <= 0
+    ):
+        return []
+    boxes: list[dict[str, float]] = []
+    for raw in raw_boxes:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            box_page = int(raw.get("page") or fallback_page or 0)
+            x = float(raw["x"])
+            y = float(raw["y"])
+            box_width = float(raw["width"])
+            box_height = float(raw["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if box_page != page or box_width <= 0 or box_height <= 0:
+            continue
+        left = max(0.0, min(page_width, x))
+        top = max(0.0, min(page_height, y))
+        right = max(left, min(page_width, x + box_width))
+        bottom = max(top, min(page_height, y + box_height))
+        if right <= left or bottom <= top:
+            continue
+        boxes.append(
+            {
+                "left_percent": left / page_width * 100.0,
+                "top_percent": top / page_height * 100.0,
+                "width_percent": (right - left) / page_width * 100.0,
+                "height_percent": (bottom - top) / page_height * 100.0,
+            }
+        )
+    return boxes
 
 
 class LookupService:
@@ -73,30 +120,61 @@ class LookupService:
                 }
                 - set(active_kinds)
             )
-            evidence_objects = [
-                {
+            evidence_objects = []
+            for row in connection.execute(
+                """
+                SELECT current.evidence_object_id, current.object_kind,
+                       current.display_text, current.canonical_payload_json,
+                       current.page_start,
+                       current.page_end, current.bbox_json,
+                       current.source_authority, current.verification_state,
+                       current.verified_at, navigation.card_title,
+                       navigation.description,
+                       navigation.description_method,
+                       navigation.answer_eligibility,
+                       navigation.eligibility_reason,
+                       navigation.duplicate_of_evidence_object_id,
+                       navigation.support_evidence_ids_json,
+                       navigation.validation_status
+                         AS navigation_validation_status,
+                       navigation.policy_version
+                         AS navigation_policy_version
+                FROM current_evidence_objects current
+                LEFT JOIN evidence_navigation_metadata navigation
+                  ON navigation.evidence_object_id =
+                     current.evidence_object_id
+                WHERE current.paper_id = ?
+                  AND current.run_id = ?
+                  AND current.verification_state IN ('accepted','needs_review')
+                ORDER BY current.page_start, current.object_kind,
+                         current.evidence_object_id
+                LIMIT 1000
+                """,
+                (paper["paper_id"], paper["active_run_id"]),
+            ):
+                item = {
                     **dict(row),
+                    "canonical_payload": json.loads(
+                        row["canonical_payload_json"]
+                    ),
                     "bbox": json.loads(row["bbox_json"]),
                 }
-                for row in connection.execute(
-                    """
-                    SELECT evidence_object_id, object_kind, display_text,
-                           page_start, page_end, bbox_json, source_authority,
-                           verification_state, verified_at
-                    FROM current_evidence_objects
-                    WHERE paper_id = ? AND verification_state = 'accepted'
-                    ORDER BY page_start, object_kind, evidence_object_id
-                    LIMIT 500
-                    """,
-                    (paper["paper_id"],),
+                evidence_objects.append(
+                    EvidencePresentationService.decorate(item)
                 )
-            ]
+            evidence_quality: dict[str, int] = {}
+            for item in evidence_objects:
+                eligibility = str(item["answer_eligibility"])
+                evidence_quality[eligibility] = (
+                    evidence_quality.get(eligibility, 0) + 1
+                )
         return {
             "paper": {**dict(paper), "authors": json.loads(paper["authors_json"])},
             "extraction": dict(extraction) if extraction else None,
             "claims": claims,
             "study_attributes": attributes,
             "evidence_objects": evidence_objects,
+            "evidence_quality": evidence_quality,
             "coverage": {
                 "active_claim_kinds": active_kinds,
                 "excluded_claim_kinds": excluded_kinds,
@@ -219,7 +297,8 @@ class LookupService:
                 JOIN claim_evidence ce ON ce.span_id = s.span_id
                 JOIN claims c ON c.claim_id = ce.claim_id
                 JOIN extractions e ON e.extraction_id = c.extraction_id AND e.is_current = 1
-                JOIN papers p ON p.paper_id = c.paper_id AND p.status = 'active'
+                JOIN papers p ON p.paper_id = c.paper_id
+                  AND p.status = 'active' AND p.active_run_id = e.run_id
                 JOIN document_versions dv ON dv.document_version_id = s.document_version_id
                 WHERE s.span_id = ?
                 """,
@@ -235,3 +314,76 @@ class LookupService:
             else None
         )
         return result
+
+    def evidence_highlight(
+        self,
+        *,
+        paper_id: str,
+        span_id: str,
+        page: int,
+    ) -> dict[str, object]:
+        item = self.evidence_detail(span_id)
+        if str(item["paper_id"]) != paper_id:
+            raise PaperNotFound(span_id)
+        parse_id = str(item["parse_id"])
+        with self.database.connection() as connection:
+            page_row = connection.execute(
+                """
+                SELECT width, height FROM document_pages
+                WHERE parse_id = ? AND page_number = ?
+                """,
+                (parse_id, page),
+            ).fetchone()
+        if page_row is None:
+            raise PaperNotFound(span_id)
+        width = float(page_row["width"])
+        height = float(page_row["height"])
+        if width <= 0 or height <= 0:
+            raise PaperNotFound(span_id)
+        raw_boxes = item.get("bbox")
+        boxes = _responsive_highlight_boxes(
+            raw_boxes,
+            page=page,
+            page_width=width,
+            page_height=height,
+            fallback_page=(
+                int(item["page_start"])
+                if item.get("page_start") is not None
+                else None
+            ),
+        )
+        source_pages: set[int] = set()
+        if isinstance(raw_boxes, list):
+            for raw in raw_boxes:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    source_page = int(
+                        raw.get("page") or item.get("page_start") or 0
+                    )
+                except (TypeError, ValueError):
+                    continue
+                if source_page > 0:
+                    source_pages.add(source_page)
+        pages = sorted(source_pages)
+        if not pages and item.get("page_start") is not None:
+            start = int(item["page_start"])
+            end = int(item.get("page_end") or start)
+            pages = list(range(start, end + 1))
+        return {
+            "evidence_id": span_id,
+            "paper_id": paper_id,
+            "page": page,
+            "pages": pages,
+            "boxes": boxes,
+            "exact_region_available": bool(boxes),
+            "coordinate_system": "pdf_units_top_left",
+            "transform_version": "responsive-highlight-v1",
+            "reference_page": {"width": width, "height": height},
+            "object_kind": str(
+                item.get("object_kind")
+                or item.get("source_kind")
+                or item.get("section")
+                or "evidence"
+            ),
+        }

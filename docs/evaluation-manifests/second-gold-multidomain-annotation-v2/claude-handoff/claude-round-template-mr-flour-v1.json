@@ -1,0 +1,60 @@
+{
+  "protocol": "independent_parser_gold_candidate_v1",
+  "round_id": "second-gold-mr-flour-claude-round-v1",
+  "annotator": "claude",
+  "status": "blank_independent_template",
+  "completed_at": null,
+  "source_manifest": "../../second-gold-multidomain-source-v2.json",
+  "source_authority": "original_pdf_only",
+  "parser_artifacts_consulted": false,
+  "other_annotator_round_consulted": false,
+  "scope": "MR-FLOUR fifth-paper supplement only",
+  "transcription_policy": {
+    "physical_line_wraps": "join",
+    "layout_word_break_hyphens": "remove",
+    "authored_spelling_punctuation_symbols_units": "preserve_exactly",
+    "source_errors": "preserve_and_note",
+    "uncertain_text": "use_[illegible]_and_annotator_notes",
+    "visual_verification": "required_for_every_item"
+  },
+  "allowed_kinds": [
+    "claim",
+    "figure",
+    "chart",
+    "table",
+    "formula",
+    "algorithm",
+    "code_listing"
+  ],
+  "papers": [
+    {
+      "paper_id": "mr-flour-relative-localization",
+      "source_file": "robotics-mr-flour-2025.pdf",
+      "sha256": "2e1f52dce4df762741499e3c87dab20a91c8ae4489b4b1ae27ade156d7f8ed2a",
+      "page_count": 15,
+      "items": []
+    }
+  ],
+  "required_item_shape": {
+    "item_id": "claude-mr-flour-<kind>-<sequence>",
+    "kind": "one allowed_kinds value",
+    "claim_kind": "required for claim; otherwise null",
+    "pages": [
+      1
+    ],
+    "label": "human-readable source label",
+    "normalized_claim": "required for claim; otherwise null",
+    "description": "location and object description",
+    "checks": [
+      "presence",
+      "page",
+      "text_fidelity"
+    ],
+    "exact_transcription": "verbatim evidence or structured content",
+    "caption_transcription": "complete verbatim caption for figure/chart/table/algorithm; otherwise null",
+    "coordinates": "human-readable page region",
+    "confidence": "High|Medium|Low",
+    "review_status": "claude_reviewed_pending_human",
+    "annotator_notes": []
+  }
+}

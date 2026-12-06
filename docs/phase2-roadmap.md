@@ -353,9 +353,44 @@ dependency. A separate pre-alpha blocker now requires a clean ten-trial
 end-to-end stress rerun after the deterministic coverage, centrality ranking,
 paper-label, review-link, and deadline remediation.
 
+## P2.7B — Alpha recovery: dependable local generation and deployment
+
+Status: **in progress; A4 evidence cards, shared highlighted inspector,
+auditable parser editing, and reconciled review counts implemented; bounded
+A2 candidate registry/adapters implemented without activating uncertified
+models; blocks the next alpha build**
+
+P2.7B responds to alpha field evidence that the evidence-first ingestion and
+hybrid retrieval path is usable, but contextual generation and parser
+deployment are not yet dependable. It preserves model-free normal I2/I3,
+BGE-M3/LanceDB hybrid indexing, three deterministic evidence views, the atomic
+ledger, and the no-scientific-inference boundary.
+
+The generation candidates are Phi-4 Mini for the portable profile, Granite
+3.3 8B for the standard profile, and Mistral Small 3.2 24B for the workstation
+profile. They are candidates only until exact artifacts pass fixed
+source-grounded quality, schema, latency, memory, abstention, and local-only
+gates. Extractive fallback remains a safety mechanism and cannot certify a
+generation profile.
+
+The milestone also compares the current GROBID plus selective-Docling parser
+with Docling standalone and credible local alternatives, hardens true
+cold-machine dependency and lifecycle testing, and makes parsing, review,
+activation, indexing, model readiness, and fallback state explicit in the UI.
+It does not remove GROBID without measured fidelity evidence.
+
+The full workstreams, candidate registry, and release gates are in
+[`p2-7b-alpha-recovery-local-generation.md`](p2-7b-alpha-recovery-local-generation.md).
+
+Gate: the next alpha requires query-specific contextual answers rather than
+fallback-only excerpts, exact ledger/citation support, correct unsupported
+abstention, the 60/120-second policy, declared memory compliance, ten clean
+upload-to-query trials, parser lifecycle stress on clean Windows environments,
+truthful index state, and a clean built-artifact installation/recovery pass.
+
 ## P2.8 — Retrieval transformation, reranking, and domain adaptation
 
-Status: **planned after the bounded local alpha gate**
+Status: **planned after P2.7B alpha recovery**
 
 P2.8 improves retrieval without weakening the immutable evidence boundary.
 Generated queries, similarity scores, and reranker decisions nominate evidence
@@ -422,6 +457,10 @@ evaluation, deterministic fusion/reranking provenance, access-equity profile
 parity, and no regression in ledger-grounded answer review.
 
 ## Alpha-readiness work order
+
+The checklist below records the historical evidence-first certification.
+Alpha 4.1 field failures supersede it as a release decision; P2.7B must pass
+before another tester build is described as ready.
 
 Completed component gates:
 
