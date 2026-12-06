@@ -124,19 +124,17 @@ def _static_evidence_row(
         "page_end": page_start,
         "canonical_payload_json": json.dumps({"section": object_kind}),
         "bbox_json": json.dumps(
-            (
-                [
-                    {
-                        "page": page_start,
-                        "x": 10,
-                        "y": 10,
-                        "width": 100,
-                        "height": 20,
-                    }
-                ]
-                if page_start is not None
-                else []
-            )
+            [
+                {
+                    "page": page_start,
+                    "x": 10,
+                    "y": 10,
+                    "width": 100,
+                    "height": 20,
+                }
+            ]
+            if page_start is not None
+            else []
         ),
         "title": "ADAM",
         "verification_state": "accepted",
