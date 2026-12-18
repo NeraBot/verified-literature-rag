@@ -614,8 +614,9 @@ papers only**, so no private library content leaves the machine.
 ### Statistics and hygiene
 
 - Report every rate with a **95% Wilson interval**. Claims like "≤ 1% escape"
-  need enough trials: with zero failures, about 300 trials bound the rate
-  below 1% (rule of three).
+  need enough trials: with zero failures, 381 trials bring the upper Wilson
+  bound down to 1%. A sample too small to decide is reported as inconclusive,
+  never as a pass.
 - Development and test splits are disjoint by PDF hash and by topic; tuning
   only on development.
 - Reviewer feedback from real use becomes future evaluation candidates, never
@@ -650,6 +651,9 @@ better.
   QASPER subset; E3 mutation generator; E5 metadata check; E6 latency runner.
 - Run against the current system; publish the baseline report.
 - **Exit:** reproducible `verified-rag eval` report on the current system.
+- **Progress:** the E3 checker baseline is complete and fails its gate; see
+  [`evaluation-baselines/v2-checker-baseline-2026-12-17.md`](evaluation-baselines/v2-checker-baseline-2026-12-17.md).
+  E1, E2, E5, and E6 are still to be built.
 
 ### Phase 1 — Text-layer evidence units and single store
 
