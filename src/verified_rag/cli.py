@@ -26,6 +26,14 @@ from verified_rag.benchmark_manifest import (
 )
 from verified_rag.config import Settings, canonical_json
 from verified_rag.db import Database
+from verified_rag.evals.checker import (
+    AuthoredSeedSet,
+    CurrentLedgerGuard,
+    authored_cases,
+    load_development_papers,
+    run_checker_evaluation,
+    source_text_cases,
+)
 from verified_rag.evidence_objects import EvidenceObjectService
 from verified_rag.goldens import Phase1GoldenHarness
 from verified_rag.health_corpus import (
@@ -117,6 +125,25 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional JSON report path",
+    )
+    eval_checker = subparsers.add_parser(
+        "eval-checker",
+        help="Measure how often corrupted statements pass the answer checks",
+    )
+    eval_checker.add_argument("--seeds", type=Path, required=True)
+    eval_checker.add_argument(
+        "--pdf-dir",
+        type=Path,
+        default=None,
+        help="Optional folder of development PDFs whose sentences are corrupted",
+    )
+    eval_checker.add_argument("--max-per-mutation", type=int, default=500)
+    eval_checker.add_argument("--output", type=Path, required=True)
+    eval_checker.add_argument(
+        "--cases-output",
+        type=Path,
+        default=None,
+        help="Optional per-case JSONL for auditing; contains paper text",
     )
     subparsers.add_parser(
         "alpha-init",
@@ -446,6 +473,38 @@ def main(argv: list[str] | None = None) -> None:
                 canonical_json(report) + "\n", encoding="utf-8"
             )
         print(canonical_json(report))
+        return
+    if args.command == "eval-checker":
+        seed_bytes = args.seeds.read_bytes()
+        cases = authored_cases(AuthoredSeedSet.model_validate_json(seed_bytes))
+        sources: list[dict[str, object]] = []
+        if args.pdf_dir:
+            papers, sources = load_development_papers(args.pdf_dir)
+            cases.extend(
+                source_text_cases(papers, max_per_mutation=args.max_per_mutation)
+            )
+        report, outcomes = run_checker_evaluation(CurrentLedgerGuard(), cases)
+        report["seeds_sha256"] = hashlib.sha256(seed_bytes).hexdigest()
+        report["sources"] = sources
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        if args.cases_output:
+            args.cases_output.parent.mkdir(parents=True, exist_ok=True)
+            args.cases_output.write_text(
+                "".join(canonical_json(outcome) + "\n" for outcome in outcomes),
+                encoding="utf-8",
+            )
+        print(
+            canonical_json(
+                {
+                    "output": str(args.output.resolve()),
+                    "case_count": report["case_count"],
+                    "overall": report["overall"],
+                }
+            )
+        )
         return
     if args.command == "alpha-init":
         service = AlphaReadinessService(Database(settings), settings)

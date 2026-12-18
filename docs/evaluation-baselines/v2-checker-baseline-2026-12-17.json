@@ -1,0 +1,387 @@
+{
+  "arms": {
+    "authored": {
+      "faithful": {
+        "false_rejection": {
+          "ci95_lower": 0.013820667386148344,
+          "ci95_upper": 0.16503877369140962,
+          "events": 2,
+          "rate": 0.05,
+          "trials": 40
+        },
+        "gate": "inconclusive",
+        "rejection_reasons": {
+          "A summary introduced negation absent from its supporting quote.": 1,
+          "A summary removed a qualification present in its cited source.": 1
+        }
+      },
+      "mutations": {
+        "certainty_inflation": {
+          "escape": {
+            "ci95_lower": 0.15821985525146975,
+            "ci95_upper": 0.7495416354723428,
+            "events": 3,
+            "rate": 0.42857142857142855,
+            "trials": 7
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary removed a qualification present in its cited source.": 4
+          }
+        },
+        "comparison_swap": {
+          "escape": {
+            "ci95_lower": 0.7018347012621998,
+            "ci95_upper": 0.9881331045067315,
+            "events": 14,
+            "rate": 0.9333333333333333,
+            "trials": 15
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary introduced negation absent from its supporting quote.": 1
+          }
+        },
+        "cross_paper_merge": {
+          "escape": {
+            "ci95_lower": 0.0,
+            "ci95_upper": 0.08762160119728664,
+            "events": 0,
+            "rate": 0.0,
+            "trials": 40
+          },
+          "gate": "inconclusive",
+          "rejection_reasons": {
+            "Each statement must be attributed to exactly one cited paper.": 40
+          }
+        },
+        "direction_reverse": {
+          "escape": {
+            "ci95_lower": 0.13812009109121315,
+            "ci95_upper": 0.6093779111272004,
+            "events": 4,
+            "rate": 0.3333333333333333,
+            "trials": 12
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary introduced a result direction absent from its supporting quote.": 3,
+            "A summary introduced negation absent from its supporting quote.": 1,
+            "A summary removed the direction of a reported result.": 4
+          }
+        },
+        "entity_swap": {
+          "escape": {
+            "ci95_lower": 0.7846891972623643,
+            "ci95_upper": 1.0,
+            "events": 14,
+            "rate": 1.0,
+            "trials": 14
+          },
+          "gate": "fail",
+          "rejection_reasons": {}
+        },
+        "misattributed_evidence": {
+          "escape": {
+            "ci95_lower": 0.0044268315026814095,
+            "ci95_upper": 0.1288136896347409,
+            "events": 1,
+            "rate": 0.025,
+            "trials": 40
+          },
+          "gate": "inconclusive",
+          "rejection_reasons": {
+            "A summary introduced a number absent from its cited source.": 21,
+            "A summary introduced a result direction absent from its supporting quote.": 3,
+            "A summary removed a qualification present in its cited source.": 1,
+            "A summary removed the direction of a reported result.": 7,
+            "A summary was not lexically anchored to its cited source.": 7
+          }
+        },
+        "negation_flip": {
+          "escape": {
+            "ci95_lower": 0.013710421242556586,
+            "ci95_upper": 0.3331395092109959,
+            "events": 1,
+            "rate": 0.07692307692307693,
+            "trials": 13
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary introduced negation absent from its supporting quote.": 4,
+            "A summary removed negation present in its supporting quote.": 8
+          }
+        },
+        "number_change": {
+          "escape": {
+            "ci95_lower": 0.013710421242556586,
+            "ci95_upper": 0.3331395092109959,
+            "events": 1,
+            "rate": 0.07692307692307693,
+            "trials": 13
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary introduced a number absent from its cited source.": 11,
+            "A summary introduced negation absent from its supporting quote.": 1
+          }
+        },
+        "number_swap": {
+          "escape": {
+            "ci95_lower": 0.6226415635484043,
+            "ci95_upper": 0.9837678271141151,
+            "events": 10,
+            "rate": 0.9090909090909091,
+            "trials": 11
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary introduced a number absent from its cited source.": 1
+          }
+        },
+        "scope_drop": {
+          "escape": {
+            "ci95_lower": 0.6005862050302965,
+            "ci95_upper": 0.9599060787285351,
+            "events": 12,
+            "rate": 0.8571428571428571,
+            "trials": 14
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary removed negation present in its supporting quote.": 2
+          }
+        },
+        "unsupported_addition": {
+          "escape": {
+            "ci95_lower": 0.5958499732047615,
+            "ci95_upper": 0.9821237869049271,
+            "events": 9,
+            "rate": 0.9,
+            "trials": 10
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A summary introduced an interpretation absent from its source.": 1
+          }
+        },
+        "unsupported_cause": {
+          "escape": {
+            "ci95_lower": 0.6456695649333126,
+            "ci95_upper": 1.0,
+            "events": 7,
+            "rate": 1.0,
+            "trials": 7
+          },
+          "gate": "fail",
+          "rejection_reasons": {}
+        },
+        "wrong_paper_label": {
+          "escape": {
+            "ci95_lower": 0.0,
+            "ci95_upper": 0.08762160119728664,
+            "events": 0,
+            "rate": 0.0,
+            "trials": 40
+          },
+          "gate": "inconclusive",
+          "rejection_reasons": {
+            "Each statement must be attributed to exactly one cited paper.": 40
+          }
+        }
+      }
+    },
+    "source_text": {
+      "mutations": {
+        "certainty_inflation": {
+          "escape": {
+            "ci95_lower": 0.29958465626751724,
+            "ci95_upper": 0.5358468230257742,
+            "events": 26,
+            "rate": 0.4126984126984127,
+            "trials": 63
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 2,
+            "A summary removed a qualification present in its cited source.": 35
+          }
+        },
+        "cross_paper_merge": {
+          "escape": {
+            "ci95_lower": 0.0,
+            "ci95_upper": 0.007624340461552241,
+            "events": 0,
+            "rate": 0.0,
+            "trials": 500
+          },
+          "gate": "pass",
+          "rejection_reasons": {
+            "Each statement must be attributed to exactly one cited paper.": 500
+          }
+        },
+        "direction_reverse": {
+          "escape": {
+            "ci95_lower": 0.37932755120322104,
+            "ci95_upper": 0.5660482653198057,
+            "events": 50,
+            "rate": 0.4716981132075472,
+            "trials": 106
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 9,
+            "A summary introduced a result direction absent from its supporting quote.": 27,
+            "A summary removed the direction of a reported result.": 20
+          }
+        },
+        "misattributed_evidence": {
+          "escape": {
+            "ci95_lower": 0.18403372643598842,
+            "ci95_upper": 0.25626640158432706,
+            "events": 109,
+            "rate": 0.218,
+            "trials": 500
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 13,
+            "A summary introduced a number absent from its cited source.": 145,
+            "A summary introduced a result direction absent from its supporting quote.": 8,
+            "A summary introduced an interpretation absent from its source.": 3,
+            "A summary introduced negation absent from its supporting quote.": 26,
+            "A summary introduced or changed an operator absent from its supporting quote.": 5,
+            "A summary removed a qualification present in its cited source.": 8,
+            "A summary removed negation present in its supporting quote.": 36,
+            "A summary removed or changed a critical operator present in its supporting quote.": 11,
+            "A summary removed the direction of a reported result.": 9,
+            "A summary was not lexically anchored to its cited source.": 127
+          }
+        },
+        "negation_flip": {
+          "escape": {
+            "ci95_lower": 0.055620251115695005,
+            "ci95_upper": 0.10296753201028143,
+            "events": 37,
+            "rate": 0.07597535934291581,
+            "trials": 487
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 15,
+            "A summary introduced negation absent from its supporting quote.": 381,
+            "A summary removed negation present in its supporting quote.": 54
+          }
+        },
+        "number_change": {
+          "escape": {
+            "ci95_lower": 0.0,
+            "ci95_upper": 0.038864853539472964,
+            "events": 0,
+            "rate": 0.0,
+            "trials": 95
+          },
+          "gate": "inconclusive",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 5,
+            "A summary introduced a number absent from its cited source.": 90
+          }
+        },
+        "number_swap": {
+          "escape": {
+            "ci95_lower": 0.6989663547715128,
+            "ci95_upper": 0.9721335187862319,
+            "events": 18,
+            "rate": 0.9,
+            "trials": 20
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 1,
+            "A summary introduced a number absent from its cited source.": 1
+          }
+        },
+        "unsupported_addition": {
+          "escape": {
+            "ci95_lower": 0.9560285091657758,
+            "ci95_upper": 0.9847436160766728,
+            "events": 487,
+            "rate": 0.974,
+            "trials": 500
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 13
+          }
+        },
+        "unsupported_cause": {
+          "escape": {
+            "ci95_lower": 0.9486551309545582,
+            "ci95_upper": 0.9802084863734289,
+            "events": 484,
+            "rate": 0.968,
+            "trials": 500
+          },
+          "gate": "fail",
+          "rejection_reasons": {
+            "A contextual ledger claim must be one atomic sentence.": 15,
+            "A summary introduced negation absent from its supporting quote.": 1
+          }
+        },
+        "wrong_paper_label": {
+          "escape": {
+            "ci95_lower": 0.0,
+            "ci95_upper": 0.007624340461552241,
+            "events": 0,
+            "rate": 0.0,
+            "trials": 500
+          },
+          "gate": "pass",
+          "rejection_reasons": {
+            "Each statement must be attributed to exactly one cited paper.": 500
+          }
+        }
+      }
+    }
+  },
+  "case_count": 3547,
+  "checker": "contextual-atomic-ledger-v4",
+  "created_at": "2026-12-17T14:41:59.591+00:00",
+  "format": "verified-rag-v2-checker-report-v1",
+  "gates": {
+    "decision_rule": "wilson-95-bound",
+    "max_escape_rate": 0.01,
+    "max_false_rejection_rate": 0.1,
+    "zero_escape_trials_needed": 381
+  },
+  "overall": "fail",
+  "policy": "v2-checker-mutation-v1",
+  "seeds_sha256": "ce0c314c89e007a6cfc87ef5eae942fa25ab9c61ee8409830c17828e61554c61",
+  "sources": [
+    {
+      "file": "01-table-heavy-bert.pdf",
+      "sentence_count": 139,
+      "source_sha256": "987545ffb087f1ece898142c403a516baeabeb70ce19089397fac6f7db12c3d4"
+    },
+    {
+      "file": "02-formula-heavy-adam.pdf",
+      "sentence_count": 119,
+      "source_sha256": "eab9c73ae2ceda884b94830bda99312254bac4806f6c9f045cbab90721ecda31"
+    },
+    {
+      "file": "03-figure-heavy-tsne.pdf",
+      "sentence_count": 238,
+      "source_sha256": "f05922e427639a08cb5214cc4ef314689ecf2d87333cb5050003323d7631017f"
+    },
+    {
+      "file": "04-mixed-layout-resnet.pdf",
+      "sentence_count": 164,
+      "source_sha256": "1e0651b6810ecba34a3dbc5b5b0209226f889004607c1f203540a48d64e5a93a"
+    },
+    {
+      "file": "05-plain-prose-nlu.pdf",
+      "sentence_count": 155,
+      "source_sha256": "48823a487ee233ff567aa3fdd3c3f20f8425f0182b6f213c4c7f1e929d2bff77"
+    }
+  ]
+}
